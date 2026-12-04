@@ -15,8 +15,17 @@ namespace LMP;
 
 public partial class App : Application
 {
+    private static readonly TimeSpan ShutdownWatchdogTimeout = TimeSpan.FromSeconds(5);
+
     private SplashWindow? _splash;
     private readonly CancellationTokenSource _appLifetimeCts = new();
+    private int _shutdownInitiated;
+    private volatile bool _statsLoaded;
+    private volatile bool _uiShown;
+    private LibraryService? _library;
+    private AudioEngine? _audioEngine;
+    private AudioCacheManager? _audioCacheManager;
+    private MainWindowViewModel? _mainWindowVM;
 
     public override void Initialize()
     {
@@ -27,7 +36,7 @@ public partial class App : Application
     {
         Log.Info("Framework initialization completed.");
         // The flag is raised from within the loop: synchronous theme, localization, and splash prevent false 400ms SPIKE pings
-        Dispatcher.UIThread.Post(LMP.Core.Diagnostics.ProcessFlightRecorder.MarkUiDispatcherReady, DispatcherPriority.Background);
+        Dispatcher.UIThread.Post(Core.Diagnostics.ProcessFlightRecorder.MarkUiDispatcherReady, DispatcherPriority.Background);
 
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
@@ -52,6 +61,8 @@ public partial class App : Application
                 return;
             }
 #endif
+
+            desktop.ShutdownRequested += OnShutdownRequested;
 
             if (!AppEntry.IsFastStartup)
             {
@@ -87,6 +98,116 @@ public partial class App : Application
         TrayIcon.SetIcons(this, trayIcons);
     }
 
+    private void OnShutdownRequested(object? sender, ShutdownRequestedEventArgs e)
+    {
+        // Cancel immediate synchronous OS process termination on first and duplicate requests
+        e.Cancel = true;
+        if (Interlocked.Exchange(ref _shutdownInitiated, 1) != 0)
+            return;
+
+        // Hard watchdog on a dedicated background thread (immune to ThreadPool starvation and UI deadlocks)
+        var watchdog = new Thread(static () =>
+        {
+            Thread.Sleep(ShutdownWatchdogTimeout);
+            try
+            {
+                Log.Warn($"[App] Graceful shutdown timed out after {ShutdownWatchdogTimeout.TotalSeconds:0}s. Forcing exit.");
+                Core.Diagnostics.ProcessFlightRecorder.ShutdownGlobal();
+                Log.Shutdown();
+            }
+            catch
+            {
+            }
+
+            Environment.Exit(0);
+        })
+        {
+            IsBackground = true,
+            Name = "LMP-ShutdownWatchdog"
+        };
+        watchdog.Start();
+
+        // Redirect cleanup execution to the UI thread queue tracking the Task (without async void)
+        _ = Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            try
+            {
+                Log.Info("Starting graceful shutdown...");
+
+                // Save statistics only if they were actually loaded (avoids overwriting files on early splash exit)
+                if (_statsLoaded)
+                {
+                    CdnHostStatsStore.Save();
+                    SessionCacheStore.Save();
+                }
+
+                // Dispose UI ViewModels/timers on UI thread BEFORE any ConfigureAwait(false)
+                Volatile.Read(ref _mainWindowVM)?.Dispose();
+
+                // Only resolve optional DI singletons if startup completed (GetService<T> instantiates uncreated singletons)
+                if (_uiShown)
+                {
+                    var discordRpcToDispose = AppEntry.Services.GetService<DiscordRpcService>();
+                    if (discordRpcToDispose != null)
+                    {
+                        await discordRpcToDispose.DisposeAsync().ConfigureAwait(false);
+                    }
+                    AppEntry.Services.GetService<MediaTransportCoordinator>()?.Dispose();
+                    AppEntry.Services.GetService<PlayerControlService>()?.Dispose();
+                    var playlistSyncToDispose = AppEntry.Services.GetService<PlaylistSyncService>();
+                    if (playlistSyncToDispose is not null)
+                    {
+                        await playlistSyncToDispose.DisposeAsync().ConfigureAwait(false);
+                    }
+                    AppEntry.Services.GetService<PlaybackErrorOrchestrator>()?.Dispose();
+                }
+
+                var audioEngineToDispose = Volatile.Read(ref _audioEngine);
+                if (audioEngineToDispose != null)
+                {
+                    await audioEngineToDispose.DisposeAsync().ConfigureAwait(false);
+                }
+
+                if (_uiShown)
+                {
+                    AppEntry.Services.GetService<YoutubeProvider>()?.Dispose();
+                    AppEntry.Services.GetService<ImageCacheService>()?.Dispose();
+                }
+
+                var cacheToDispose = Volatile.Read(ref _audioCacheManager)
+                    ?? AudioSourceFactory.TryGetInitializedGlobalCache();
+                if (cacheToDispose != null)
+                {
+                    await cacheToDispose.DisposeAsync().ConfigureAwait(false);
+                }
+
+                var libraryToDispose = Volatile.Read(ref _library);
+                if (libraryToDispose != null)
+                {
+                    await libraryToDispose.DisposeAsync().ConfigureAwait(false);
+                }
+
+                LocalAuthServer.DisposeIfCreated();
+                MemoryCleanupHelper.Dispose();
+
+                // Cancel global token after graceful resource release (not disposed right before Environment.Exit)
+                _appLifetimeCts.Cancel();
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Shutdown error during async cleanup: {ex.Message}");
+            }
+            finally
+            {
+                Core.Diagnostics.ProcessFlightRecorder.ShutdownGlobal();
+                Log.Info("Shutdown complete. Exiting with code 0.");
+                Log.Shutdown();
+
+                Environment.Exit(0);
+            }
+        }, DispatcherPriority.Normal);
+    }
+
     private async Task InitializeAppAsync(IClassicDesktopStyleApplicationLifetime desktop)
     {
         var stopwatch = Stopwatch.StartNew();
@@ -114,10 +235,12 @@ public partial class App : Application
             _splash?.UpdateStatus(L["Splash_LoadingLibrary"]);
             var library = AppEntry.Services.GetRequiredService<LibraryService>();
             await library.InitializeAsync().ConfigureAwait(false);
+            Volatile.Write(ref _library, library);
+            if (Volatile.Read(ref _shutdownInitiated) != 0) return;
             _splash?.SetProgress(30);
 
             // Resolve AudioEngine after LibraryService initialization so saved volume and profile are applied
-            var audioEngine = AppEntry.Services.GetRequiredService<AudioEngine>();
+            Volatile.Write(ref _audioEngine, AppEntry.Services.GetRequiredService<AudioEngine>());
 
             // LANGUAGE SYNCHRONIZATION
             var savedLang = library.Settings.LanguageCode;
@@ -137,8 +260,6 @@ public partial class App : Application
                 }
             }
 
-            AudioCacheManager? audioCacheManager = null;
-
             if (!isFast)
             {
                 var networkManager = AppEntry.Services.GetRequiredService<NetworkManager>();
@@ -152,11 +273,12 @@ public partial class App : Application
                 {
                     CdnHostStatsStore.Load();
                     SessionCacheStore.Load();
+                    _statsLoaded = true;
                 });
 
                 await Task.WhenAll(audioCacheTask, statsLoadTask).ConfigureAwait(false);
 
-                audioCacheManager = audioCacheTask.Result;
+                Volatile.Write(ref _audioCacheManager, audioCacheTask.Result);
 
                 // Fire-and-forget: warm up top CDN clusters while UI continues initialization
                 _ = CdnHostStatsStore.PreWarmTopClustersAsync(
@@ -169,6 +291,7 @@ public partial class App : Application
                 {
                     CdnHostStatsStore.Load();
                     SessionCacheStore.Load();
+                    _statsLoaded = true;
                 });
             }
 
@@ -247,12 +370,17 @@ public partial class App : Application
                 Log.Info("[Startup] Fast mode active: YouTube/PoToken warmup and page prewarm deferred until needed.");
             }
 
+            if (Volatile.Read(ref _shutdownInitiated) != 0) return;
+
             MainWindow? mainWindow = null;
             MainWindowViewModel? mainWindowVM = null;
 
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
+                if (Volatile.Read(ref _shutdownInitiated) != 0) return;
+
                 mainWindowVM = AppEntry.Services.GetRequiredService<MainWindowViewModel>();
+                Volatile.Write(ref _mainWindowVM, mainWindowVM);
                 if (!isFast)
                 {
                     mainWindowVM.InitializeShellPages();
@@ -268,9 +396,12 @@ public partial class App : Application
             // Switch Windows - Without artificial MinSplashTimeMs delay!
             await Dispatcher.UIThread.InvokeAsync(async () =>
             {
+                if (Volatile.Read(ref _shutdownInitiated) != 0) return;
+
                 desktop.MainWindow = mainWindow;
                 mainWindow?.Show();
                 mainWindowVM?.NotifyWindowShown();
+                _uiShown = true;
                 _splash?.Close();
                 _splash = null;
 
@@ -405,77 +536,6 @@ public partial class App : Application
                 {
                 }
             });
-
-            // Shutdown Handler
-            bool isCleaningUp = false;
-            desktop.ShutdownRequested += (sender, e) =>
-            {
-                // Cancel immediate synchronous OS process termination on first and duplicate requests
-                e.Cancel = true;
-                if (isCleaningUp) return;
-                isCleaningUp = true;
-
-                // Redirect cleanup execution to the UI thread queue tracking the Task (without async void)
-                _ = Dispatcher.UIThread.InvokeAsync(async () =>
-                {
-                    try
-                    {
-                        Log.Info("Starting graceful shutdown...");
-
-                        // FIRST save statistics before releasing resources
-                        CdnHostStatsStore.Save();
-                        SessionCacheStore.Save();
-
-                        // Dispose UI ViewModels/timers on UI thread BEFORE any ConfigureAwait(false)
-                        mainWindowVM?.Dispose();
-
-                        // GRACEFULLY release the audio engine and cache.
-                        // Do this BEFORE canceling the token so threads terminate normally without throwing IOException
-                        var discordRpcToDispose = AppEntry.Services.GetService<DiscordRpcService>();
-                        if (discordRpcToDispose != null)
-                        {
-                            await discordRpcToDispose.DisposeAsync().ConfigureAwait(false);
-                        }
-                        AppEntry.Services.GetService<MediaTransportCoordinator>()?.Dispose();
-                        AppEntry.Services.GetService<PlayerControlService>()?.Dispose();
-                        var playlistSyncToDispose = AppEntry.Services.GetService<PlaylistSyncService>();
-                        if (playlistSyncToDispose is not null)
-                        {
-                            await playlistSyncToDispose.DisposeAsync().ConfigureAwait(false);
-                        }
-                        AppEntry.Services.GetService<PlaybackErrorOrchestrator>()?.Dispose();
-                        await audioEngine.DisposeAsync().ConfigureAwait(false);
-                        AppEntry.Services.GetService<YoutubeProvider>()?.Dispose();
-                        AppEntry.Services.GetService<ImageCacheService>()?.Dispose();
-                        var cacheToDispose = audioCacheManager ?? AudioSourceFactory.TryGetInitializedGlobalCache();
-                        if (cacheToDispose != null)
-                        {
-                            await cacheToDispose.DisposeAsync().ConfigureAwait(false);
-                        }
-                        await library.DisposeAsync().ConfigureAwait(false);
-                        LocalAuthServer.DisposeIfCreated();
-                        MemoryCleanupHelper.Dispose();
-
-                        // Cancel the global token only when active network operations are gracefully completed
-                        _appLifetimeCts.Cancel();
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error($"Shutdown error during async cleanup: {ex.Message}");
-                    }
-                    finally
-                    {
-                        _appLifetimeCts.Dispose();
-                        Core.Diagnostics.ProcessFlightRecorder.ShutdownGlobal();
-                        Log.Info("Shutdown complete. Exiting with code 0.");
-                        Log.Shutdown();
-
-                        // Guaranteed clean exit with code 0.
-                        // Using desktop.Shutdown() after canceling e.Cancel often leads to exit code -1 in Avalonia.
-                        Environment.Exit(0);
-                    }
-                }, DispatcherPriority.Normal);
-            };
 
 #if DEBUG
             await Dispatcher.UIThread.InvokeAsync(() =>

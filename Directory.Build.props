@@ -12,12 +12,15 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Opt-in to .NET 11 Runtime Async only for net11.0 assemblies (never netstandard2.0 analyzers) -->
+    <Features Condition="'$(TargetFramework)' == 'net11.0'">$(Features);runtime-async=on</Features>
 
     <!-- Ensures IDE diagnostics are also included in the build (important for CI) -->
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
 
     <!-- Required for CLI enforcement of IDE0005 (unused usings) with generated-code filtering (dotnet/roslyn#41640) -->
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <PublishDocumentationFile>false</PublishDocumentationFile>
 
     <!-- Any compiler or analyzer warning breaks the build -->
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>

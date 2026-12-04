@@ -9,8 +9,7 @@
         <OutputType Condition="'$(Configuration)' == 'Debug'">Exe</OutputType>
 
         <!--
-          net11.0 — preview (GA expected November 2026).
-          Conscious choice: Runtime Async without EnablePreviewFeatures, JIT improvements.
+          net11.0 (GA). Runtime Async is enabled via Directory.Build.props.
         -->
         <TargetFramework>net11.0</TargetFramework>
         <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
@@ -26,33 +25,6 @@
 
         <!-- Compiled bindings by default: faster + compile-time type checking -->
         <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
-    </PropertyGroup>
-
-    <!--   MEMORY / JIT OPTIMIZATION -->
-    <PropertyGroup Label="Runtime Tuning">
-        <!--
-          Workstation GC: lower RAM consumption, better UI responsiveness.
-          Server GC is intended for server scenarios — not needed here.
-        -->
-        <ServerGarbageCollection>false</ServerGarbageCollection>
-
-        <!-- Background (Concurrent) GC: garbage collection does not block the UI thread -->
-        <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
-
-        <!--
-          Return memory to the OS after a GC cycle.
-          Correct choice for media apps with large image/audio caches.
-        -->
-        <RetainVMGarbageCollection>false</RetainVMGarbageCollection>
-
-        <!--
-          Tiered Compilation + Dynamic PGO:
-          - Fast startup (QuickJit for "cold" code)
-          - On-the-fly auto-optimization of hot paths (TieredPGO)
-        -->
-        <TieredCompilation>true</TieredCompilation>
-        <TieredCompilationQuickJit>true</TieredCompilationQuickJit>
-        <TieredPGO>true</TieredPGO>
     </PropertyGroup>
 
     <!--   DEBUG CONFIGURATION      -->
@@ -73,11 +45,9 @@
 
         <DefaultItemExcludes>$(DefaultItemExcludes);UI/Features/Debug/**;Tests/**</DefaultItemExcludes>
 
-        <!-- Native AOT and full trimming of compiled machine code -->
+        <!-- Native AOT (implies full trimming) -->
         <PublishAot>true</PublishAot>
         <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
-        <PublishTrimmed>true</PublishTrimmed>
-        <TrimMode>full</TrimMode>
         <TrimmerRootDescriptor>trimming.xml</TrimmerRootDescriptor>
 
         <!-- Strictly disable reflection fallback for System.Text.Json -->
@@ -90,12 +60,12 @@
 
     <!-- Runtime configuration for Native AOT (replaces runtimeconfig.template.json) -->
     <ItemGroup Label="Runtime Host Configuration">
-        <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.MinThreads" Value="8"/>
+        <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.MinThreads" Value="8" />
     </ItemGroup>
 
     <ItemGroup Label="File Includes/Excludes">
-        <AvaloniaResource Include="Assets/**"/>
-        <Content Include="Assets/app.ico"/>
+        <AvaloniaResource Include="Assets/**" />
+        <Content Include="Assets/app.ico" />
     </ItemGroup>
 
     <ItemGroup Condition="'$(Configuration)' == 'Debug'">
@@ -103,7 +73,6 @@
             <Link>quickjs_bridge.dll</Link>
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
             <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-            <ExcludeFromSingleFile>false</ExcludeFromSingleFile>
         </Content>
     </ItemGroup>
 
@@ -112,43 +81,43 @@
             <Link>quickjs_bridge.dll</Link>
             <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
             <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-            <ExcludeFromSingleFile>false</ExcludeFromSingleFile>
         </Content>
     </ItemGroup>
 
     <ItemGroup Label="Avalonia Core">
-        <PackageReference Include="Avalonia"/>
-        <PackageReference Include="Avalonia.Desktop"/>
-        <PackageReference Include="Avalonia.Themes.Fluent"/>
-        <PackageReference Include="Avalonia.Fonts.Inter"/>
-        <PackageReference Include="Concentus.Native"/>
+        <PackageReference Include="Avalonia" />
+        <PackageReference Include="Avalonia.Desktop" />
+        <PackageReference Include="Avalonia.Themes.Fluent" />
+        <PackageReference Include="Avalonia.Fonts.Inter" />
+        <PackageReference Include="Concentus.Native" />
     </ItemGroup>
 
     <ItemGroup Label="Avalonia Community">
-        <PackageReference Include="Xaml.Behaviors.Avalonia"/>
+        <PackageReference Include="Xaml.Behaviors.Avalonia" />
     </ItemGroup>
 
     <ItemGroup Label="MVVM">
-        <PackageReference Include="CommunityToolkit.Mvvm"/>
+        <PackageReference Include="CommunityToolkit.Mvvm" />
     </ItemGroup>
 
     <ItemGroup Label="UI Utilities">
-        <PackageReference Include="AsyncImageLoader.Avalonia"/>
+        <PackageReference Include="AsyncImageLoader.Avalonia" />
     </ItemGroup>
 
     <ItemGroup Label="Linux Interop">
-        <PackageReference Include="Tmds.DBus.Protocol"/>
+        <PackageReference Include="Tmds.DBus.Protocol" />
     </ItemGroup>
 
     <ItemGroup>
-        <ProjectReference Include="Core/LMP.Core.csproj"/>
+        <ProjectReference Include="Core/LMP.Core.csproj" />
     </ItemGroup>
 
-    <!-- Test registry generator: analyzer only, not included in the output assembly. Does not build Release tests -->
+    <!-- Test registry generator: analyzer only, not included in the output assembly. Does not build
+    Release tests -->
     <ItemGroup Label="Test Registry Generator" Condition="'$(Configuration)' != 'Release'">
         <ProjectReference Include="Tools/LMP.Tests.Generator/LMP.Tests.Generator.csproj"
-                          OutputItemType="Analyzer"
-                          ReferenceOutputAssembly="false"/>
+            OutputItemType="Analyzer"
+            ReferenceOutputAssembly="false" />
     </ItemGroup>
 
 </Project>
