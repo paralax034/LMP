@@ -22,7 +22,6 @@ public partial class MainWindow
     private void InitializeLifecycle()
     {
         PropertyChanged += OnWindowPropertyChanged;
-        Deactivated += OnWindowDeactivated;
         Activated += OnWindowActivated;
     }
 
@@ -31,7 +30,6 @@ public partial class MainWindow
         CancelCleanup();
 
         PropertyChanged -= OnWindowPropertyChanged;
-        Deactivated -= OnWindowDeactivated;
         Activated -= OnWindowActivated;
     }
 
@@ -104,7 +102,6 @@ public partial class MainWindow
             }
 
             _isMinimized = true;
-            _isDeactivated = false;
             ApplySuspendLevel();
         }
         else if (_isMinimized)
@@ -115,32 +112,15 @@ public partial class MainWindow
     }
 
     /// <summary>
-    /// Window focus loss. The window remains visible on screen, so animations are not paused.
-    /// </summary>
-    private void OnWindowDeactivated(object? sender, EventArgs e)
-    {
-        if (_isInTray || _isMinimized || _isRestoringFromTray) return;
-        _isDeactivated = true;
-    }
-
-    /// <summary>
-    /// Regaining focus. Unhooks the mouse hook and resets the <see cref="_isRestoringFromTray"/> guard.
+    /// Regaining focus. Unhooks the lazy tray mouse hook if still active.
     /// </summary>
     private void OnWindowActivated(object? sender, EventArgs e)
     {
-        _isRestoringFromTray = false;
-
         if (_isInTray) return;
 
         if (OperatingSystem.IsWindows())
         {
             _trayManager?.ForceUninstallHook();
-        }
-
-        if (_isDeactivated)
-        {
-            _isDeactivated = false;
-            Log.Debug("[Window] Activated");
         }
     }
 

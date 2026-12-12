@@ -29,22 +29,6 @@ public partial class MainWindow : Window
     /// <summary>Window is minimized to the taskbar (Soft Suspend).</summary>
     private volatile bool _isMinimized;
 
-    /// <summary>Window lost focus (Soft Suspend after debounce).</summary>
-    private volatile bool _isDeactivated;
-
-    /// <summary>
-    /// Guard: window is being restored from the tray.
-    ///
-    /// <para>Prevents re-suspend from Deactivated race condition on Windows:
-    /// <c>Show()</c> + <c>Activate()</c> can trigger Deactivated before
-    /// the window receives foreground focus. Without the guard, this resulted in
-    /// resume → 500ms → re-suspend.</para>
-    ///
-    /// <para>Reset in <see cref="OnWindowActivated"/> (normal path)
-    /// or via a 1.5s fallback timer (if focus was not received).</para>
-    /// </summary>
-    private volatile bool _isRestoringFromTray;
-
     /// <summary>Forced close (bypassing the confirmation dialog).</summary>
     private bool _forceClose;
 

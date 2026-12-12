@@ -73,5 +73,14 @@ public static class TrayTooltipHelper
     /// Required for Win32 szTip (128 chars including null terminator).
     /// </summary>
     private static string Truncate(string text)
-        => text.Length > MaxTooltipLength ? text[..MaxTooltipLength] : text;
+    {
+        if (text.Length <= MaxTooltipLength)
+            return text;
+
+        int length = MaxTooltipLength;
+        if (char.IsHighSurrogate(text[length - 1]))
+            length--;
+
+        return text[..length];
+    }
 }

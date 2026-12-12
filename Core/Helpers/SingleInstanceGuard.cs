@@ -198,9 +198,10 @@ public sealed partial class SingleInstanceGuard : IDisposable
 
             Process? activeProcess = null;
 
-            foreach (var proc in processes)
+            for (int i = 0; i < processes.Length; i++)
             {
-                if (proc.Id == currentProcess.Id)
+                var proc = processes[i];
+                if (proc.Id == currentProcess.Id || activeProcess != null)
                 {
                     proc.Dispose();
                     continue;
@@ -214,6 +215,10 @@ public sealed partial class SingleInstanceGuard : IDisposable
                         proc.Kill(entireProcessTree: true);
                         proc.WaitForExit(2000);
                         proc.Dispose();
+
+                        for (int j = i + 1; j < processes.Length; j++)
+                            processes[j].Dispose();
+
                         return true;
                     }
                     catch
@@ -225,7 +230,6 @@ public sealed partial class SingleInstanceGuard : IDisposable
                 }
 
                 activeProcess = proc;
-                break;
             }
 
             if (activeProcess == null)
@@ -380,21 +384,65 @@ public sealed partial class SingleInstanceGuard : IDisposable
     /// <returns>Window handle, or <see cref="IntPtr.Zero"/> if the window was not found.</returns>
     private static IntPtr FindProcessWindowHandle(int processId)
     {
-        IntPtr result = IntPtr.Zero;
+        IntPtr exactMatch = IntPtr.Zero;
+        IntPtr fallback = IntPtr.Zero;
 
         EnumWindows((hWnd, lParam) =>
         {
             GetWindowThreadProcessId(hWnd, out uint pid);
-            if (pid == (uint)processId)
+            if (pid != (uint)processId)
+                return true;
+
+            if (GetWindow(hWnd, GW_OWNER) != IntPtr.Zero)
+                return true;
+
+            if (!TryClassifyProcessWindow(hWnd, out bool isMainTitle))
+                return true;
+
+            if (isMainTitle)
             {
-                result = hWnd;
+                exactMatch = hWnd;
                 return false;
             }
+
+            if (fallback == IntPtr.Zero)
+                fallback = hWnd;
 
             return true;
         }, IntPtr.Zero);
 
-        return result;
+        return exactMatch != IntPtr.Zero ? exactMatch : fallback;
+    }
+
+    private static unsafe bool TryClassifyProcessWindow(IntPtr hWnd, out bool isMainTitle)
+    {
+        isMainTitle = false;
+
+        char* titleBuf = stackalloc char[64];
+        int titleLen = GetWindowTextW(hWnd, titleBuf, 64);
+        if (titleLen <= 0)
+            return false;
+
+        var title = new ReadOnlySpan<char>(titleBuf, titleLen);
+        if (title.Equals("LMP Tray", StringComparison.Ordinal))
+            return false;
+
+        char* classBuf = stackalloc char[64];
+        int classLen = GetClassNameW(hWnd, classBuf, 64);
+        if (classLen > 0)
+        {
+            var className = new ReadOnlySpan<char>(classBuf, classLen);
+            if (className.Equals("LMPTrayWindow", StringComparison.Ordinal) ||
+                className.Equals("MSCTFIME UI", StringComparison.Ordinal) ||
+                className.Equals("Default IME", StringComparison.Ordinal) ||
+                className.Equals("OleMainThreadWndClass", StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        isMainTitle = title.Equals("Lite Music Player", StringComparison.Ordinal);
+        return true;
     }
 
     private static string EscapeShell(string s) =>
@@ -404,6 +452,8 @@ public sealed partial class SingleInstanceGuard : IDisposable
         s.Replace("\\", @"\\\\").Replace("\"", "\\\"");
 
     #region Win32 P/Invoke
+
+    private const uint GW_OWNER = 4;
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -421,6 +471,15 @@ public sealed partial class SingleInstanceGuard : IDisposable
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [LibraryImport("user32.dll")]
+    private static partial IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowTextW")]
+    private static unsafe partial int GetWindowTextW(IntPtr hWnd, char* lpString, int nMaxCount);
+
+    [LibraryImport("user32.dll", EntryPoint = "GetClassNameW")]
+    private static unsafe partial int GetClassNameW(IntPtr hWnd, char* lpClassName, int nMaxCount);
 
     [LibraryImport("user32.dll")]
     private static partial nint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);

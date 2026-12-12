@@ -52,6 +52,16 @@ internal sealed partial class TrayManager : IDisposable
     private const int WM_MOUSEMOVE = 0x0200;
     private const int WM_LBUTTONDBLCLK = 0x0203;
     private const int WM_DESTROY = 0x0002;
+    private const uint WM_SETTINGCHANGE = 0x001A;
+    private const uint WM_DISPLAYCHANGE = 0x007E;
+    private const uint WM_POWERBROADCAST = 0x0218;
+    private const uint WM_WTSSESSION_CHANGE = 0x02B1;
+    private const nint SPI_SETWORKAREA = 0x002F;
+    private const nint PBT_APMRESUMESUSPEND = 0x0007;
+    private const nint PBT_APMRESUMEAUTOMATIC = 0x0012;
+    private const nint WTS_SESSION_UNLOCK = 0x8;
+    private const uint NOTIFY_FOR_THIS_SESSION = 0;
+    private const uint MSGFLT_ALLOW = 1;
 
     /// <summary>
     /// V4 sends WM_CONTEXTMENU along with WM_RBUTTONUP on right-click.
@@ -62,8 +72,6 @@ internal sealed partial class TrayManager : IDisposable
     // NIN_ notifications (V4: received as LOWORD(lParam))
     /// <summary>Cursor entered icon bounding area (Shell_NotifyIcon V4).</summary>
     private const int NIN_POPUPOPEN = 0x0406;
-    /// <summary>Cursor left icon bounding area (Shell_NotifyIcon V4).</summary>
-    private const int NIN_POPUPCLOSE = 0x0407;
 
     /// <summary>
     /// V4: User clicked (select) the icon. Preferred over WM_LBUTTONUP.
@@ -88,7 +96,7 @@ internal sealed partial class TrayManager : IDisposable
 
     /// <summary>
     /// Windows Vista+. Instructs the Shell to show the standard tooltip when using NOTIFYICON_VERSION_4.
-    /// 
+    ///
     /// <para><b>CRITICAL:</b> Without this flag under V4, tooltips are suppressed (the shell expects
     /// the application to render its own popup on NIN_POPUPOPEN).
     /// The flag remains effective only until the next Shell_NotifyIcon call —
@@ -97,7 +105,7 @@ internal sealed partial class TrayManager : IDisposable
     private const int NIF_SHOWTIP = 0x80;
 
     /// <summary>
-    /// V4 is required to receive NIN_POPUPOPEN/NIN_POPUPCLOSE/NIN_SELECT/WM_CONTEXTMENU.
+    /// V4 is required to receive NIN_POPUPOPEN/NIN_SELECT/WM_CONTEXTMENU.
     /// WM_MOUSEWHEEL is intercepted via a lazy Mouse Hook on a dedicated thread.
     /// </summary>
     private const int NOTIFYICON_VERSION_4 = 4;
@@ -108,6 +116,9 @@ internal sealed partial class TrayManager : IDisposable
     /// <summary>Minimum interval for updating tooltips on hover (ms).</summary>
     private const int TooltipRefreshIntervalMs = 2000;
 
+    /// <summary>Suppression window so hover refresh does not clobber the volume-accent tooltip (ms).</summary>
+    private const int VolumeAccentHoldMs = 3200;
+
     /// <summary>
     /// Auto-removal timeout for the mouse hook after the last hover/wheel event (ms).
     /// 2 seconds is sufficient for comfortable scrolling with pauses.
@@ -117,23 +128,53 @@ internal sealed partial class TrayManager : IDisposable
     /// <summary>Lifetime of the tray icon RECT cache (ms).</summary>
     private const int IconRectCacheTtlMs = 5000;
 
-    /// <summary>Custom message to control the hook from the UI thread → hook thread.</summary>
+    /// <summary>Minimum retry interval when Shell_NotifyIconGetRect has not yet populated a valid RECT (ms).</summary>
+    private const int IconRectInvalidRetryMs = 500;
+
+    /// <summary>Debounce delay before probing shell icon liveness after display/power/session broadcasts (ms).</summary>
+    private const int DeferredShellProbeDelayMs = 1200;
+
+    /// <summary>Custom messages to control the hook from the UI thread to the hook thread (FIFO).</summary>
     private const int WM_APP_INSTALL_HOOK = WM_USER + 100;
     private const int WM_APP_UNINSTALL_HOOK = WM_USER + 101;
     private const int WM_APP_SHUTDOWN = WM_USER + 102;
+    private const int WM_APP_REFRESH_RECT = WM_USER + 103;
+
+    /// <summary>Bounded backoff delays (ms) when explorer.exe is restarting and rejects NIM_ADD transiently.</summary>
+    private static readonly int[] IconRecoveryDelaysMs = [500, 1500, 3000, 5000, 8000];
 
     #endregion
 
     #region Win32 Imports — Shell & Window
 
 #pragma warning disable SYSLIB1054
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool Shell_NotifyIconW(int dwMessage, ref NOTIFYICONDATAW lpData);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern ushort RegisterClassW(ref WNDCLASSW lpWndClass);
 #pragma warning restore SYSLIB1054
+
+    [LibraryImport("user32.dll", EntryPoint = "UnregisterClassW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool UnregisterClassW(string lpClassName, IntPtr hInstance);
+
+    [LibraryImport("user32.dll", EntryPoint = "RegisterWindowMessageW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial uint RegisterWindowMessageW(string lpString);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ChangeWindowMessageFilterEx(
+        IntPtr hwnd, uint message, uint action, IntPtr pChangeFilterStruct);
+
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool WTSRegisterSessionNotification(IntPtr hWnd, uint dwFlags);
+
+    [LibraryImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool WTSUnRegisterSessionNotification(IntPtr hWnd);
 
     [LibraryImport("user32.dll", EntryPoint = "CreateWindowExW", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
     private static partial IntPtr CreateWindowExW(
@@ -144,6 +185,10 @@ internal sealed partial class TrayManager : IDisposable
     [LibraryImport("user32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool DestroyWindow(IntPtr hWnd);
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DestroyIcon(IntPtr hIcon);
 
     [LibraryImport("user32.dll", EntryPoint = "DefWindowProcW")]
     private static partial IntPtr DefWindowProcW(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
@@ -171,7 +216,7 @@ internal sealed partial class TrayManager : IDisposable
 
     /// <summary>
     /// GetMessage returns int: -1 (error), 0 (WM_QUIT), >0 (regular message).
-    /// Marshalling as bool is incorrect: -1 → true results in an infinite loop on error.
+    /// Marshalling as bool is incorrect: -1 -> true results in an infinite loop on error.
     /// </summary>
     [LibraryImport("user32.dll", EntryPoint = "GetMessageW", SetLastError = true)]
     private static partial int GetMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
@@ -310,13 +355,24 @@ internal sealed partial class TrayManager : IDisposable
 
     private IntPtr _hwnd;
     private IntPtr _hIcon;
+    private bool _ownsIcon;
+    private bool _wtsRegistered;
+    private uint _wmTaskbarCreated;
     private WndProcDelegate? _wndProc;
-    private bool _isVisible;
+    private volatile bool _isVisible;
+    private bool _wantVisible;
     private bool _disposed;
     private string _tooltip = "Lite Music Player";
 
     /// <summary>Custom Avalonia window for the tray context menu. Created lazily.</summary>
     private TrayPopupWindow? _popupWindow;
+
+    /// <summary>Bounded recovery timer for re-registering the icon if explorer.exe is mid-restart.</summary>
+    private Avalonia.Threading.DispatcherTimer? _iconRecoveryTimer;
+    private int _iconRecoveryAttempt;
+
+    /// <summary>Debounced probe timer triggered asynchronously after display/power/session broadcasts.</summary>
+    private Avalonia.Threading.DispatcherTimer? _shellProbeTimer;
 
     // Dedicated Hook Thread
 
@@ -355,16 +411,25 @@ internal sealed partial class TrayManager : IDisposable
     /// <summary>Popup visibility flag — volatile for lock-free reads from the hook thread.</summary>
     private volatile bool _isPopupVisible;
 
-    /// <summary>Flag indicating whether the hook is currently installed. Volatile for reads from the UI thread.</summary>
-    private volatile bool _isHookInstalled;
+    /// <summary>
+    /// UI-thread-only desired hook state.
+    /// Because all install/uninstall posts originate on the UI thread and Win32 thread queues are strictly FIFO,
+    /// the hook thread always converges to this exact state without lock-free CAS races.
+    /// </summary>
+    private bool _hookRequested;
 
-    // Tray icon RECT cache
+    // Tray icon RECT cache (written exclusively on the hook thread, never inside LowLevelMouseProc)
     private RECT _cachedIconRect;
-    private long _iconRectCacheTime;
     private volatile bool _iconRectCacheValid;
 
-    /// <summary>Timestamp of the last tooltip update on hover.</summary>
-    private DateTime _lastTooltipRefresh = DateTime.MinValue;
+    /// <summary>UI-thread timestamp of the last WM_APP_INSTALL_HOOK / WM_APP_REFRESH_RECT request.</summary>
+    private long _lastRectRefreshRequestTick;
+
+    /// <summary>Timestamp of the last tooltip update on hover (Environment.TickCount64).</summary>
+    private long _lastTooltipRefreshTick;
+
+    /// <summary>Tick until which hover tooltip refresh is suppressed so volume-accent stays visible.</summary>
+    private long _volumeAccentUntilTick;
 
     /// <summary>
     /// Timestamp of the last window toggle (Environment.TickCount64).
@@ -446,7 +511,17 @@ internal sealed partial class TrayManager : IDisposable
         {
             int error = Marshal.GetLastWin32Error();
             Log.Error($"[TrayManager] CreateWindow failed, error={error}");
+            return;
         }
+
+        _wmTaskbarCreated = RegisterWindowMessageW("TaskbarCreated");
+        if (_wmTaskbarCreated != 0)
+        {
+            // Allow TaskbarCreated even if the app runs elevated (UIPI).
+            ChangeWindowMessageFilterEx(_hwnd, _wmTaskbarCreated, MSGFLT_ALLOW, IntPtr.Zero);
+        }
+
+        _wtsRegistered = WTSRegisterSessionNotification(_hwnd, NOTIFY_FOR_THIS_SESSION);
     }
 
     #endregion
@@ -457,36 +532,23 @@ internal sealed partial class TrayManager : IDisposable
     /// Shows the icon in the system tray.
     /// The mouse hook is NOT installed — it will be installed lazily on hover.
     /// </summary>
-    public void Show(IntPtr? iconHandle = null)
+    public void Show(IntPtr? iconHandle = null, bool ownsIcon = false)
     {
-        if (_isVisible || _hwnd == IntPtr.Zero) return;
+        if (_disposed || _hwnd == IntPtr.Zero) return;
 
         if (iconHandle.HasValue && iconHandle.Value != IntPtr.Zero)
-            _hIcon = iconHandle.Value;
+            ReplaceIconHandle(iconHandle.Value, ownsIcon);
 
         if (_hIcon == IntPtr.Zero)
-            _hIcon = LoadDefaultIcon();
+            ReplaceIconHandle(LoadDefaultIcon(), ownsHandle: false);
 
-        var nid = CreateNotifyIconData();
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = _hIcon;
-        nid.szTip = TruncateTooltip(_tooltip);
+        _wantVisible = true;
+        if (_isVisible) return;
 
-        bool result = Shell_NotifyIconW(NIM_ADD, ref nid);
-
-        if (result)
+        if (!TryAddIconToShell())
         {
-            nid.uTimeoutOrVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, ref nid);
-
-            _isVisible = true;
-            Log.Debug("[TrayManager] Icon shown (hook will be installed on hover)");
-        }
-        else
-        {
-            int error = Marshal.GetLastWin32Error();
-            Log.Warn($"[TrayManager] Shell_NotifyIcon ADD failed, error={error}");
+            _iconRecoveryAttempt = 0;
+            ScheduleIconRecovery();
         }
     }
 
@@ -495,61 +557,88 @@ internal sealed partial class TrayManager : IDisposable
     /// </summary>
     public void Hide()
     {
-        if (!_isVisible || _hwnd == IntPtr.Zero) return;
-
+        _wantVisible = false;
+        StopIconRecovery();
+        StopDeferredShellProbe();
         RequestUninstallHook();
+        RemoveIconFromShell();
+    }
 
-        var nid = CreateNotifyIconData();
-        Shell_NotifyIconW(NIM_DELETE, ref nid);
-        _isVisible = false;
-        _iconRectCacheValid = false;
+    /// <summary>
+    /// Verifies that the icon is still registered in the Windows Shell and restores it if dropped
+    /// (e.g., after sleep/wake, session unlock, display change, or Windows 11 taskbar island reset).
+    /// Zero-flicker no-op when the icon is already intact.
+    /// </summary>
+    public void EnsureIconPresent()
+    {
+        if (_disposed || !_wantVisible || _hwnd == IntPtr.Zero) return;
 
-        Log.Debug("[TrayManager] Icon hidden");
+        if (_isVisible && TryModifyTooltipInShell(_tooltip))
+            return;
+
+        RestoreIconAfterShellReset("probe");
     }
 
     /// <summary>
     /// Updates the tray icon tooltip text.
-    /// 
+    ///
     /// <para><b>NIF_SHOWTIP:</b> Passed on EVERY NIM_MODIFY — otherwise tooltip is reset under V4.</para>
-    /// 
+    ///
     /// <para><b>forceRefresh:</b> When <c>true</c>, sets szTip to empty first, then to the actual string.
     /// Forces the shell to immediately refresh the tooltip window.</para>
     /// </summary>
     public void SetTooltip(string text, bool forceRefresh = false)
     {
+        string previousTooltip = _tooltip;
         _tooltip = text;
 
-        if (!_isVisible || _hwnd == IntPtr.Zero) return;
+        if (_disposed || !_wantVisible || _hwnd == IntPtr.Zero) return;
 
-        if (forceRefresh)
+        if (!_isVisible)
         {
-            var clearNid = CreateNotifyIconData();
-            clearNid.uFlags = NIF_TIP | NIF_SHOWTIP;
-            clearNid.szTip = "";
-            Shell_NotifyIconW(NIM_MODIFY, ref clearNid);
+            RestoreIconAfterShellReset("tooltip-update");
+            return;
         }
 
-        var nid = CreateNotifyIconData();
-        nid.uFlags = NIF_TIP | NIF_SHOWTIP;
-        nid.szTip = TruncateTooltip(text);
-        Shell_NotifyIconW(NIM_MODIFY, ref nid);
+        if (!forceRefresh && string.Equals(previousTooltip, text, StringComparison.Ordinal))
+            return;
+
+        if (forceRefresh && !TryModifyTooltipInShell(""))
+        {
+            RestoreIconAfterShellReset("tooltip-clear-failed");
+            return;
+        }
+
+        if (!TryModifyTooltipInShell(text))
+        {
+            RestoreIconAfterShellReset("tooltip-modify-failed");
+        }
     }
 
     /// <summary>
     /// Updates the system tray icon.
     /// NIF_SHOWTIP is passed to avoid resetting the tooltip display.
     /// </summary>
-    public void SetIcon(IntPtr iconHandle)
+    public void SetIcon(IntPtr iconHandle, bool ownsHandle = false)
     {
-        _hIcon = iconHandle;
+        ReplaceIconHandle(iconHandle, ownsHandle);
 
-        if (!_isVisible || _hwnd == IntPtr.Zero) return;
+        if (_disposed || !_wantVisible || _hwnd == IntPtr.Zero) return;
+
+        if (!_isVisible)
+        {
+            RestoreIconAfterShellReset("icon-update");
+            return;
+        }
 
         var nid = CreateNotifyIconData();
         nid.uFlags = NIF_ICON | NIF_SHOWTIP;
-        nid.hIcon = iconHandle;
+        nid.hIcon = _hIcon;
 
-        Shell_NotifyIconW(NIM_MODIFY, ref nid);
+        if (!Shell_NotifyIconW(NIM_MODIFY, ref nid))
+        {
+            RestoreIconAfterShellReset("icon-modify-failed");
+        }
     }
 
     /// <summary>
@@ -567,6 +656,7 @@ internal sealed partial class TrayManager : IDisposable
     /// </summary>
     public void UpdateTooltipWithVolumeAccent()
     {
+        _volumeAccentUntilTick = Environment.TickCount64 + VolumeAccentHoldMs;
         int volume = _playerControl.GetCurrentVolume();
         SetTooltip(
             TrayTooltipHelper.FormatWithVolumeAccent(_playerControl.CurrentTrack, volume),
@@ -574,15 +664,195 @@ internal sealed partial class TrayManager : IDisposable
     }
 
     /// <summary>
-    /// Immediately unhooks and commits volume.
+    /// Immediately unhooks the mouse hook.
     /// Called from MainWindow on window activation.
     /// </summary>
     public void ForceUninstallHook()
     {
-        if (!_isHookInstalled) return;
+        if (!_hookRequested) return;
 
         RequestUninstallHook();
         Log.Debug("[TrayManager] Hook force-uninstalled (window activated)");
+    }
+
+    private void ReplaceIconHandle(IntPtr newHandle, bool ownsHandle)
+    {
+        if (_hIcon == newHandle)
+        {
+            _ownsIcon |= ownsHandle;
+            return;
+        }
+
+        if (_ownsIcon && _hIcon != IntPtr.Zero)
+        {
+            DestroyIcon(_hIcon);
+        }
+
+        _hIcon = newHandle;
+        _ownsIcon = ownsHandle;
+    }
+
+    private bool TryAddIconToShell()
+    {
+        if (_hwnd == IntPtr.Zero) return false;
+
+        if (_hIcon == IntPtr.Zero)
+            ReplaceIconHandle(LoadDefaultIcon(), ownsHandle: false);
+
+        var nid = CreateNotifyIconData();
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        nid.uCallbackMessage = WM_TRAYICON;
+        nid.hIcon = _hIcon;
+        nid.szTip = TruncateTooltip(_tooltip);
+
+        if (!Shell_NotifyIconW(NIM_ADD, ref nid))
+        {
+            int error = Marshal.GetLastWin32Error();
+            Log.Warn($"[TrayManager] Shell_NotifyIcon ADD failed, error={error}");
+            return false;
+        }
+
+        nid.uTimeoutOrVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, ref nid);
+
+        _isVisible = true;
+        _iconRectCacheValid = false;
+        StopIconRecovery();
+        Log.Debug("[TrayManager] Icon shown (hook will be installed on hover)");
+        return true;
+    }
+
+    private bool TryModifyTooltipInShell(string text)
+    {
+        var nid = CreateNotifyIconData();
+        nid.uFlags = NIF_TIP | NIF_SHOWTIP;
+        nid.szTip = TruncateTooltip(text);
+        return Shell_NotifyIconW(NIM_MODIFY, ref nid);
+    }
+
+    private void RemoveIconFromShell()
+    {
+        if (!_isVisible || _hwnd == IntPtr.Zero) return;
+
+        var nid = CreateNotifyIconData();
+        Shell_NotifyIconW(NIM_DELETE, ref nid);
+        _isVisible = false;
+        _iconRectCacheValid = false;
+        Log.Debug("[TrayManager] Icon hidden");
+    }
+
+    /// <summary>
+    /// Re-registers the tray icon after Explorer/Shell reset or silent drop on Windows 11.
+    /// If NIM_ADD returns false because the icon still exists (e.g., DPI-only TaskbarCreated),
+    /// confirms liveness and V4 callback bindings via NIM_MODIFY + NIM_SETVERSION before scheduling retries.
+    /// </summary>
+    private void RestoreIconAfterShellReset(
+        string reason,
+        bool fromRetryTimer = false,
+        bool resetRetries = false)
+    {
+        if (_disposed || !_wantVisible || _hwnd == IntPtr.Zero) return;
+
+        _iconRectCacheValid = false;
+
+        if (resetRetries || (!fromRetryTimer && _iconRecoveryTimer is not { IsEnabled: true }))
+        {
+            _iconRecoveryAttempt = 0;
+        }
+
+        if (TryAddIconToShell())
+        {
+            Log.Info($"[TrayManager] Tray icon restored ({reason})");
+            return;
+        }
+
+        var verifyNid = CreateNotifyIconData();
+        verifyNid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        verifyNid.uCallbackMessage = WM_TRAYICON;
+        verifyNid.hIcon = _hIcon;
+        verifyNid.szTip = TruncateTooltip(_tooltip);
+
+        if (Shell_NotifyIconW(NIM_MODIFY, ref verifyNid))
+        {
+            verifyNid.uTimeoutOrVersion = NOTIFYICON_VERSION_4;
+            Shell_NotifyIconW(NIM_SETVERSION, ref verifyNid);
+            _isVisible = true;
+            StopIconRecovery();
+            return;
+        }
+
+        _isVisible = false;
+        ScheduleIconRecovery();
+    }
+
+    private void ScheduleIconRecovery()
+    {
+        if (_disposed || !_wantVisible) return;
+
+        if (_iconRecoveryAttempt >= IconRecoveryDelaysMs.Length)
+        {
+            Log.Warn("[TrayManager] Icon recovery retries exhausted; waiting for TaskbarCreated or next update");
+            return;
+        }
+
+        int delayMs = IconRecoveryDelaysMs[_iconRecoveryAttempt++];
+
+        if (_iconRecoveryTimer == null)
+        {
+            _iconRecoveryTimer = new Avalonia.Threading.DispatcherTimer();
+            _iconRecoveryTimer.Tick += OnIconRecoveryTick;
+        }
+
+        _iconRecoveryTimer.Stop();
+        _iconRecoveryTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
+        _iconRecoveryTimer.Start();
+    }
+
+    private void StopIconRecovery()
+    {
+        _iconRecoveryAttempt = 0;
+        _iconRecoveryTimer?.Stop();
+    }
+
+    private void OnIconRecoveryTick(object? sender, EventArgs e)
+    {
+        _iconRecoveryTimer?.Stop();
+
+        if (_disposed || !_wantVisible || _isVisible)
+        {
+            _iconRecoveryAttempt = 0;
+            return;
+        }
+
+        RestoreIconAfterShellReset("retry", fromRetryTimer: true);
+    }
+
+    private void ScheduleDeferredShellProbe()
+    {
+        if (_disposed || !_wantVisible) return;
+
+        if (_shellProbeTimer == null)
+        {
+            _shellProbeTimer = new Avalonia.Threading.DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(DeferredShellProbeDelayMs)
+            };
+            _shellProbeTimer.Tick += OnDeferredShellProbeTick;
+        }
+
+        _shellProbeTimer.Stop();
+        _shellProbeTimer.Start();
+    }
+
+    private void StopDeferredShellProbe()
+    {
+        _shellProbeTimer?.Stop();
+    }
+
+    private void OnDeferredShellProbeTick(object? sender, EventArgs e)
+    {
+        _shellProbeTimer?.Stop();
+        EnsureIconPresent();
     }
 
     private NOTIFYICONDATAW CreateNotifyIconData()
@@ -611,7 +881,8 @@ internal sealed partial class TrayManager : IDisposable
     #region Icon RECT Cache
 
     /// <summary>
-    /// Updates the cached tray icon RECT via P/Invoke.
+    /// Updates the cached tray icon RECT via P/Invoke on the hook thread
+    /// (never called synchronously inside LowLevelMouseProc).
     /// </summary>
     private void RefreshIconRectCache()
     {
@@ -633,20 +904,13 @@ internal sealed partial class TrayManager : IDisposable
         {
             _iconRectCacheValid = false;
         }
-
-        Volatile.Write(ref _iconRectCacheTime, Environment.TickCount64);
     }
 
     /// <summary>
-    /// Checks cursor position relative to the cached RECT.
-    /// Updates the cache if TTL has expired.
+    /// Checks cursor position relative to the cached RECT purely in memory (zero IPC in hook callback).
     /// </summary>
     private bool IsCursorOverTrayIconCached(int cursorX, int cursorY)
     {
-        long now = Environment.TickCount64;
-        if (now - Volatile.Read(ref _iconRectCacheTime) > IconRectCacheTtlMs)
-            RefreshIconRectCache();
-
         if (!_iconRectCacheValid)
             return false;
 
@@ -703,6 +967,10 @@ internal sealed partial class TrayManager : IDisposable
                     UninstallHookOnThread();
                     break;
 
+                case WM_APP_REFRESH_RECT:
+                    RefreshIconRectCache();
+                    break;
+
                 case WM_APP_SHUTDOWN:
                     UninstallHookOnThread();
                     return;
@@ -723,7 +991,12 @@ internal sealed partial class TrayManager : IDisposable
     /// </summary>
     private void InstallHookOnThread()
     {
-        if (_mouseHookHandle != IntPtr.Zero) return;
+        if (_mouseHookHandle != IntPtr.Zero)
+        {
+            RefreshIconRectCache();
+            return;
+        }
+
         if (_mouseHookDelegate == null) return;
 
         IntPtr funcPtr = Marshal.GetFunctionPointerForDelegate(_mouseHookDelegate);
@@ -738,9 +1011,7 @@ internal sealed partial class TrayManager : IDisposable
             return;
         }
 
-        _isHookInstalled = true;
         RefreshIconRectCache();
-
         Log.Debug("[TrayManager] Mouse hook installed (lazy, on hover)");
     }
 
@@ -754,7 +1025,6 @@ internal sealed partial class TrayManager : IDisposable
         {
             UnhookWindowsHookEx(_mouseHookHandle);
             _mouseHookHandle = IntPtr.Zero;
-            _isHookInstalled = false;
             Log.Debug("[TrayManager] Mouse hook uninstalled");
         }
     }
@@ -765,19 +1035,33 @@ internal sealed partial class TrayManager : IDisposable
 
     /// <summary>
     /// Requests hook installation via PostThreadMessage to the hook thread.
-    /// Called from the UI thread (WndProc) when hovering over the icon.
+    /// Called strictly from the UI thread (WndProc) when hovering over the icon.
     /// </summary>
     private void RequestInstallHook()
     {
-        Volatile.Write(ref _lastHookActivityTime, Environment.TickCount64);
-
-        if (_isHookInstalled) return;
+        long now = Environment.TickCount64;
+        Volatile.Write(ref _lastHookActivityTime, now);
 
         uint threadId = _hookThreadId;
         if (threadId == 0) return;
 
-        PostThreadMessage(threadId, WM_APP_INSTALL_HOOK, IntPtr.Zero, IntPtr.Zero);
-        StartHookTimeoutTimer();
+        if (!_hookRequested)
+        {
+            if (!PostThreadMessage(threadId, WM_APP_INSTALL_HOOK, IntPtr.Zero, IntPtr.Zero))
+                return;
+
+            _hookRequested = true;
+            _lastRectRefreshRequestTick = now;
+            StartHookTimeoutTimer();
+            return;
+        }
+
+        int minRefreshInterval = _iconRectCacheValid ? IconRectCacheTtlMs : IconRectInvalidRetryMs;
+        if (now - _lastRectRefreshRequestTick >= minRefreshInterval)
+        {
+            _lastRectRefreshRequestTick = now;
+            PostThreadMessage(threadId, WM_APP_REFRESH_RECT, IntPtr.Zero, IntPtr.Zero);
+        }
     }
 
     /// <summary>
@@ -787,8 +1071,11 @@ internal sealed partial class TrayManager : IDisposable
     {
         StopHookTimeoutTimer();
 
+        if (!_hookRequested) return;
+        _hookRequested = false;
+
         uint threadId = _hookThreadId;
-        if (threadId != 0 && _isHookInstalled)
+        if (threadId != 0)
         {
             PostThreadMessage(threadId, WM_APP_UNINSTALL_HOOK, IntPtr.Zero, IntPtr.Zero);
         }
@@ -822,7 +1109,7 @@ internal sealed partial class TrayManager : IDisposable
     /// </summary>
     private void OnHookTimeoutTick(object? sender, EventArgs e)
     {
-        if (!_isHookInstalled)
+        if (!_hookRequested)
         {
             StopHookTimeoutTimer();
             return;
@@ -840,27 +1127,25 @@ internal sealed partial class TrayManager : IDisposable
     #region Mouse Hook Callback (runs on Hook Thread)
 
     /// <summary>
-    /// Callback low-level mouse hook.
+    /// Callback low-level mouse hook (zero cross-process IPC, zero allocations).
     /// </summary>
-    private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    private unsafe IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode < HC_ACTION || (int)wParam != WM_MOUSEWHEEL_MSG)
             return CallNextHookEx(_mouseHookHandle, nCode, wParam, lParam);
 
-        if (!_isVisible || _isPopupVisible)
+        if (!_isVisible || _isPopupVisible || lParam == IntPtr.Zero)
             return CallNextHookEx(_mouseHookHandle, nCode, wParam, lParam);
 
-        int cursorX = Marshal.ReadInt32(lParam, 0);
-        int cursorY = Marshal.ReadInt32(lParam, 4);
+        MSLLHOOKSTRUCT hookData = *(MSLLHOOKSTRUCT*)lParam;
 
-        if (!IsCursorOverTrayIconCached(cursorX, cursorY))
+        if (!IsCursorOverTrayIconCached(hookData.pt.X, hookData.pt.Y))
             return CallNextHookEx(_mouseHookHandle, nCode, wParam, lParam);
 
         // Wheel event over icon
         Volatile.Write(ref _lastHookActivityTime, Environment.TickCount64);
 
-        int mouseData = Marshal.ReadInt32(lParam, 8);
-        short wheelDelta = (short)(mouseData >> 16);
+        short wheelDelta = (short)(hookData.mouseData >> 16);
         int volumeDelta = wheelDelta > 0 ? VolumeStep : -VolumeStep;
 
         Avalonia.Threading.Dispatcher.UIThread.Post(() =>
@@ -877,10 +1162,37 @@ internal sealed partial class TrayManager : IDisposable
     #region Window Procedure & Toggle Debounce
 
     /// <summary>
-    /// Window message handler for Shell_NotifyIcon V4.
+    /// Window message handler for Shell_NotifyIcon V4 and Windows shell recovery notifications.
+    /// All Shell_NotifyIconW recovery calls are dispatched out of WndProc to avoid broadcast IPC deadlocks.
     /// </summary>
     private IntPtr WndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam)
     {
+        if (_wmTaskbarCreated != 0 && uMsg == _wmTaskbarCreated)
+        {
+            _iconRectCacheValid = false;
+            if (_wantVisible && !_disposed)
+            {
+                Avalonia.Threading.Dispatcher.UIThread.Post(
+                    () => RestoreIconAfterShellReset("TaskbarCreated", resetRetries: true));
+            }
+
+            return IntPtr.Zero;
+        }
+
+        if (uMsg == WM_DISPLAYCHANGE ||
+            (uMsg == WM_POWERBROADCAST && wParam is PBT_APMRESUMEAUTOMATIC or PBT_APMRESUMESUSPEND) ||
+            (uMsg == WM_WTSSESSION_CHANGE && wParam == WTS_SESSION_UNLOCK) ||
+            (uMsg == WM_SETTINGCHANGE && wParam == SPI_SETWORKAREA))
+        {
+            _iconRectCacheValid = false;
+            if (_wantVisible && !_disposed)
+            {
+                ScheduleDeferredShellProbe();
+            }
+
+            return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+        }
+
         if (uMsg == WM_TRAYICON)
         {
             int eventId = (int)(lParam.ToInt64() & 0xFFFF);
@@ -899,19 +1211,17 @@ internal sealed partial class TrayManager : IDisposable
                 case WM_MOUSEMOVE:
                     RequestInstallHook();
 
-                    var now = DateTime.UtcNow;
-                    if ((now - _lastTooltipRefresh).TotalMilliseconds > TooltipRefreshIntervalMs)
+                    long now = Environment.TickCount64;
+                    if (now >= _volumeAccentUntilTick &&
+                        now - _lastTooltipRefreshTick > TooltipRefreshIntervalMs)
                     {
-                        _lastTooltipRefresh = now;
+                        _lastTooltipRefreshTick = now;
                         UpdateTooltipFromPlayerState();
                     }
                     break;
 
                 case NIN_POPUPOPEN:
                     RequestInstallHook();
-                    break;
-
-                case NIN_POPUPCLOSE:
                     break;
             }
 
@@ -920,7 +1230,7 @@ internal sealed partial class TrayManager : IDisposable
 
         if (uMsg == WM_DESTROY)
         {
-            Hide();
+            RemoveIconFromShell();
             return IntPtr.Zero;
         }
 
@@ -996,9 +1306,19 @@ internal sealed partial class TrayManager : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _wantVisible = false;
+        _hookRequested = false;
+
+        StopIconRecovery();
+        _iconRecoveryTimer = null;
+
+        StopDeferredShellProbe();
+        _shellProbeTimer = null;
 
         StopHookTimeoutTimer();
         _hookTimeoutTimer = null;
+
+        RemoveIconFromShell();
 
         uint threadId = _hookThreadId;
         if (threadId != 0)
@@ -1008,16 +1328,28 @@ internal sealed partial class TrayManager : IDisposable
         }
         _hookThreadReady.Dispose();
 
-        Hide();
-
         try { _popupWindow?.Close(); }
         catch { /* ignore */ }
         _popupWindow = null;
 
         if (_hwnd != IntPtr.Zero)
         {
+            if (_wtsRegistered)
+            {
+                WTSUnRegisterSessionNotification(_hwnd);
+                _wtsRegistered = false;
+            }
+
             DestroyWindow(_hwnd);
             _hwnd = IntPtr.Zero;
+            UnregisterClassW(WindowClassName, GetModuleHandleW(null));
+        }
+
+        if (_ownsIcon && _hIcon != IntPtr.Zero)
+        {
+            DestroyIcon(_hIcon);
+            _hIcon = IntPtr.Zero;
+            _ownsIcon = false;
         }
 
         _wndProc = null;

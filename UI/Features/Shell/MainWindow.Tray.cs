@@ -65,12 +65,26 @@ public partial class MainWindow
                 Avalonia.Threading.Dispatcher.UIThread.Post(() => HandleTrayVolumeChanged(vol)),
             isWindowVisible: () => IsVisible && !_isInTray && WindowState != WindowState.Minimized);
 
-        _trayManager.SetIcon(LoadWindowsIcon());
+        var (hIcon, ownsIcon) = LoadWindowsIcon();
+        _trayManager.SetIcon(hIcon, ownsIcon);
         _trayManager.Show();
         _trayManager.UpdateTooltipFromPlayerState();
 
         Log.Debug("[Tray] Windows TrayManager created");
     }
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetModuleHandleW", StringMarshalling = StringMarshalling.Utf16)]
+    [SupportedOSPlatform("windows")]
+    private static partial IntPtr GetModuleHandleW(string? lpModuleName);
+
+    [LibraryImport("user32.dll")]
+    [SupportedOSPlatform("windows")]
+    private static partial int GetSystemMetrics(int nIndex);
+
+    [LibraryImport("user32.dll", EntryPoint = "LoadImageW", SetLastError = true)]
+    [SupportedOSPlatform("windows")]
+    private static partial IntPtr LoadImageFromResource(
+        IntPtr hInst, IntPtr name, uint type, int cx, int cy, uint load);
 
     [LibraryImport("user32.dll", EntryPoint = "LoadImageW",
         StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
@@ -84,18 +98,35 @@ public partial class MainWindow
 
     private const uint IMAGE_ICON = 1;
     private const uint LR_LOADFROMFILE = 0x0010;
+    private const int SM_CXSMICON = 49;
+    private const int SM_CYSMICON = 50;
+    private const nint IDI_APPLICATION = 32512;
 
     [SupportedOSPlatform("windows")]
-    private static IntPtr LoadWindowsIcon()
+    private static (IntPtr Handle, bool OwnsHandle) LoadWindowsIcon()
     {
-        const string iconPath = "avares://LMP/Assets/app.ico";
+        int cx = GetSystemMetrics(SM_CXSMICON);
+        int cy = GetSystemMetrics(SM_CYSMICON);
 
+        // 1. Prefer the embedded PE application icon resource (zero temp-file disk I/O).
+        IntPtr hModule = GetModuleHandleW(null);
+        if (hModule != IntPtr.Zero)
+        {
+            IntPtr hResIcon = LoadImageFromResource(hModule, IDI_APPLICATION, IMAGE_ICON, cx, cy, 0);
+            if (hResIcon != IntPtr.Zero)
+                return (hResIcon, true);
+        }
+
+        // 2. Fallback for host-launched builds (e.g. dotnet LMP.dll): load from Avalonia asset.
+        const string iconPath = "avares://LMP/Assets/app.ico";
         try
         {
             var uri = new Uri(iconPath);
             if (Avalonia.Platform.AssetLoader.Exists(uri))
             {
-                string tempPath = Path.Combine(Path.GetTempPath(), "lmp_tray_icon.ico");
+                string tempPath = Path.Combine(
+                    Path.GetTempPath(),
+                    $"lmp_tray_icon_{Environment.ProcessId}.ico");
 
                 using (var source = Avalonia.Platform.AssetLoader.Open(uri))
                 using (var fs = File.Create(tempPath))
@@ -103,16 +134,17 @@ public partial class MainWindow
                     source.CopyTo(fs);
                 }
 
-                IntPtr hIcon = LoadImage(IntPtr.Zero, tempPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE);
+                IntPtr hIcon = LoadImage(IntPtr.Zero, tempPath, IMAGE_ICON, cx, cy, LR_LOADFROMFILE);
 
                 try { File.Delete(tempPath); } catch { }
 
-                if (hIcon != IntPtr.Zero) return hIcon;
+                if (hIcon != IntPtr.Zero)
+                    return (hIcon, true);
             }
         }
         catch { }
 
-        return LoadIconW(IntPtr.Zero, 32512);
+        return (LoadIconW(IntPtr.Zero, IDI_APPLICATION), false);
     }
 
     private void SetupAvaloniaTray()
@@ -231,7 +263,11 @@ public partial class MainWindow
     {
         _isInTray = true;
         _isMinimized = false;
-        _isDeactivated = false;
+
+        if (OperatingSystem.IsWindows())
+        {
+            _trayManager?.EnsureIconPresent();
+        }
 
         Hide();
         ApplySuspendLevel();
@@ -248,8 +284,6 @@ public partial class MainWindow
     {
         _isInTray = false;
         _isMinimized = false;
-        _isDeactivated = false;
-        _isRestoringFromTray = true;
 
         WindowState = WindowState.Normal;
         Show();
@@ -259,25 +293,12 @@ public partial class MainWindow
 
         _playerControl?.ForceSync();
 
-        _ = ClearRestoreGuardFallbackAsync();
-
         if (!OperatingSystem.IsWindows())
         {
             UpdateShowHideItemText();
         }
 
         Log.Info("[Window] Restored from tray");
-    }
-
-    private async Task ClearRestoreGuardFallbackAsync()
-    {
-        await Task.Delay(1500);
-
-        if (_isRestoringFromTray)
-        {
-            _isRestoringFromTray = false;
-            Log.Debug("[Window] Restore guard cleared by fallback");
-        }
     }
 
     private void SubscribeToPlayerControl()
@@ -316,24 +337,16 @@ public partial class MainWindow
     private void SubscribeWindowsPlayerControl()
     {
         _playerControl!.CurrentTrackChanged += OnWindowsTrackChanged;
-        _playerControl.IsPlayingChanged += OnWindowsPlayingChanged;
     }
 
     [SupportedOSPlatform("windows")]
     private void UnsubscribeWindowsPlayerControl()
     {
         _playerControl!.CurrentTrackChanged -= OnWindowsTrackChanged;
-        _playerControl.IsPlayingChanged -= OnWindowsPlayingChanged;
     }
 
     [SupportedOSPlatform("windows")]
     private void OnWindowsTrackChanged(TrackInfo? _)
-    {
-        Avalonia.Threading.Dispatcher.UIThread.Post(UpdateWindowsTooltip);
-    }
-
-    [SupportedOSPlatform("windows")]
-    private void OnWindowsPlayingChanged(bool _)
     {
         Avalonia.Threading.Dispatcher.UIThread.Post(UpdateWindowsTooltip);
     }
@@ -364,11 +377,7 @@ public partial class MainWindow
 
     private void OnNonWindowsPlayingChanged(bool isPlaying)
     {
-        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-        {
-            UpdatePlayPauseMenuText(isPlaying);
-            UpdateTrayTooltip();
-        });
+        Avalonia.Threading.Dispatcher.UIThread.Post(() => UpdatePlayPauseMenuText(isPlaying));
     }
 
     private void OnNonWindowsTrackChanged(TrackInfo? track)
@@ -406,7 +415,6 @@ public partial class MainWindow
 
         if (ViewModelBase.CurrentSuspendLevel != SuspendLevel.None)
         {
-            _isDeactivated = false;
             _isMinimized = false;
             ApplySuspendLevel();
         }
