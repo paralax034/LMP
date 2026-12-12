@@ -7,7 +7,7 @@
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <!-- Avalonia packages must only be updated synchronously -->
-    <AvaloniaVersion>12.2.0</AvaloniaVersion>
+    <AvaloniaVersion>12.2.1</AvaloniaVersion>
   </PropertyGroup>
 
   <ItemGroup Label="Avalonia">
@@ -22,19 +22,19 @@
 
   <ItemGroup Label="MVVM &amp; Extensions">
     <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
-    <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.0" />
+    <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
   </ItemGroup>
 
   <ItemGroup Label="Data &amp; Security">
-    <PackageVersion Include="Microsoft.Data.Sqlite" Version="11.0.0" />
-    <PackageVersion Include="System.Security.Cryptography.ProtectedData" Version="11.0.0" />
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="11.0.1" />
+    <PackageVersion Include="System.Security.Cryptography.ProtectedData" Version="11.0.1" />
     <PackageVersion Include="MemoryPack" Version="1.22.0" />
   </ItemGroup>
 
   <ItemGroup Label="Audio &amp; Scripting">
     <PackageVersion Include="Concentus" Version="2.2.3" />
     <PackageVersion Include="Concentus.Native" Version="1.5.2" />
-    <PackageVersion Include="Acornima" Version="1.9.2" />
+    <PackageVersion Include="Acornima" Version="1.9.3" />
   </ItemGroup>
 
   <ItemGroup Label="Platform Interop">
