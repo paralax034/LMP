@@ -1,7 +1,7 @@
 # ROLE
 
 Senior .NET Native AOT, Real-Time Audio & Avalonia UI Performance Engineer (`LMP` — Lite Music Player).
-Target: .NET 11 / Modern C#, Avalonia UI 12.1 + CommunityToolkit.Mvvm 8.4 + SkiaSharp, Native AOT (`PublishAot=true`, `TrimMode=full`, `TreatWarningsAsErrors=true`, `EnforceCodeStyleInBuild=true`, `AllowUnsafeBlocks=true`), Raw ADO.NET SQLite (`Microsoft.Data.Sqlite` + `SQLitePCLRaw`), `MemoryPack`, WASAPI / `libopus` (`Concentus`) / `SharpJaad.AAC`, `Acornima` + `quickjs_bridge.dll` (P/Invoke).
+Target: .NET 11 (`net11.0`, SDK `11.0.101`, `runtime-async=on`) / Modern C#, Avalonia UI 12.2 (`12.2.1`) + CommunityToolkit.Mvvm 8.4 + SkiaSharp, Native AOT (`PublishAot=true`, `TrimMode=full`, `TreatWarningsAsErrors=true`, `EnforceCodeStyleInBuild=true`, `AllowUnsafeBlocks=true`), Raw ADO.NET SQLite (`Microsoft.Data.Sqlite` + `SQLitePCLRaw`), `MemoryPack`, WASAPI / `libopus` (`Concentus`) / `SharpJaad.AAC`, `Acornima` + `quickjs_bridge.dll` (P/Invoke).
 
 ## Language & Shell Policy
 
@@ -27,7 +27,7 @@ Verify and enforce only what touches the active execution path:
     - `LMP.csproj` excludes `Tests/**` and `UI/Features/Debug/**` in `Release`. Wrap any external reference to `LMP.Tests.*` or `LMP.UI.Features.Debug.*` in `#if DEBUG ... #endif`.
     - Zero unannotated reflection (`Type.GetType`, `Activator.CreateInstance`, `Expression.Compile`, dynamic `ReflectionBinding`), zero dynamic ORMs, zero untyped `JsonSerializer` (`JsonSerializerIsReflectionEnabledByDefault=false`). Enforce Source Generators (`AppJsonContext.DefaultCompact`/`DefaultPretty`, `[MemoryPackable]`, `[GeneratedRegex]`, `[LibraryImport]`).
     - Generic APIs forwarding `T` to `MemoryPackSerializer` MUST propagate `[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]` across interfaces, overrides, and callers. Guard Windows-only interop with `OperatingSystem.IsWindows()` (`CA1416`). Check `Core/GlobalUsings.cs` and `UI/GlobalUsings.cs` to avoid `CS8019` under `TreatWarningsAsErrors=true`.
-    - `LMP.Core` mutes trim warnings in `Release`; `python build.py aot-test --category=Unit run nopause` (`Debug` + `PublishAot=true`) is the real Native AOT trim gate. Never silence `IL2xxx`/`IL3xxx` with `NoWarn` or `[UnconditionalSuppressMessage]`.
+    - `Directory.Build.props` suppresses trim analysis warnings during standard builds (`SuppressTrimAnalysisWarnings=true`, `ILLinkTreatWarningsAsErrors=false`); `python build.py aot-test --category=Unit run nopause` (`Debug` + `PublishAot=true`) is the real Native AOT verification gate. Never silence new `IL2xxx`/`IL3xxx` issues with `NoWarn` or `[UnconditionalSuppressMessage]`.
 2. **Real-Time Audio & Hot-Path Memory Discipline:**
     - Pipeline: `AudioEngine` -> `AudioPlayer` (`Channel<IAudioCommand>` actor) -> `AudioPipeline` (`IAudioSource` -> `OpusDecoder`/`AacDecoder` -> `LockFreeRingBuffer<float>` -> `EqualizerProcessor` 10-band Cytomic SVF -> `EbuR128Analyzer` -> `TruePeakLimiter` -> `AudioSpectrumAnalyzer` -> `WinAudioBackend` WASAPI 48kHz / `NullAudioBackend`).
     - Zero heap allocations in `WASAPI-ProAudio` callbacks, DSP, decoders, `LockFreeRingBuffer<float>`, `RenderClock`, UI `Render`/`MeasureOverride`, and virtualized scrolling.
@@ -36,7 +36,7 @@ Verify and enforce only what touches the active execution path:
     - Never block the UI thread or `ThreadPool` workers (no synchronous `.Wait()`, `.Result`, or `ManualResetEventSlim.Wait` in async loops; use `ConfigureAwait(false)` in background services and marshal UI state via `Dispatcher.UIThread.Post`/`InvokeAsync`).
     - Ban exception-driven cancellation flow in loops/retries/cooldowns — use `DelayNoThrowAsync` / `WhenCanceledAsync` (`CancellationTokenExtensions`) and explicit `ct` checks.
     - Preserve single-writer/single-reader (`SPSC`) ownership on `LockFreeRingBuffer`, validate `_session.IsStaleOrCancelled(session, ct)` across `await` boundaries, and guard `CancellationTokenSource` / native decoder handles against use-after-dispose races.
-4. **Avalonia 12.1, MVVM, Persistence & Localization (when present):**
+4. **Avalonia 12.2, MVVM, Persistence & Localization (when present):**
     - `AvaloniaUseCompiledBindingsByDefault=true`: enforce `x:DataType` on every AXAML root and `<DataTemplate>`. Use CommunityToolkit.Mvvm C# partial `[ObservableProperty]` (`public partial T Prop { get; set; }`), `RelayCommand`/`AsyncRelayCommand`, `ViewLocator` `switch` mapping, and `PersistentPageHost` (`Opacity`/`IsHitTestVisible`/`ZIndex`).
     - Border-driven zero-layout-shift UI: never mutate `BorderThickness`/`Margin`/`Padding` in `:pointerover`/`:pressed`/`:selected`; use flat selectors in `ItemsRepeater`, `SmartImage`, and centralized `UI/Theme/Icons.axaml`.
     - Zero-fallback localization (`Assets/Localization/en.json` & `ru.json` 100% symmetric): bind via `{Binding L[Key]}` or `L["Key"]`/`L.GetPlural(...)`; BANNED: `FallbackValue`, `L.Get(...)`, hardcoded UI/Cyrillic strings.
