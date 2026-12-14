@@ -128,7 +128,12 @@ public partial class CookieAuthService
     /// <param name="email">User email.</param>
     /// <param name="avatarUrl">User avatar URL.</param>
     /// <param name="activeGaiaId">Gaia ID of the active account.</param>
-    public void UpdateUserProfile(string name, string email, string avatarUrl, string activeGaiaId)
+    public void UpdateUserProfile(
+        string name,
+        string email,
+        string avatarUrl,
+        string activeGaiaId,
+        bool forceNotify = false)
     {
         bool currentAuth = IsAuthenticated;
 
@@ -154,7 +159,7 @@ public partial class CookieAuthService
             !string.Equals(previousAvatarUrl, avatarUrl, StringComparison.Ordinal) ||
             !string.Equals(previousGaiaId, activeGaiaId, StringComparison.Ordinal);
 
-        if (changed)
+        if (changed || forceNotify)
             OnAuthStateChanged?.Invoke();
     }
 
@@ -213,7 +218,9 @@ public partial class CookieAuthService
     /// </summary>
     /// <param name="ct">Cancellation token for the asynchronous operation.</param>
     /// <returns>A tuple containing session validity flag, error string, and network error flag in case of failure.</returns>
-    public async Task<(bool IsValid, string? Error, bool IsNetworkError)> ValidateSessionAsync(CancellationToken ct = default)
+    public async Task<(bool IsValid, string? Error, bool IsNetworkError)> ValidateSessionAsync(
+        CancellationToken ct = default,
+        bool applyProfile = true)
     {
         if (!IsAuthenticated)
             return (false, "Not authenticated", false);
@@ -405,7 +412,8 @@ public partial class CookieAuthService
                 if (hasActiveAccount)
                 {
                     UpdateCachedAccounts(results);
-                    UpdateUserProfile(activeName ?? "User", activeEmail ?? "", activeAvatar ?? "", activeGaiaId ?? "");
+                    if (applyProfile)
+                        UpdateUserProfile(activeName ?? "User", activeEmail ?? "", activeAvatar ?? "", activeGaiaId ?? "");
                     return (true, null, false);
                 }
 
@@ -443,7 +451,7 @@ public partial class CookieAuthService
     /// The change event is published only when the value actually changes.
     /// </summary>
     /// <param name="authUser">Active authuser index.</param>
-    public void SetAuthUser(string authUser)
+    public void SetAuthUser(string authUser, bool notify = true)
     {
         bool changed;
         lock (_lock)
@@ -456,7 +464,8 @@ public partial class CookieAuthService
         }
 
         SaveAuthData();
-        OnAuthStateChanged?.Invoke();
+        if (notify)
+            OnAuthStateChanged?.Invoke();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -481,7 +490,7 @@ public partial class CookieAuthService
     /// and fires <see cref="OnAuthStateChanged"/> with the correct owner context.
     /// </para>
     /// </summary>
-    public void SaveCookies(string cookies)
+    public void SaveCookies(string cookies, bool validateInBackground = true)
     {
         if (string.IsNullOrWhiteSpace(cookies)) return;
 
@@ -509,13 +518,16 @@ public partial class CookieAuthService
 
         if (isFreshLogin)
         {
-            // Fresh login: ActiveGaiaId is not set yet → CurrentOwnerId = "guest".
-            // Do NOT fire OnAuthStateChanged — otherwise LibraryService hydrates for "guest".
-            // Launch background validation → UpdateUserProfile → OnAuthStateChanged with correct GaiaId.
-            Log.Info("[Auth] Fresh authentication detected. Deferring auth state notification until profile is validated.");
-            _ = ValidateAndNotifyAsync();
+            if (validateInBackground)
+            {
+                // Fresh login: ActiveGaiaId is not set yet → CurrentOwnerId = "guest".
+                // Do NOT fire OnAuthStateChanged — otherwise LibraryService hydrates for "guest".
+                // Launch background validation → UpdateUserProfile → OnAuthStateChanged with correct GaiaId.
+                Log.Info("[Auth] Fresh authentication detected. Deferring auth state notification until profile is validated.");
+                _ = ValidateAndNotifyAsync();
+            }
         }
-        else
+        else if (validateInBackground)
         {
             // Cookie update for an existing session — profile is already set
             OnAuthStateChanged?.Invoke();

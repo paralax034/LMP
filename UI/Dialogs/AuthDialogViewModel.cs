@@ -1,5 +1,8 @@
+using System.Buffers;
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Text.Json;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Threading;
 using LMP.Core.Audio.Http;
 using LMP.UI.Features.Shell;
@@ -28,30 +31,37 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
     [ObservableProperty]
     public partial bool IsError { get; set; }
 
-    [ObservableProperty]
-    public partial int AttemptCount { get; set; }
+    private int _attemptCount;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsSpinnerActive))]
     public partial bool IsExtensionDownloading { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsLoginPanelVisible))]
     public partial bool IsExtensionReady { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ExtensionUpdateText))]
+    public partial bool IsExtensionUpdateAvailable { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ExtensionUpdateText))]
+    public partial string RemoteExtensionVersion { get; set; } = string.Empty;
+
+    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsFirefoxWarningVisible))]
-    [NotifyPropertyChangedFor(nameof(IsWarningVisible))]
+    [NotifyPropertyChangedFor(nameof(IsLoginPanelVisible))]
     public partial bool IsGuideExpanded { get; set; } = true;
+
+    [ObservableProperty]
+    public partial bool IsManualInputExpanded { get; set; }
 
     [ObservableProperty]
     public partial string ExtensionFolderPath { get; set; } = string.Empty;
 
     [ObservableProperty]
-    public partial bool IsPathCopied { get; set; }
-
-    [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsFirefoxWarningVisible))]
-    [NotifyPropertyChangedFor(nameof(IsWarningVisible))]
     public partial int SelectedBrowserTabIndex { get; set; }
 
     [ObservableProperty]
@@ -74,8 +84,21 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
         }
     }
 
+    public string ExtensionUpdateText
+    {
+        get
+        {
+            var format = SL["Auth_Extension_UpdateAvailable"];
+            if (string.IsNullOrEmpty(format) || !format.Contains("{0}"))
+            {
+                return $"Extension update v{RemoteExtensionVersion} available";
+            }
+            return string.Format(format, RemoteExtensionVersion);
+        }
+    }
+
     public bool IsFirefoxWarningVisible => IsGuideExpanded && SelectedBrowserTabIndex == 2;
-    public bool IsWarningVisible => !IsGuideExpanded || IsFirefoxWarningVisible;
+    public bool IsLoginPanelVisible => !IsExtensionReady || !IsGuideExpanded;
 
     /// <summary>
     /// Gets a value indicating whether a network operation is currently in progress.
@@ -84,11 +107,13 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
 
     public Action<bool>? OnResult { get; set; }
 
+    public IRelayCommand StartBrowserAuthCommand { get; }
     public IAsyncRelayCommand AuthenticateCommand { get; }
     public IAsyncRelayCommand DownloadExtensionCommand { get; }
     public IAsyncRelayCommand CopyPathCommand { get; }
     public IAsyncRelayCommand<string> CopyLinkCommand { get; }
     public IRelayCommand ToggleGuideCommand { get; }
+    public IRelayCommand ToggleManualInputCommand { get; }
     public IRelayCommand CloseCommand { get; }
 
     private readonly CancellationTokenSource _cts = new();
@@ -105,11 +130,13 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
         _userData = userData;
         _localServer = localServer;
 
+        StartBrowserAuthCommand = new RelayCommand(StartBrowserAuth);
         AuthenticateCommand = new AsyncRelayCommand(AuthenticateAsync);
         DownloadExtensionCommand = new AsyncRelayCommand(DownloadExtensionAsync);
         CopyPathCommand = new AsyncRelayCommand(CopyPathToClipboardAsync);
         CopyLinkCommand = new AsyncRelayCommand<string>(CopyLinkAsync);
         ToggleGuideCommand = new RelayCommand(() => IsGuideExpanded = !IsGuideExpanded);
+        ToggleManualInputCommand = new RelayCommand(() => IsManualInputExpanded = !IsManualInputExpanded);
         CloseCommand = new RelayCommand(() => OnResult?.Invoke(false));
 
         StatusText = SL["Dialog_Login_WaitingStatus"];
@@ -139,26 +166,37 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
     /// </summary>
     private async Task CheckExtensionVersionAsync(CancellationToken ct)
     {
-        var localVersionStr = GetLocalExtensionVersion();
+        var localVersionStr = await GetLocalExtensionVersionAsync(ct).ConfigureAwait(false);
+        if (ct.IsCancellationRequested)
+            return;
+
         if (string.IsNullOrEmpty(localVersionStr))
         {
-            InstalledExtensionVersion = "—";
-            IsExtensionReady = false;
-            IsGuideExpanded = true;
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                InstalledExtensionVersion = "—";
+                IsExtensionReady = false;
+                IsExtensionUpdateAvailable = false;
+                IsGuideExpanded = true;
+            });
             return;
         }
 
         var extractedFolder = Path.Combine(G.Folder.Extension, "LMP-Auth-main");
-        ExtensionFolderPath = Directory.Exists(extractedFolder) ? extractedFolder : G.Folder.Extension;
-        InstalledExtensionVersion = localVersionStr;
-        IsExtensionReady = true;
-        IsGuideExpanded = false;
+        var folderPath = Directory.Exists(extractedFolder) ? extractedFolder : G.Folder.Extension;
+
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            ExtensionFolderPath = folderPath;
+            InstalledExtensionVersion = localVersionStr;
+            IsExtensionReady = true;
+            IsGuideExpanded = false;
+        });
 
         try
         {
-            var remoteManifestUrl = GetRemoteManifestUrl();
             using var response = await SharedHttpClient.Instance.GetAsync(
-                remoteManifestUrl,
+                G.AuthExtensionManifestUrl,
                 HttpCompletionOption.ResponseContentRead,
                 ct).ConfigureAwait(false);
 
@@ -174,18 +212,19 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
                 var remoteVersionStr = remoteVerProp.GetString();
                 if (!string.IsNullOrEmpty(remoteVersionStr) &&
                     Version.TryParse(localVersionStr, out var localVer) &&
-                    Version.TryParse(remoteVersionStr, out var remoteVer))
+                    Version.TryParse(remoteVersionStr, out var remoteVer) &&
+                    localVer < remoteVer)
                 {
-                    if (localVer < remoteVer)
+                    await Dispatcher.UIThread.InvokeAsync(() =>
                     {
-                        await Dispatcher.UIThread.InvokeAsync(() =>
-                        {
-                            IsExtensionReady = false;
-                            IsGuideExpanded = true;
-                        });
-                    }
+                        RemoteExtensionVersion = remoteVersionStr;
+                        IsExtensionUpdateAvailable = true;
+                    });
                 }
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
@@ -196,7 +235,7 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
     /// <summary>
     /// Gets the version of the extension detected in the local application directory.
     /// </summary>
-    private static string? GetLocalExtensionVersion()
+    private static async Task<string?> GetLocalExtensionVersionAsync(CancellationToken ct)
     {
         try
         {
@@ -206,12 +245,15 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
 
             if (!File.Exists(manifestPath)) return null;
 
-            var json = File.ReadAllText(manifestPath);
+            var json = await File.ReadAllTextAsync(manifestPath, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.TryGetProperty("version", out var versionProp))
             {
                 return versionProp.GetString();
             }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
         }
         catch (Exception ex)
         {
@@ -220,59 +262,81 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
         return null;
     }
 
-    /// <summary>
-    /// Builds the URL for fetching the manifest from the remote repository.
-    /// </summary>
-    private static string GetRemoteManifestUrl()
+    private void StartBrowserAuth()
     {
-        var url = G.AuthExtensionDownloadUrl;
-        if (url.Contains("github.com", StringComparison.OrdinalIgnoreCase))
+        if (!_localServer.IsRunning)
         {
-            try
-            {
-                var uri = new Uri(url);
-                var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-                if (segments.Length >= 2)
-                {
-                    var owner = segments[0];
-                    var repo = segments[1];
-                    var branch = "main";
-
-                    int headsIdx = url.IndexOf("heads/", StringComparison.OrdinalIgnoreCase);
-                    if (headsIdx >= 0)
-                    {
-                        var remaining = url[(headsIdx + 6)..];
-                        int zipIdx = remaining.IndexOf(".zip", StringComparison.OrdinalIgnoreCase);
-                        if (zipIdx >= 0)
-                        {
-                            branch = remaining[..zipIdx];
-                        }
-                    }
-
-                    return $"https://raw.githubusercontent.com/{owner}/{repo}/refs/heads/{branch}/manifest.json";
-                }
-            }
-            catch { /* fallback */ }
+            SetStatus($"{SL["Dialog_Error_Title"]}: {_localServer.LastStartError ?? "Local server is not running"}", isError: true);
+            return;
         }
 
-        return "https://raw.githubusercontent.com/Scream034/LMP-Auth/refs/heads/main/manifest.json";
+        try
+        {
+            var url = $"http://127.0.0.1:{LocalAuthServer.Port}/api/start-auth?t={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+            using var process = Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            SetStatus(SL["Auth_BrowserWaitingStatus"], isError: false);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[Auth] Failed to open browser: {ex.Message}");
+            SetStatus($"{SL["Dialog_Error_Title"]}: {ex.Message}", isError: true);
+        }
+    }
+
+    private static void BringMainWindowToFront()
+    {
+        if (Avalonia.Application.Current?.ApplicationLifetime is
+            IClassicDesktopStyleApplicationLifetime { MainWindow: MainWindow window })
+        {
+            window.BringToFront();
+        }
     }
 
     private async Task StartListeningAsync(CancellationToken ct)
     {
-        try
+        while (!ct.IsCancellationRequested)
         {
-            var cookies = await _localServer.WaitForCookiesAsync(ct);
-            if (!string.IsNullOrEmpty(cookies) && !ct.IsCancellationRequested)
+            try
             {
+                var cookies = await _localServer.WaitForCookiesAsync(ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested)
+                    break;
+
+                if (cookies is null)
+                {
+                    if (!_localServer.IsRunning)
+                    {
+                        await Dispatcher.UIThread.InvokeAsync(() =>
+                            SetStatus($"{SL["Dialog_Error_Title"]}: {_localServer.LastStartError ?? "Local auth server failed to start"}", isError: true));
+                    }
+                    break;
+                }
+
+                if (string.IsNullOrWhiteSpace(cookies))
+                    continue;
+
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
+                    if (IsAuthenticating)
+                        return;
+
+                    BringMainWindowToFront();
                     CookiesText = cookies;
                     AuthenticateCommand.Execute(null);
                 });
             }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"[Auth] Listener loop error: {ex.Message}");
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                    SetStatus($"{SL["Dialog_Error_Title"]}: {ex.Message}", isError: true));
+                break;
+            }
         }
-        catch (OperationCanceledException) { /* ignore */ }
     }
 
     private async Task AuthenticateAsync()
@@ -284,17 +348,22 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
         }
 
         IsAuthenticating = true;
-        AttemptCount++;
-        SetStatus($"{SL["Splash_ConnectingYouTube"]} ({AttemptCount})", isError: false);
+        _attemptCount++;
+        SetStatus($"{SL["Splash_ConnectingYouTube"]} ({_attemptCount})", isError: false);
 
         var mainWindow = GetMainWindowViewModel();
         mainWindow?.LockNavigation(SL["Splash_ConnectingYouTube"]);
 
+        bool wasAuthenticatedBefore = _auth.IsAuthenticated;
+        bool savedCookies = false;
+        bool authCompleted = false;
+
         try
         {
-            _auth.SaveCookies(CookiesText);
+            _auth.SaveCookies(CookiesText, validateInBackground: false);
+            savedCookies = _auth.IsAuthenticated;
 
-            if (!_auth.IsAuthenticated)
+            if (!savedCookies)
             {
                 SetStatus(SL["Auth_LoginError_SAPISID"], isError: true);
                 return;
@@ -302,12 +371,14 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
 
             SetStatus(SL["Nav_PleaseWait"], isError: false);
 
-            var (isValid, error, isNetworkError) = await _auth.ValidateSessionAsync();
+            var (isValid, error, isNetworkError) = await _auth.ValidateSessionAsync(_cts.Token, applyProfile: false);
             if (!isValid)
             {
                 if (isNetworkError)
                 {
                     SetStatus($"{SL["Search_NetworkError"]} ({error})", isError: true);
+                    if (!wasAuthenticatedBefore)
+                        _auth.Logout();
                 }
                 else
                 {
@@ -337,7 +408,7 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
                     return;
                 }
 
-                _auth.SetAuthUser(selectedAccount.AuthUser);
+                _auth.SetAuthUser(selectedAccount.AuthUser, notify: false);
                 IsAuthenticating = true;
                 mainWindow?.LockNavigation(SL["Splash_ConnectingYouTube"]);
 
@@ -350,7 +421,7 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
             else
             {
                 var singleAccount = accounts.FirstOrDefault();
-                _auth.SetAuthUser(singleAccount?.AuthUser ?? AuthState.DefaultAuthUser);
+                _auth.SetAuthUser(singleAccount?.AuthUser ?? AuthState.DefaultAuthUser, notify: false);
 
                 // If there is only one account, try getting the data directly from it
                 if (singleAccount != null && !string.IsNullOrEmpty(singleAccount.Name))
@@ -378,15 +449,23 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
                 return;
             }
 
-            _auth.UpdateUserProfile(finalName, finalEmail, finalAvatar, finalGaiaId);
+            _auth.UpdateUserProfile(finalName, finalEmail, finalAvatar, finalGaiaId, forceNotify: true);
+            authCompleted = true;
 
             SetStatus($"{SL["Dialog_Success"]}! {finalName}", isError: false);
-            await Task.Delay(1000);
+            await Task.Delay(1000, _cts.Token);
 
             OnResult?.Invoke(true);
         }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
+            if (savedCookies && !authCompleted && !wasAuthenticatedBefore)
+                _auth.Logout();
+        }
         catch (Exception ex)
         {
+            if (savedCookies && !authCompleted && !wasAuthenticatedBefore)
+                _auth.Logout();
             SetStatus(SL["Dialog_Error_Title"] + ": " + ex.Message, isError: true);
         }
         finally
@@ -403,9 +482,6 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
             IsExtensionDownloading = true;
             SetStatus(SL["Splash_Initializing"], isError: false);
 
-            SafeDeleteDirectory(G.Folder.Extension);
-            Directory.CreateDirectory(G.Folder.Extension);
-
             using var response = await SharedHttpClient.Instance.GetAsync(
                 G.AuthExtensionDownloadUrl,
                 HttpCompletionOption.ResponseHeadersRead,
@@ -415,14 +491,15 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
 
             var contentLength = response.Content.Headers.ContentLength;
 
-            await using (var downloadStream = await response.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false))
-            await using (var fs = new FileStream(G.FilePath.TempAuthExtensionZipFile, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true))
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(8192);
+            try
             {
-                var buffer = new byte[8192];
+                await using var downloadStream = await response.Content.ReadAsStreamAsync(_cts.Token).ConfigureAwait(false);
+                await using var fs = new FileStream(G.FilePath.TempAuthExtensionZipFile, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
                 long totalBytesRead = 0;
                 int bytesRead;
 
-                while ((bytesRead = await downloadStream.ReadAsync(buffer, _cts.Token).ConfigureAwait(false)) > 0)
+                while ((bytesRead = await downloadStream.ReadAsync(buffer.AsMemory(0, 8192), _cts.Token).ConfigureAwait(false)) > 0)
                 {
                     await fs.WriteAsync(buffer.AsMemory(0, bytesRead), _cts.Token).ConfigureAwait(false);
                     totalBytesRead += bytesRead;
@@ -443,31 +520,42 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
                     }
                 }
             }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
 
             Dispatcher.UIThread.Post(() => SetStatus(SL["Splash_PreparingImages"], isError: false));
 
+            SafeDeleteDirectory(G.Folder.Extension);
+            Directory.CreateDirectory(G.Folder.Extension);
             ZipFile.ExtractToDirectory(G.FilePath.TempAuthExtensionZipFile, G.Folder.Extension);
 
             var extractedFolder = Path.Combine(G.Folder.Extension, "LMP-Auth-main");
+            var installedVersion = await GetLocalExtensionVersionAsync(_cts.Token).ConfigureAwait(false) ?? "—";
 
-            await Dispatcher.UIThread.InvokeAsync(() =>
+            await Dispatcher.UIThread.InvokeAsync(async () =>
             {
                 ExtensionFolderPath = Directory.Exists(extractedFolder) ? extractedFolder : G.Folder.Extension;
-                InstalledExtensionVersion = GetLocalExtensionVersion() ?? "—";
+                InstalledExtensionVersion = installedVersion;
                 IsExtensionReady = true;
+                IsExtensionUpdateAvailable = false;
                 IsGuideExpanded = true;
                 SetStatus(SL["Dialog_Login_WaitingStatus"], isError: false);
+                await CopyPathToClipboardAsync();
             });
-
-            await CopyPathToClipboardAsync();
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested)
+        {
         }
         catch (Exception)
         {
-            SetStatus(SL["Extension_Install_DownloadError"], isError: true);
+            await Dispatcher.UIThread.InvokeAsync(() =>
+                SetStatus(SL["Extension_Install_DownloadError"], isError: true));
         }
         finally
         {
-            IsExtensionDownloading = false;
+            Dispatcher.UIThread.Post(() => IsExtensionDownloading = false);
             try { if (File.Exists(G.FilePath.TempAuthExtensionZipFile)) File.Delete(G.FilePath.TempAuthExtensionZipFile); } catch { /* ignore */ }
         }
     }
@@ -476,7 +564,6 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
     {
         if (string.IsNullOrEmpty(ExtensionFolderPath)) return;
         await Clipboard.SetTextAsync(ExtensionFolderPath);
-        IsPathCopied = true;
         CopyHintService.Instance.Show(SL["Extension_Path_Copied_Toast"], CopyHintKind.Success);
     }
 

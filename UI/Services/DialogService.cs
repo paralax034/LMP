@@ -147,7 +147,7 @@ public sealed class DialogService
         var host = _getDialogHost();
         var tcs = new TaskCompletionSource<bool>();
 
-        var vm = new AuthDialogViewModel(_authService, _youtubeUserDataService, _localAuthServer)
+        using var vm = new AuthDialogViewModel(_authService, _youtubeUserDataService, _localAuthServer)
         {
             OnResult = result =>
             {
@@ -156,7 +156,13 @@ public sealed class DialogService
             }
         };
 
-        _ = host.ShowAsync<object>(vm);
+        var showTask = host.ShowAsync<object>(vm);
+        _ = showTask.ContinueWith(
+            _ => tcs.TrySetResult(false),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+
         return await tcs.Task;
     }
 

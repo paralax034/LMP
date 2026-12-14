@@ -29,6 +29,19 @@ public static class G
     public static string DisplayGithubUrl => GitHubUrl[8..];
     public static string AuthExtensionDownloadUrl => GithubExtensionAuthUrl + "/archive/refs/heads/main.zip";
 
+    public static string AuthExtensionManifestUrl
+    {
+        get
+        {
+            var url = GithubExtensionAuthUrl.TrimEnd('/');
+            const string prefix = "https://github.com/";
+            var slug = url.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                ? url[prefix.Length..]
+                : "paralax034/LMP-Auth";
+            return $"https://raw.githubusercontent.com/{slug}/refs/heads/main/manifest.json";
+        }
+    }
+
     public static class Build
     {
         private static readonly Lazy<BuildInfo> _info = new(LoadBuildInfo);
