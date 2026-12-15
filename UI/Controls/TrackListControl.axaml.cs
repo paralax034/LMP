@@ -1434,10 +1434,12 @@ public partial class TrackListControl : UserControl
     public void ResetScrollPosition()
     {
         var sv = EnsureScrollViewer();
-        if (sv == null || sv.Offset.Y == 0) return;
+        if (sv == null) return;
 
-        _snapScroll?.CancelAnimation();
-        sv.Offset = new Vector(sv.Offset.X, 0);
+        if (_snapScroll is { } snap)
+            snap.JumpTo(0);
+        else if (sv.Offset.Y != 0)
+            sv.Offset = new Vector(sv.Offset.X, 0);
     }
 
     private void HandleAutoScroll(DragEventArgs e)
@@ -1465,7 +1467,9 @@ public partial class TrackListControl : UserControl
     private void OnAutoScrollTick(object? sender, EventArgs e)
     {
         if (_scrollViewer == null || _autoScrollOffset == 0) return;
-        _scrollViewer.Offset += new Vector(0, _autoScrollOffset);
+        double maxScroll = Math.Max(0, _scrollViewer.Extent.Height - _scrollViewer.Viewport.Height);
+        double targetY = Math.Clamp(_scrollViewer.Offset.Y + _autoScrollOffset, 0, maxScroll);
+        ScrollVerticalTo(_scrollViewer, targetY, smooth: false);
     }
 
     #endregion

@@ -329,13 +329,13 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         RecalculateQueueTimingState();
         ClearQueueCommand.NotifyCanExecuteChanged();
 
-        if (_isPageActive && GetCurrentTrackVisualIndex() >= 0)
+        if (_isPageActive && !IsEffectivelySuspended && GetCurrentTrackVisualIndex() >= 0)
             Dispatcher.UIThread.Post(_ensureCurrentVisibleOnUiDelegate, DispatcherPriority.Loaded);
     }
 
     private void EnsureCurrentVisibleOnUi()
     {
-        if (!_disposed && _isPageActive && GetCurrentTrackVisualIndex() >= 0)
+        if (!_disposed && _isPageActive && !IsEffectivelySuspended && GetCurrentTrackVisualIndex() >= 0)
             EnsureCurrentVisibleRequested?.Invoke();
     }
 
@@ -367,12 +367,12 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
             if (syncedNow)
                 SyncWithAudioQueue();
 
-            if (!_isPageActive)
+            if (!_isPageActive || IsEffectivelySuspended)
                 return;
 
             void TriggerScroll()
             {
-                if (_disposed || !_isPageActive)
+                if (_disposed || !_isPageActive || IsEffectivelySuspended)
                     return;
 
                 if (GetCurrentTrackVisualIndex() >= 0)

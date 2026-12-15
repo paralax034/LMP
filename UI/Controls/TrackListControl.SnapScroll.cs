@@ -75,7 +75,18 @@ public partial class TrackListControl
         public void AnimateTo(double targetY)
         {
             double maxScroll = GetMaxScrollY();
-            _targetY = Math.Clamp(targetY, 0, maxScroll);
+            double clamped = Math.Clamp(targetY, 0, maxScroll);
+
+            if (!CanAnimate())
+            {
+                JumpTo(clamped);
+                return;
+            }
+
+            if (!_isAnimating)
+                _currentY = _sv.Offset.Y;
+
+            _targetY = clamped;
             StartAnimation();
         }
 
@@ -85,8 +96,9 @@ public partial class TrackListControl
         public void CancelAnimation()
         {
             StopAnimation();
-            _targetY = _sv.Offset.Y;
-            _currentY = _sv.Offset.Y;
+            double y = _sv.Offset.Y;
+            _targetY = y;
+            _currentY = y;
         }
 
         /// <summary>
@@ -153,6 +165,12 @@ public partial class TrackListControl
             double maxScroll = GetMaxScrollY();
             if (maxScroll <= 0) return;
 
+            if (!_isAnimating)
+            {
+                _currentY = _sv.Offset.Y;
+                _targetY = _currentY;
+            }
+
             double direction = -Math.Sign(e.Delta.Y);
             double desiredY = _targetY + direction * ScrollStep;
 
@@ -176,12 +194,49 @@ public partial class TrackListControl
                 return;
             }
 
+            // Layout geometry change (window maximize/restore/minimize/resize):
+            // sync directly with Avalonia's offset instead of rolling back and launching a stale animation.
+            if (Math.Abs(e.ViewportDelta.Y) > 0.01)
+            {
+                StopAnimation();
+                _currentY = nativeY;
+                _targetY = nativeY;
+                return;
+            }
+
+            // Content extent change (collection update, filter, or ItemsRepeater realization):
+            // keep clamped target while actively animating, otherwise sync without fighting layout.
+            if (Math.Abs(e.ExtentDelta.Y) > 0.01)
+            {
+                if (_isAnimating)
+                {
+                    double maxScroll = GetMaxScrollY();
+                    _currentY = Math.Clamp(nativeY, 0, maxScroll);
+                    _targetY = Math.Clamp(_targetY, 0, maxScroll);
+                }
+                else
+                {
+                    _currentY = nativeY;
+                    _targetY = nativeY;
+                }
+                return;
+            }
+
             if (Math.Abs(nativeY - _currentY) > Epsilon)
             {
                 double maxScroll = GetMaxScrollY();
+                double clampedTarget = Math.Clamp(nativeY, 0, maxScroll);
+
+                if (!CanAnimate())
+                {
+                    StopAnimation();
+                    _currentY = clampedTarget;
+                    _targetY = clampedTarget;
+                    return;
+                }
 
                 _currentY = Math.Min(_currentY, maxScroll);
-                _targetY = Math.Clamp(nativeY, 0, maxScroll);
+                _targetY = clampedTarget;
 
                 ApplyOffset(_currentY);
                 StartAnimation();
@@ -191,6 +246,15 @@ public partial class TrackListControl
         private void OnAnimationFrame(TimeSpan elapsed)
         {
             if (!_isAnimating || _disposed || _isDraggingScrollbar) return;
+
+            if (!CanAnimate())
+            {
+                StopAnimation();
+                double y = _sv.Offset.Y;
+                _currentY = y;
+                _targetY = y;
+                return;
+            }
 
             long currentTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
             double dt = (double)(currentTimestamp - _lastTickTimestamp) / System.Diagnostics.Stopwatch.Frequency;
@@ -226,9 +290,27 @@ public partial class TrackListControl
             (_topLevel ??= TopLevel.GetTopLevel(_sv))?.RequestAnimationFrame(_frameCallback);
         }
 
+        private bool CanAnimate()
+        {
+            if (!_sv.IsEffectivelyVisible)
+                return false;
+
+            var tl = _topLevel ??= TopLevel.GetTopLevel(_sv);
+            if (tl is Window w && (!w.IsVisible || w.WindowState == WindowState.Minimized))
+                return false;
+
+            return tl != null;
+        }
+
         private void StartAnimation()
         {
             if (_isAnimating || _isDraggingScrollbar) return;
+
+            if (!CanAnimate())
+            {
+                JumpTo(_targetY);
+                return;
+            }
 
             _isAnimating = true;
             _lastTickTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
