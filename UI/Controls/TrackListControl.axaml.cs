@@ -47,8 +47,11 @@ public partial class TrackListControl : UserControl
 
     private int _selectionAnchorIndex = -1;
     private int _leadIndex = -1;
+    private string? _anchorTrackId;
+    private string? _leadTrackId;
     private TrackItemViewModel? _deferredSingleSelectVm;
     private int _deferredSingleSelectIndex = -1;
+    private bool _pendingFilterScrollReset;
 
     private Point _dragStartPoint;
     private int _dragSourceIndex = -1;
@@ -64,8 +67,11 @@ public partial class TrackListControl : UserControl
     private double _autoScrollOffset;
 
     private SnapScrollHelper? _snapScroll;
-    private Action? _virtualSelectionHandler;
+    private readonly Action _virtualSelectionHandler;
+    private readonly Func<IReadOnlyList<TrackInfo>> _selectionProviderDelegate;
+    private IEnumerable? _subscribedItems;
     private bool _isAttachedToVisualTree;
+    private bool _lastIsLoaderOrFooterVisible;
 
     #endregion
 
@@ -95,15 +101,6 @@ public partial class TrackListControl : UserControl
         set => SetValue(ItemsProperty, value);
     }
 
-    public static readonly StyledProperty<ICommand?> LoadMoreCommandProperty =
-        AvaloniaProperty.Register<TrackListControl, ICommand?>(nameof(LoadMoreCommand));
-
-    public ICommand? LoadMoreCommand
-    {
-        get => GetValue(LoadMoreCommandProperty);
-        set => SetValue(LoadMoreCommandProperty, value);
-    }
-
     public static readonly StyledProperty<ICommand?> MoveItemCommandProperty =
         AvaloniaProperty.Register<TrackListControl, ICommand?>(nameof(MoveItemCommand));
 
@@ -120,15 +117,6 @@ public partial class TrackListControl : UserControl
     {
         get => GetValue(EnableReorderingProperty);
         set => SetValue(EnableReorderingProperty, value);
-    }
-
-    public static readonly StyledProperty<bool> IsLoadingProperty =
-        AvaloniaProperty.Register<TrackListControl, bool>(nameof(IsLoading));
-
-    public bool IsLoading
-    {
-        get => GetValue(IsLoadingProperty);
-        set => SetValue(IsLoadingProperty, value);
     }
 
     public static readonly StyledProperty<bool> IsLoadingMoreProperty =
@@ -156,15 +144,6 @@ public partial class TrackListControl : UserControl
     {
         get => GetValue(ReachedEndProperty);
         set => SetValue(ReachedEndProperty, value);
-    }
-
-    public static readonly StyledProperty<bool> UseSearchLoaderProperty =
-        AvaloniaProperty.Register<TrackListControl, bool>(nameof(UseSearchLoader), false);
-
-    public bool UseSearchLoader
-    {
-        get => GetValue(UseSearchLoaderProperty);
-        set => SetValue(UseSearchLoaderProperty, value);
     }
 
     public static readonly StyledProperty<bool> IsPlaylistContextProperty =
@@ -206,16 +185,6 @@ public partial class TrackListControl : UserControl
     #endregion
 
     #region Direct Properties
-
-    public static readonly DirectProperty<TrackListControl, string> SearchingTextProperty =
-        AvaloniaProperty.RegisterDirect<TrackListControl, string>(
-            nameof(SearchingText), static o => o.SearchingText, static (o, v) => o.SearchingText = v);
-
-    public string SearchingText
-    {
-        get;
-        private set => SetAndRaise(SearchingTextProperty, ref field, value);
-    } = "Searching...";
 
     public static readonly DirectProperty<TrackListControl, string> LoadingMoreTextProperty =
         AvaloniaProperty.RegisterDirect<TrackListControl, string>(
@@ -261,6 +230,9 @@ public partial class TrackListControl : UserControl
     {
         InitializeComponent();
 
+        _virtualSelectionHandler = OnVirtualSelectionChanged;
+        _selectionProviderDelegate = GetSelectedTrackInfos;
+
         _languageChangedHandler = (_, _) =>
         {
             if (Dispatcher.UIThread.CheckAccess())
@@ -288,25 +260,29 @@ public partial class TrackListControl : UserControl
         LocalizationService.Instance.LanguageChanged += _languageChangedHandler;
         UpdateLocalizedTexts();
 
+        if (_repeater != null)
+        {
+            _repeater.ElementPrepared -= OnRepeaterElementPrepared;
+            _repeater.ElementClearing -= OnRepeaterElementClearing;
+        }
+
         _repeater = this.FindControl<ItemsRepeater>("MainRepeater");
+        if (_repeater != null)
+        {
+            _repeater.ElementPrepared += OnRepeaterElementPrepared;
+            _repeater.ElementClearing += OnRepeaterElementClearing;
+        }
+
         _dropIndicatorLine = this.FindControl<Border>("DropIndicatorLine");
         _dropIndicatorTransform = _dropIndicatorLine?.RenderTransform as TranslateTransform;
 
-        SubscribeToCollectionChanged(Items);
-        HookVirtualListSelection(Items);
+        SubscribeItems(Items);
         UpdateItemsContext();
 
         Dispatcher.UIThread.Post(() =>
         {
             if (!_isAttachedToVisualTree) return;
-
-            _scrollViewer = this.FindAncestorOfType<ScrollViewer>();
-
-            if (_scrollViewer != null && EnableSnapScroll)
-            {
-                _snapScroll?.Dispose();
-                _snapScroll = new SnapScrollHelper(_scrollViewer);
-            }
+            AttachScrollViewer(this.FindAncestorOfType<ScrollViewer>());
         }, DispatcherPriority.Loaded);
 
         _autoScrollTimer = new DispatcherTimer(
@@ -319,24 +295,28 @@ public partial class TrackListControl : UserControl
         LocalizationService.Instance.LanguageChanged -= _languageChangedHandler;
         base.OnDetachedFromVisualTree(e);
 
-        UnsubscribeFromCollectionChanged(Items);
-        UnhookVirtualListSelection();
+        if (_repeater != null)
+        {
+            _repeater.ElementPrepared -= OnRepeaterElementPrepared;
+            _repeater.ElementClearing -= OnRepeaterElementClearing;
+        }
+
+        UnsubscribeItems();
         DetachSelectionState();
 
-        if (Items is IVirtualTrackList virtualList)
+        if (Items is IVirtualTrackList virtualList && ReferenceEquals(virtualList.SelectionProvider, _selectionProviderDelegate))
         {
-            if (ReferenceEquals(virtualList.SelectionProvider?.Target, this))
-            {
-                virtualList.SelectionProvider = null;
-            }
+            virtualList.SelectionProvider = null;
         }
+
+        _dragPressedArgs = null;
+        _dragSourceIndex = -1;
+        _isDragging = false;
 
         _autoScrollTimer?.Stop();
         _autoScrollTimer = null;
-        _snapScroll?.Dispose();
-        _snapScroll = null;
+        AttachScrollViewer(null);
         _repeater = null;
-        _scrollViewer = null;
         _dropIndicatorLine = null;
         _dropIndicatorTransform = null;
     }
@@ -382,95 +362,129 @@ public partial class TrackListControl : UserControl
         }
         else if (e.Key == Key.Down)
         {
-            HandleArrowNavigation(isDown: true, isShift: isShift, isCtrl: isCtrlOrMeta);
+            HandleStepNavigation(step: 1, isShift: isShift, isCtrl: isCtrlOrMeta);
             e.Handled = true;
         }
         else if (e.Key == Key.Up)
         {
-            HandleArrowNavigation(isDown: false, isShift: isShift, isCtrl: isCtrlOrMeta);
+            HandleStepNavigation(step: -1, isShift: isShift, isCtrl: isCtrlOrMeta);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.PageDown)
+        {
+            HandleStepNavigation(step: GetPageStepSize(), isShift: isShift, isCtrl: isCtrlOrMeta);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.PageUp)
+        {
+            HandleStepNavigation(step: -GetPageStepSize(), isShift: isShift, isCtrl: isCtrlOrMeta);
             e.Handled = true;
         }
         else if (e.Key == Key.Home)
         {
-            HandleHomeEndNavigation(isHome: true, isShift: isShift);
+            HandleHomeEndNavigation(isHome: true, isShift: isShift, isCtrl: isCtrlOrMeta);
             e.Handled = true;
         }
         else if (e.Key == Key.End)
         {
-            HandleHomeEndNavigation(isHome: false, isShift: isShift);
+            HandleHomeEndNavigation(isHome: false, isShift: isShift, isCtrl: isCtrlOrMeta);
             e.Handled = true;
         }
-        else if (e.Key == Key.Space)
+        else if ((e.Key is Key.Space or Key.Enter) && !e.Handled)
         {
-            if (Items is IVirtualTrackList virtualList && (uint)_leadIndex < (uint)virtualList.FilteredCount)
+            if (Items is IVirtualTrackList virtualList && virtualList.SelectedCount > 0)
             {
-                if (isCtrlOrMeta)
+                if (e.Key == Key.Space && isCtrlOrMeta)
                 {
-                    virtualList.ToggleIndexSelected(_leadIndex);
-                    _selectionAnchorIndex = _leadIndex;
+                    if ((uint)_leadIndex < (uint)virtualList.FilteredCount && virtualList.IsIndexSelected(_leadIndex))
+                    {
+                        int deselectedIndex = _leadIndex;
+                        virtualList.ToggleIndexSelected(deselectedIndex);
+                        UpdateCursorsAfterDeselect(virtualList, deselectedIndex);
+                        e.Handled = true;
+                    }
                 }
                 else
                 {
-                    virtualList[_leadIndex]?.PlayCommand.Execute(null);
-                }
+                    TrackItemViewModel? targetVm = (uint)_leadIndex < (uint)virtualList.FilteredCount
+                                                   && virtualList.IsIndexSelected(_leadIndex)
+                        ? virtualList[_leadIndex]
+                        : null;
+                    if (targetVm == null)
+                    {
+                        var ordered = virtualList.GetSelectedViewModelsOrdered();
+                        if (ordered.Count > 0)
+                            targetVm = ordered[0];
+                    }
 
-                e.Handled = true;
+                    if (targetVm != null)
+                    {
+                        targetVm.PlayCommand.Execute(null);
+                        e.Handled = true;
+                    }
+                }
             }
         }
     }
 
-    private void HandleArrowNavigation(bool isDown, bool isShift, bool isCtrl)
+    private int GetPageStepSize()
+    {
+        var sv = EnsureScrollViewer();
+        return sv != null && sv.Viewport.Height > ItemHeight
+            ? Math.Max(1, (int)(sv.Viewport.Height / ItemHeight))
+            : 10;
+    }
+
+    private void HandleStepNavigation(int step, bool isShift, bool isCtrl)
     {
         if (Items is not IVirtualTrackList virtualList || virtualList.FilteredCount == 0) return;
 
         int count = virtualList.FilteredCount;
-        int current = _leadIndex >= 0 ? _leadIndex : (isDown ? -1 : count);
-        int target = isDown ? Math.Min(current + 1, count - 1) : Math.Max(current - 1, 0);
+        bool isDown = step > 0;
+        int current = (uint)_leadIndex < (uint)count && virtualList.IsIndexSelected(_leadIndex)
+            ? _leadIndex
+            : (isDown ? -1 : count);
+        int target = Math.Clamp(current + step, 0, count - 1);
 
-        _leadIndex = target;
-
-        if (isCtrl)
-        {
-            ScrollToTrackIndex(target, smooth: false);
-            return;
-        }
-
-        if (isShift)
-        {
-            int anchor = _selectionAnchorIndex >= 0 ? _selectionAnchorIndex : current;
-            if (_selectionAnchorIndex < 0) _selectionAnchorIndex = anchor;
-            virtualList.SelectRange(anchor, target, addToExisting: true);
-        }
-        else
-        {
-            virtualList.ClearSelection();
-            virtualList.SetIndexSelected(target, true);
-            _selectionAnchorIndex = target;
-        }
-
-        ScrollToTrackIndex(target, smooth: false);
+        ApplyKeyboardSelectionTarget(virtualList, current, target, isShift, isCtrl);
     }
 
-    private void HandleHomeEndNavigation(bool isHome, bool isShift)
+    private void HandleHomeEndNavigation(bool isHome, bool isShift, bool isCtrl)
     {
         if (Items is not IVirtualTrackList virtualList || virtualList.FilteredCount == 0) return;
 
-        int target = isHome ? 0 : virtualList.FilteredCount - 1;
-        _leadIndex = target;
+        int count = virtualList.FilteredCount;
+        int current = (uint)_leadIndex < (uint)count && virtualList.IsIndexSelected(_leadIndex)
+            ? _leadIndex
+            : -1;
+        int target = isHome ? 0 : count - 1;
+
+        ApplyKeyboardSelectionTarget(virtualList, current, target, isShift, isCtrl);
+    }
+
+    private void ApplyKeyboardSelectionTarget(
+        IVirtualTrackList virtualList,
+        int current,
+        int target,
+        bool isShift,
+        bool isCtrl)
+    {
+        int count = virtualList.FilteredCount;
 
         if (isShift)
         {
-            int anchor = _selectionAnchorIndex >= 0 ? _selectionAnchorIndex : 0;
-            virtualList.SelectRange(anchor, target, addToExisting: true);
+            int anchor = (uint)_selectionAnchorIndex < (uint)count && virtualList.IsIndexSelected(_selectionAnchorIndex)
+                ? _selectionAnchorIndex
+                : ((uint)current < (uint)count ? current : target);
+            virtualList.SelectRange(anchor, target, addToExisting: isCtrl);
+            SetSelectionCursors(virtualList, anchor, target);
         }
         else
         {
-            virtualList.ClearSelection();
-            virtualList.SetIndexSelected(target, true);
-            _selectionAnchorIndex = target;
+            SelectSingleIndex(virtualList, target);
         }
 
-        ScrollToTrackIndex(target, smooth: false);
+        EnsureTrackIndexVisible(target);
     }
 
     private void ExecuteDeleteSelection()
@@ -504,17 +518,31 @@ public partial class TrackListControl : UserControl
 
         if (change.Property == FilterTextProperty)
         {
-            ClearSelection();
-            ResetScrollPosition();
+            string oldTrimmed = (change.GetOldValue<string?>() ?? string.Empty).Trim();
+            string newText = change.GetNewValue<string?>() ?? string.Empty;
+            string newTrimmed = newText.Trim();
+
+            if (!string.Equals(oldTrimmed, newTrimmed, StringComparison.Ordinal))
+            {
+                ClearSelection();
+                if (newTrimmed.Length == 0)
+                {
+                    _pendingFilterScrollReset = false;
+                    ResetScrollPosition();
+                }
+                else
+                {
+                    _pendingFilterScrollReset = true;
+                }
+            }
         }
         else if (change.Property == ItemsProperty)
         {
-            UnsubscribeFromCollectionChanged(change.GetOldValue<IEnumerable?>());
-            UnhookVirtualListSelection();
-
             var newItems = change.GetNewValue<IEnumerable?>();
-            SubscribeToCollectionChanged(newItems);
-            HookVirtualListSelection(newItems);
+            if (_isAttachedToVisualTree)
+                SubscribeItems(newItems);
+            else
+                UnsubscribeItems();
 
             DetachSelectionState();
             UpdateItemsContext();
@@ -544,30 +572,60 @@ public partial class TrackListControl : UserControl
 
         if (change.Property == IsLoadingMoreProperty || change.Property == IsFooterVisibleProperty)
         {
-            RaisePropertyChanged(IsLoaderOrFooterVisibleProperty, !IsLoaderOrFooterVisible, IsLoaderOrFooterVisible);
+            bool current = IsLoaderOrFooterVisible;
+            if (current != _lastIsLoaderOrFooterVisible)
+            {
+                _lastIsLoaderOrFooterVisible = current;
+                RaisePropertyChanged(IsLoaderOrFooterVisibleProperty, !current, current);
+            }
         }
     }
 
-    private void SubscribeToCollectionChanged(IEnumerable? items)
+    private void SubscribeItems(IEnumerable? items)
     {
+        UnsubscribeItems();
+
+        _subscribedItems = items;
         if (items is INotifyCollectionChanged incc)
             incc.CollectionChanged += OnItemsCollectionChanged;
-    }
 
-    private void UnsubscribeFromCollectionChanged(IEnumerable? items)
-    {
-        if (items is INotifyCollectionChanged incc)
-            incc.CollectionChanged -= OnItemsCollectionChanged;
-    }
-
-    private void HookVirtualListSelection(IEnumerable? items)
-    {
         if (items is IVirtualTrackList vtl)
         {
-            _virtualSelectionHandler = OnVirtualSelectionChanged;
             vtl.SelectionChanged += _virtualSelectionHandler;
             RaisePropertyChanged(SelectedCountProperty, -1, vtl.SelectedCount);
         }
+    }
+
+    private void UnsubscribeItems()
+    {
+        var items = _subscribedItems;
+        _subscribedItems = null;
+        if (items == null) return;
+
+        if (items is VirtualTrackList concreteList)
+            concreteList.ClearRealizedVms();
+
+        if (items is INotifyCollectionChanged incc)
+            incc.CollectionChanged -= OnItemsCollectionChanged;
+
+        if (items is IVirtualTrackList vtl)
+        {
+            vtl.SelectionChanged -= _virtualSelectionHandler;
+            if (ReferenceEquals(vtl.SelectionProvider, _selectionProviderDelegate))
+                vtl.SelectionProvider = null;
+        }
+    }
+
+    private void OnRepeaterElementPrepared(object? sender, ItemsRepeaterElementPreparedEventArgs e)
+    {
+        if (Items is VirtualTrackList concreteList && e.Element.DataContext is TrackItemViewModel vm)
+            concreteList.PinRealizedVm(vm);
+    }
+
+    private void OnRepeaterElementClearing(object? sender, ItemsRepeaterElementClearingEventArgs e)
+    {
+        if (Items is VirtualTrackList concreteList && e.Element.DataContext is TrackItemViewModel vm)
+            concreteList.UnpinRealizedVm(vm);
     }
 
     private void OnVirtualSelectionChanged()
@@ -578,19 +636,21 @@ public partial class TrackListControl : UserControl
         }
     }
 
-    private void UnhookVirtualListSelection()
-    {
-        if (Items is IVirtualTrackList vtl && _virtualSelectionHandler != null)
-        {
-            vtl.SelectionChanged -= _virtualSelectionHandler;
-            _virtualSelectionHandler = null;
-        }
-    }
-
     private void OnItemsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         if (Items is IVirtualTrackList virtualList)
         {
+            if (e.Action == NotifyCollectionChangedAction.Reset)
+            {
+                if (_pendingFilterScrollReset)
+                {
+                    _pendingFilterScrollReset = false;
+                    ResetScrollPosition();
+                }
+
+                SyncSelectionCursorsAfterReset(virtualList);
+            }
+
             RaisePropertyChanged(SelectedCountProperty, -1, virtualList.SelectedCount);
         }
     }
@@ -616,31 +676,118 @@ public partial class TrackListControl : UserControl
 
     public void ClearSelection()
     {
-        if (Items is IVirtualTrackList virtualList)
+        if (Items is IVirtualTrackList virtualList && virtualList.SelectedCount > 0)
         {
-            if (virtualList.SelectedCount == 0) return;
-
             virtualList.ClearSelection();
-            DetachSelectionState();
         }
+
+        DetachSelectionState();
     }
 
     private void DetachSelectionState()
     {
         _selectionAnchorIndex = -1;
         _leadIndex = -1;
+        _anchorTrackId = null;
+        _leadTrackId = null;
         _deferredSingleSelectVm = null;
         _deferredSingleSelectIndex = -1;
     }
 
+    private static string? TryGetTrackIdAt(IVirtualTrackList virtualList, int visualIndex)
+    {
+        if ((uint)visualIndex >= (uint)virtualList.FilteredCount)
+            return null;
+
+        return virtualList is VirtualTrackList concreteList
+            ? concreteList.GetTrackAt(visualIndex)?.Id
+            : virtualList[visualIndex]?.Id;
+    }
+
+    private void SetSelectionCursors(IVirtualTrackList virtualList, int anchorIndex, int leadIndex)
+    {
+        _selectionAnchorIndex = anchorIndex;
+        _leadIndex = leadIndex;
+        _anchorTrackId = TryGetTrackIdAt(virtualList, anchorIndex);
+        _leadTrackId = TryGetTrackIdAt(virtualList, leadIndex);
+    }
+
+    private void SelectSingleIndex(IVirtualTrackList virtualList, int index)
+    {
+        if (virtualList.SelectedCount == 1 && virtualList.IsIndexSelected(index))
+        {
+            SetSelectionCursors(virtualList, index, index);
+            return;
+        }
+
+        virtualList.SelectRange(index, index, addToExisting: false);
+        SetSelectionCursors(virtualList, index, index);
+    }
+
+    private void UpdateCursorsAfterDeselect(IVirtualTrackList virtualList, int deselectedIndex)
+    {
+        if (virtualList.SelectedCount == 0)
+        {
+            DetachSelectionState();
+            return;
+        }
+
+        int nextAnchor = _selectionAnchorIndex == deselectedIndex ? -1 : _selectionAnchorIndex;
+        int nextLead = _leadIndex == deselectedIndex ? -1 : _leadIndex;
+
+        if (nextAnchor >= 0 && !virtualList.IsIndexSelected(nextAnchor))
+            nextAnchor = -1;
+        if (nextLead >= 0 && !virtualList.IsIndexSelected(nextLead))
+            nextLead = -1;
+
+        if (nextAnchor < 0 && nextLead >= 0)
+            nextAnchor = nextLead;
+        else if (nextLead < 0 && nextAnchor >= 0)
+            nextLead = nextAnchor;
+
+        SetSelectionCursors(virtualList, nextAnchor, nextLead);
+    }
+
+    private void SyncSelectionCursorsAfterReset(IVirtualTrackList virtualList)
+    {
+        _deferredSingleSelectVm = null;
+        _deferredSingleSelectIndex = -1;
+
+        if (virtualList.SelectedCount == 0 || virtualList.FilteredCount == 0)
+        {
+            DetachSelectionState();
+            return;
+        }
+
+        int resolvedAnchor = !string.IsNullOrEmpty(_anchorTrackId)
+            ? virtualList.IndexOfTrackId(_anchorTrackId)
+            : -1;
+        if (resolvedAnchor >= 0 && !virtualList.IsIndexSelected(resolvedAnchor))
+            resolvedAnchor = -1;
+
+        int resolvedLead = !string.IsNullOrEmpty(_leadTrackId)
+            ? virtualList.IndexOfTrackId(_leadTrackId)
+            : -1;
+        if (resolvedLead >= 0 && !virtualList.IsIndexSelected(resolvedLead))
+            resolvedLead = -1;
+
+        if (resolvedAnchor < 0 && resolvedLead >= 0)
+            resolvedAnchor = resolvedLead;
+        else if (resolvedLead < 0 && resolvedAnchor >= 0)
+            resolvedLead = resolvedAnchor;
+
+        SetSelectionCursors(virtualList, resolvedAnchor, resolvedLead);
+    }
+
     public void SelectAll()
     {
-        if (Items is IVirtualTrackList virtualList)
+        if (Items is IVirtualTrackList virtualList && virtualList.FilteredCount > 0)
         {
             virtualList.SelectAll();
-            _leadIndex = virtualList.FilteredCount - 1;
-            if (_selectionAnchorIndex < 0 && virtualList.FilteredCount > 0)
-                _selectionAnchorIndex = 0;
+            int anchor = (uint)_selectionAnchorIndex < (uint)virtualList.FilteredCount
+                ? _selectionAnchorIndex
+                : 0;
+            SetSelectionCursors(virtualList, anchor, virtualList.FilteredCount - 1);
         }
     }
 
@@ -722,19 +869,24 @@ public partial class TrackListControl : UserControl
             {
                 if (isShift)
                 {
-                    int anchor = _selectionAnchorIndex >= 0 ? _selectionAnchorIndex : itemIndex;
-                    if (_selectionAnchorIndex < 0) _selectionAnchorIndex = itemIndex;
+                    int anchor = (uint)_selectionAnchorIndex < (uint)virtualList.FilteredCount
+                                 && virtualList.IsIndexSelected(_selectionAnchorIndex)
+                        ? _selectionAnchorIndex
+                        : itemIndex;
 
-                    virtualList.SelectRange(anchor, itemIndex, addToExisting: true);
-                    _leadIndex = itemIndex;
+                    virtualList.SelectRange(anchor, itemIndex, addToExisting: isCtrl);
+                    SetSelectionCursors(virtualList, anchor, itemIndex);
                     _deferredSingleSelectVm = null;
                     _deferredSingleSelectIndex = -1;
                 }
                 else if (isCtrl)
                 {
                     virtualList.ToggleIndexSelected(itemIndex);
-                    _selectionAnchorIndex = itemIndex;
-                    _leadIndex = itemIndex;
+                    if (virtualList.IsIndexSelected(itemIndex))
+                        SetSelectionCursors(virtualList, itemIndex, itemIndex);
+                    else
+                        UpdateCursorsAfterDeselect(virtualList, itemIndex);
+
                     _deferredSingleSelectVm = null;
                     _deferredSingleSelectIndex = -1;
                 }
@@ -747,10 +899,7 @@ public partial class TrackListControl : UserControl
                     }
                     else
                     {
-                        virtualList.ClearSelection();
-                        virtualList.SetIndexSelected(itemIndex, true);
-                        _selectionAnchorIndex = itemIndex;
-                        _leadIndex = itemIndex;
+                        SelectSingleIndex(virtualList, itemIndex);
                         _deferredSingleSelectVm = null;
                         _deferredSingleSelectIndex = -1;
                     }
@@ -766,18 +915,12 @@ public partial class TrackListControl : UserControl
         }
         else if (point.Properties.IsRightButtonPressed)
         {
-            if (Items is IVirtualTrackList virtualList)
+            if (Items is IVirtualTrackList virtualList && !virtualList.IsIndexSelected(itemIndex))
             {
-                if (!virtualList.IsIndexSelected(itemIndex))
-                {
-                    virtualList.ClearSelection();
-                    virtualList.SetIndexSelected(itemIndex, true);
-                    _selectionAnchorIndex = itemIndex;
-                    _leadIndex = itemIndex;
-                }
+                SelectSingleIndex(virtualList, itemIndex);
             }
 
-            vm.SelectionProvider = GetSelectedTrackInfos;
+            vm.SelectionProvider = _selectionProviderDelegate;
             ShowSharedFlyout(sourceControl, true);
             e.Handled = true;
         }
@@ -866,12 +1009,11 @@ public partial class TrackListControl : UserControl
             _deferredSingleSelectVm = null;
             _deferredSingleSelectIndex = -1;
 
-            if (!_isDragging && deferredVm != null && !isShift && !isCtrl && Items is IVirtualTrackList virtualList)
+            if (!_isDragging && deferredVm != null && !isShift && !isCtrl
+                && Items is IVirtualTrackList virtualList
+                && (uint)deferredIdx < (uint)virtualList.FilteredCount)
             {
-                virtualList.ClearSelection();
-                virtualList.SetIndexSelected(deferredIdx, true);
-                _selectionAnchorIndex = deferredIdx;
-                _leadIndex = deferredIdx;
+                SelectSingleIndex(virtualList, deferredIdx);
             }
 
             _isDragging = false;
@@ -963,12 +1105,8 @@ public partial class TrackListControl : UserControl
 
                 if (Items is IVirtualTrackList virtualList)
                 {
-                    virtualList.ClearSelection();
-                    virtualList.SetIndexSelected(clampedTarget, true);
+                    SelectSingleIndex(virtualList, clampedTarget);
                 }
-
-                _selectionAnchorIndex = clampedTarget;
-                _leadIndex = clampedTarget;
             }
         }
         else
@@ -1044,8 +1182,8 @@ public partial class TrackListControl : UserControl
             }
         }
 
-        _selectionAnchorIndex = firstNewIdx >= 0 ? firstNewIdx : Math.Clamp(clampedGap, 0, listCount - 1);
-        _leadIndex = _selectionAnchorIndex;
+        int anchorIdx = firstNewIdx >= 0 ? firstNewIdx : Math.Clamp(clampedGap, 0, listCount - 1);
+        SetSelectionCursors(virtualList, anchorIdx, anchorIdx);
     }
 
     private (int index, Control? rowControl, bool isBelow) ResolveDropTarget(DragEventArgs e)
@@ -1151,10 +1289,51 @@ public partial class TrackListControl : UserControl
 
     #region Scroll
 
+    private void AttachScrollViewer(ScrollViewer? sv)
+    {
+        if (ReferenceEquals(_scrollViewer, sv))
+            return;
+
+        _scrollViewer?.ScrollChanged -= OnScrollViewerScrollChanged;
+        _scrollViewer = sv;
+
+        if (_scrollViewer != null)
+        {
+            _scrollViewer.ScrollChanged += OnScrollViewerScrollChanged;
+
+            if (EnableSnapScroll)
+            {
+                _snapScroll?.Dispose();
+                _snapScroll = new SnapScrollHelper(_scrollViewer);
+            }
+
+            UpdateFooterVisibility(_scrollViewer.Offset);
+        }
+        else
+        {
+            _snapScroll?.Dispose();
+            _snapScroll = null;
+        }
+    }
+
+    private void OnScrollViewerScrollChanged(object? sender, ScrollChangedEventArgs e)
+    {
+        if (_scrollViewer != null)
+            UpdateFooterVisibility(_scrollViewer.Offset);
+    }
+
     private ScrollViewer? EnsureScrollViewer()
     {
-        _scrollViewer ??= this.FindAncestorOfType<ScrollViewer>();
+        if (_scrollViewer == null && _isAttachedToVisualTree)
+            AttachScrollViewer(this.FindAncestorOfType<ScrollViewer>());
         return _scrollViewer;
+    }
+
+    public void ScrollToTop(bool smooth = true)
+    {
+        var sv = EnsureScrollViewer();
+        if (sv == null) return;
+        ScrollVerticalTo(sv, 0, smooth);
     }
 
     public void ScrollToTrackIndex(int index, bool smooth = true)
@@ -1165,22 +1344,90 @@ public partial class TrackListControl : UserControl
 
         double targetY = Math.Max(0, (index * ItemHeight) - ItemHeight);
 
-        double maxScroll = Math.Max(0, sv.Extent.Height - sv.Viewport.Height);
-        if (maxScroll > 0)
+        if (sv.Viewport.Height > 0)
         {
+            double maxScroll = Math.Max(0, sv.Extent.Height - sv.Viewport.Height);
             targetY = Math.Clamp(targetY, 0, maxScroll);
         }
 
-        if (smooth && _snapScroll != null)
+        ScrollVerticalTo(sv, targetY, smooth);
+    }
+
+    private void EnsureTrackIndexVisible(int index) =>
+        EnsureTrackVisible(index, preferContextFraming: false, smooth: false);
+
+    /// <summary>
+    /// Ensures the specified row is visible in the viewport; scrolls only when outside or clipped.
+    /// </summary>
+    public void EnsureTrackVisible(int index, bool preferContextFraming = true, bool smooth = true)
+    {
+        var sv = EnsureScrollViewer();
+        if (sv == null || index < 0) return;
+        if (Items is not ICollection col || index >= col.Count) return;
+
+        double viewportHeight = sv.Viewport.Height;
+        if (viewportHeight <= 0) return;
+
+        if (_repeater?.TryGetElement(index) is Control element)
         {
-            _snapScroll.AnimateTo(targetY);
+            var pt = element.TranslatePoint(new Point(0, 0), sv);
+            if (pt.HasValue)
+            {
+                double top = pt.Value.Y;
+                double bottom = top + element.Bounds.Height;
+                if (top >= 0 && bottom <= viewportHeight)
+                    return;
+
+                if (preferContextFraming)
+                {
+                    ScrollToTrackIndex(index, smooth: smooth);
+                    return;
+                }
+
+                double targetY = top < 0
+                    ? sv.Offset.Y + top
+                    : sv.Offset.Y + (bottom - viewportHeight);
+
+                double maxScroll = Math.Max(0, sv.Extent.Height - viewportHeight);
+                ScrollVerticalTo(sv, Math.Clamp(targetY, 0, maxScroll), smooth: smooth);
+                return;
+            }
+        }
+
+        double itemTop = index * ItemHeight;
+        double itemBottom = itemTop + ItemHeight;
+        double currentTop = sv.Offset.Y;
+        double currentBottom = currentTop + viewportHeight;
+
+        if (itemTop >= currentTop && itemBottom <= currentBottom)
+            return;
+
+        if (preferContextFraming)
+        {
+            ScrollToTrackIndex(index, smooth: smooth);
+            return;
+        }
+
+        double fallbackY = itemTop < currentTop
+            ? itemTop
+            : itemBottom - viewportHeight;
+
+        double maxScrollFallback = Math.Max(0, sv.Extent.Height - viewportHeight);
+        ScrollVerticalTo(sv, Math.Clamp(fallbackY, 0, maxScrollFallback), smooth: smooth);
+    }
+
+    private void ScrollVerticalTo(ScrollViewer sv, double targetY, bool smooth)
+    {
+        if (_snapScroll is { } snap)
+        {
+            if (smooth)
+                snap.AnimateTo(targetY);
+            else
+                snap.JumpTo(targetY);
         }
         else
         {
-            if (_snapScroll != null)
-                _snapScroll.JumpTo(targetY);
-            else
-                sv.Offset = new Vector(sv.Offset.X, targetY);
+            sv.Offset = new Vector(sv.Offset.X, targetY);
         }
     }
 
@@ -1236,14 +1483,11 @@ public partial class TrackListControl : UserControl
             int itemIndex = virtualList.IndexOf(vm);
             if (itemIndex >= 0 && !virtualList.IsIndexSelected(itemIndex))
             {
-                virtualList.ClearSelection();
-                virtualList.SetIndexSelected(itemIndex, true);
-                _selectionAnchorIndex = itemIndex;
-                _leadIndex = itemIndex;
+                SelectSingleIndex(virtualList, itemIndex);
             }
         }
 
-        vm.SelectionProvider = GetSelectedTrackInfos;
+        vm.SelectionProvider = _selectionProviderDelegate;
         ShowSharedFlyout(c, false);
     }
 
@@ -1277,7 +1521,6 @@ public partial class TrackListControl : UserControl
     private void UpdateLocalizedTexts()
     {
         var L = LocalizationService.Instance;
-        SearchingText = L["Search_Searching"];
         LoadingMoreText = L["Search_LoadingMore"];
         EndOfListText = L["Search_EndOfList"];
     }
@@ -1288,7 +1531,7 @@ public partial class TrackListControl : UserControl
 
         virtualList.IsPlaylistContext = IsPlaylistContext;
         virtualList.IsQueueContext = IsQueueContext;
-        virtualList.SelectionProvider = GetSelectedTrackInfos;
+        virtualList.SelectionProvider = _selectionProviderDelegate;
     }
 
     #endregion

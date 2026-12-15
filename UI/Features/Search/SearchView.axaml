@@ -250,13 +250,9 @@
                 </i:Interaction.Behaviors>
 
                 <controls:TrackListControl Items="{Binding Items}"
-                    FilterText="{Binding FilterQuery}"
-                    IsLoading="{Binding IsLoading}"
                     IsLoadingMore="{Binding IsLoadingMore}"
                     IsFetchingFromNetwork="{Binding IsFetchingFromNetwork}"
                     ReachedEnd="{Binding ReachedEnd}"
-                    LoadMoreCommand="{Binding LoadMoreCommand}"
-                    UseSearchLoader="True"
                     Margin="16,0,16,80" />
             </ScrollViewer>
 

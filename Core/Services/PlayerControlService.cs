@@ -150,6 +150,7 @@ public sealed class PlayerControlService : IDisposable
     public event Action<RepeatMode>? RepeatModeChanged;
     public event Action<bool>? ShuffleEnabledChanged;
     public event Action? QueueChanged;
+    public event Action? QueueShuffled;
     public event Action<int>? QueueCountChanged;
     public event Action<int>? VolumeChanged;
     public event Action<double>? VolumeOverdriveChanged;
@@ -207,6 +208,7 @@ public sealed class PlayerControlService : IDisposable
         _audio.OnTrackChanged += HandleTrackChanged;
         _audio.OnTrackPlaybackStarted += HandleTrackPlaybackStarted;
         _audio.OnQueueChanged += HandleQueueChanged;
+        _audio.OnQueueShuffled += HandleQueueShuffled;
         _audio.OnQueueSourceChanged += HandleQueueSourceChanged;
         _audio.OnLoadingStateChanged += HandleLoadingStateChanged;
         _audio.OnMaxVolumeChanged += HandleMaxVolumeChanged;
@@ -386,6 +388,15 @@ public sealed class PlayerControlService : IDisposable
     }
 
     /// <summary>
+    /// Atomically removes a batch of tracks from the playback queue in a single engine operation.
+    /// </summary>
+    public int RemoveRangeFromQueue(IReadOnlyList<TrackInfo> tracks)
+    {
+        if (_disposed || tracks is null || tracks.Count == 0) return 0;
+        return _audio.RemoveRangeFromQueue(tracks);
+    }
+
+    /// <summary>
     /// Coordinates single-track playback: cancels pending playlist live-sync, registers the track,
     /// records playback history, and starts playback with an error boundary.
     /// </summary>
@@ -483,12 +494,14 @@ public sealed class PlayerControlService : IDisposable
     /// <param name="startTrack">Track to start playback from (defaults to the first track).</param>
     /// <param name="enableShuffle">Whether to enable shuffle mode.</param>
     /// <param name="playlistName">Optional playlist display name for the queue source header.</param>
+    /// <param name="preservePrefixCount">Optional leading track count whose order is preserved even when shuffle is enabled.</param>
     public async Task PlayPlaylistAsync(
         string playlistId,
         IReadOnlyList<TrackInfo> tracks,
         TrackInfo? startTrack = null,
         bool? enableShuffle = null,
-        string? playlistName = null)
+        string? playlistName = null,
+        int preservePrefixCount = 0)
     {
         if (_disposed || (tracks.Count == 0 && startTrack == null)) return;
 
@@ -502,11 +515,14 @@ public sealed class PlayerControlService : IDisposable
         bool isShuffled = enableShuffle ?? ShuffleEnabled;
 
         IReadOnlyList<TrackInfo> effectiveTracks = tracks;
+        int effectivePrefixCount = preservePrefixCount;
         if (startTrack != null && AudioEngine.FindTrackIndexById(tracks, startTrack.Id) < 0)
         {
             var list = new List<TrackInfo>(tracks.Count + 1) { startTrack };
             list.AddRange(tracks);
             effectiveTracks = list;
+            if (effectivePrefixCount > 0)
+                effectivePrefixCount++;
         }
 
         var targetStartTrack = startTrack ??
@@ -518,12 +534,37 @@ public sealed class PlayerControlService : IDisposable
 
         try
         {
-            await _audio.StartQueueAsync(effectiveTracks, targetStartTrack, normalizedPlaylistId, playlistName)
+            await _audio.StartQueueAsync(
+                    effectiveTracks,
+                    targetStartTrack,
+                    normalizedPlaylistId,
+                    playlistName,
+                    effectivePrefixCount)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             Log.Error($"[PlayerControl] PlayPlaylist error for '{playlistId}': {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Reorders the active playback queue so <paramref name="priorityPrefix"/> comes first in display order
+    /// followed by the remaining queued tracks, and starts playback from <paramref name="startTrack"/> without resetting <see cref="QueueSource"/>.
+    /// </summary>
+    public async Task ReorderQueueAndPlayAsync(IReadOnlyList<TrackInfo> priorityPrefix, TrackInfo startTrack)
+    {
+        if (_disposed || startTrack is null) return;
+
+        var canonical = _trackRegistry?.RegisterOrUpdate(startTrack) ?? startTrack;
+
+        try
+        {
+            await _audio.ReorderQueueAndPlayAsync(priorityPrefix, canonical).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[PlayerControl] ReorderQueueAndPlay error for '{canonical.Id}': {ex.Message}");
         }
     }
 
@@ -837,6 +878,8 @@ public sealed class PlayerControlService : IDisposable
         RefreshNavigationCapabilities();
     }
 
+    private void HandleQueueShuffled() => QueueShuffled?.Invoke();
+
     private void HandleQueueSourceChanged()
     {
         SyncSourceAndPurityFromEngine(raiseEvent: true);
@@ -1003,6 +1046,14 @@ public sealed class PlayerControlService : IDisposable
     /// </summary>
     public void ForceSync()
     {
+        if (_disposed) return;
+
+        if (!Dispatcher.UIThread.CheckAccess())
+        {
+            Dispatcher.UIThread.Post(ForceSync);
+            return;
+        }
+
         Volatile.Write(ref _lastNotifiedRepeatMode, (int)_audio.RepeatMode);
         _lastNotifiedShuffleEnabled = _audio.ShuffleEnabled;
         _lastCanGoNext = _audio.CanGoNext;
@@ -1055,6 +1106,7 @@ public sealed class PlayerControlService : IDisposable
         _audio.OnTrackChanged -= HandleTrackChanged;
         _audio.OnTrackPlaybackStarted -= HandleTrackPlaybackStarted;
         _audio.OnQueueChanged -= HandleQueueChanged;
+        _audio.OnQueueShuffled -= HandleQueueShuffled;
         _audio.OnQueueSourceChanged -= HandleQueueSourceChanged;
         _audio.OnLoadingStateChanged -= HandleLoadingStateChanged;
         _audio.OnMaxVolumeChanged -= HandleMaxVolumeChanged;

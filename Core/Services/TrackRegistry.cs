@@ -409,7 +409,7 @@ public sealed class TrackRegistry
         var maxDeadCount = _cache.Count;
         if (maxDeadCount == 0) return 0;
 
-        var deadKeysArray = ArrayPool<string>.Shared.Rent(maxDeadCount);
+        var deadEntries = ArrayPool<KeyValuePair<string, WeakReference<TrackInfo>>>.Shared.Rent(maxDeadCount);
         int deadCount = 0;
 
         try
@@ -418,23 +418,25 @@ public sealed class TrackRegistry
             {
                 if (!kvp.Value.TryGetTarget(out _) && !_pinned.ContainsKey(kvp.Key))
                 {
-                    if (deadCount < deadKeysArray.Length)
+                    if (deadCount < deadEntries.Length)
                     {
-                        deadKeysArray[deadCount++] = kvp.Key;
+                        deadEntries[deadCount++] = kvp;
                     }
                 }
             }
 
+            int removedCount = 0;
             for (int i = 0; i < deadCount; i++)
             {
-                _cache.TryRemove(deadKeysArray[i], out _);
+                if (_cache.TryRemove(deadEntries[i]))
+                    removedCount++;
             }
 
-            return deadCount;
+            return removedCount;
         }
         finally
         {
-            ArrayPool<string>.Shared.Return(deadKeysArray, clearArray: true);
+            ArrayPool<KeyValuePair<string, WeakReference<TrackInfo>>>.Shared.Return(deadEntries, clearArray: true);
         }
     }
 

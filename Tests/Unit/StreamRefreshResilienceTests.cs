@@ -170,7 +170,7 @@ public static class StreamRefreshResilienceTests
 
         // 2. Per-track CDN 403 client tracker clears on egress IP change and expires by TTL
         long nowMs = 1_000;
-        var tracker = new LMP.Core.Services.AudioEngine.CdnForbiddenClientTracker(ttlMs: 10_000, clockMs: () => nowMs);
+        var tracker = new AudioEngine.CdnForbiddenClientTracker(ttlMs: 10_000, clockMs: () => nowMs);
         var excluded = tracker.Register("yt_2Eqqlyr9CZg", "WEB_REMIX");
         TestAssert.Equal(1, excluded.Length);
         tracker.Clear("yt_2Eqqlyr9CZg");
@@ -180,17 +180,17 @@ public static class StreamRefreshResilienceTests
         TestAssert.Equal(0, tracker.GetSnapshot("yt_2Eqqlyr9CZg").Length);
 
         // 3. Degraded itag=18 manifest detection, strict format matching & cache bucket equivalence
-        var itag18 = new LMP.Core.Youtube.Videos.Streams.AudioOnlyStreamInfo(
+        var itag18 = new Core.Youtube.Videos.Streams.AudioOnlyStreamInfo(
             18, "https://rr1---sn-test.googlevideo.com/videoplayback?itag=18",
-            new LMP.Core.Youtube.Videos.Streams.Container("mp4"),
-            new LMP.Core.Youtube.Videos.Streams.FileSize(2_700_000),
-            new LMP.Core.Youtube.Videos.Streams.Bitrate(139_000),
+            new Core.Youtube.Videos.Streams.Container("mp4"),
+            new Core.Youtube.Videos.Streams.FileSize(2_700_000),
+            new Core.Youtube.Videos.Streams.Bitrate(139_000),
             "mp4a.40.2", null, null, false);
-        var itag251 = new LMP.Core.Youtube.Videos.Streams.AudioOnlyStreamInfo(
+        var itag251 = new Core.Youtube.Videos.Streams.AudioOnlyStreamInfo(
             251, "https://rr1---sn-test.googlevideo.com/videoplayback?itag=251",
-            new LMP.Core.Youtube.Videos.Streams.Container("webm"),
-            new LMP.Core.Youtube.Videos.Streams.FileSize(2_500_000),
-            new LMP.Core.Youtube.Videos.Streams.Bitrate(142_000),
+            new Core.Youtube.Videos.Streams.Container("webm"),
+            new Core.Youtube.Videos.Streams.FileSize(2_500_000),
+            new Core.Youtube.Videos.Streams.Bitrate(142_000),
             "opus", null, null, false);
 
         TestAssert.True(YoutubeProvider.IsDegradedMuxedOnlyManifest([itag18]));
@@ -273,7 +273,7 @@ public static class StreamRefreshResilienceTests
         const long Mp4Length = 2_785_782;
         const long WebmLength = 2_711_112;
 
-        var variants = new List<LMP.Core.Audio.Http.VariantEntry>
+        var variants = new List<Core.Audio.Http.VariantEntry>
         {
             new() { Itag = 140, Url = BuildVariantUrl(140), Container = "mp4", Bitrate = 128_000, Clen = Mp4Length },
             new() { Itag = 249, Url = BuildVariantUrl(249), Container = "webm", Bitrate = 50_000, Clen = 1_050_000 },

@@ -109,7 +109,7 @@ public static class CachingSourceDownloadTests
     }
 
     /// <summary>
-    /// <see cref="Core.Audio.Cache.AudioCacheManager.ReadRangeIntoAsync"/> reads the downloaded range directly into
+    /// <see cref="AudioCacheManager.ReadRangeIntoAsync"/> reads the downloaded range directly into
     /// the caller's buffer and returns 0 for undownloaded, partially downloaded ranges, or an unknown key.
     /// </summary>
     [TestMethod(TestCategory.Unit, "AudioCacheManager ReadRangeIntoAsync Fills Caller Buffer", Group = TestGroups.Storage, Order = 28)]
@@ -121,7 +121,7 @@ public static class CachingSourceDownloadTests
         try
         {
             Directory.CreateDirectory(tempDir);
-            using var cacheManager = new Core.Audio.Cache.AudioCacheManager(tempDir, maxCacheSizeMb: 16);
+            using var cacheManager = new AudioCacheManager(tempDir, maxCacheSizeMb: 16);
             cacheManager.CreateOrUpdate(
                 cacheKey, "yt_read_into", "https://example.com/audio.mp4", totalSize,
                 AudioFormat.Mp4, Core.Audio.Interfaces.AudioCodec.Aac, bitrate: 128, alignmentBytes: 4_096);
@@ -244,7 +244,7 @@ public static class CachingSourceDownloadTests
 
         TestAssert.Equal(262_144L, probeCache.FindFirstCoveredProbeOffset(probeAlignment, 524_288, probeAlignment, 0));
 
-        var entry = new Core.Audio.Cache.AudioCacheEntry
+        var entry = new AudioCacheEntry
         {
             CacheKey = "probe_test",
             TrackId = "yt_probe",
@@ -330,7 +330,7 @@ public static class CachingSourceDownloadTests
         {
             _ = await source.ReadAtAsync(initialPrebufferBytes, readBuf, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (LMP.Core.Exceptions.ChunkDownloadFatalException ex) when (ex.Reason == Core.Exceptions.ChunkDownloadFailureReason.Forbidden403)
+        catch (Core.Exceptions.ChunkDownloadFatalException ex) when (ex.Reason == Core.Exceptions.ChunkDownloadFailureReason.Forbidden403)
         {
             threwFatal = true;
         }

@@ -107,23 +107,23 @@ public static class NetworkLogicTests
         TestAssert.True(Core.Audio.Helpers.CancellationHelper.IsCancellationOrTokenCancelled(httpTimeoutEx, userCts.Token));
 
         // 3. ChunkDownloadFatalException wrapping a TaskCanceledException (even with canceled internal token) -> never a user cancel
-        var chunkFatalFromTimeout = new LMP.Core.Exceptions.ChunkDownloadFatalException(
+        var chunkFatalFromTimeout = new Core.Exceptions.ChunkDownloadFatalException(
             "Max retries", 0, 3, Core.Exceptions.ChunkDownloadFailureReason.MaxRetriesExceeded, "yt_test", null, httpTimeoutEx);
-        var chunkFatalFromInternalCts = new LMP.Core.Exceptions.ChunkDownloadFatalException(
+        var chunkFatalFromInternalCts = new Core.Exceptions.ChunkDownloadFatalException(
             "Max retries", 0, 3, Core.Exceptions.ChunkDownloadFailureReason.MaxRetriesExceeded, "yt_test", null, userCancelEx);
         TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(chunkFatalFromTimeout));
         TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsCancellationLike(chunkFatalFromTimeout));
         TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(chunkFatalFromInternalCts));
 
         // 4. YoutubeNetworkException(Timeout) wrapping a canceled token -> never a user cancel
-        var ytTimeout = new LMP.Core.Youtube.Exceptions.YoutubeNetworkException(
+        var ytTimeout = new Core.Youtube.Exceptions.YoutubeNetworkException(
             "Read timed out", Core.Youtube.Exceptions.NetworkErrorType.Timeout, userCancelEx);
         TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(ytTimeout));
         TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsCancellationLike(ytTimeout));
 
         // 5. AudioSourceException wrapping user cancellation vs HTTP timeout
-        var wrappedUserCancel = new LMP.Core.Exceptions.AudioSourceException("Init aborted", userCancelEx);
-        var wrappedHttpTimeout = new LMP.Core.Exceptions.AudioSourceException("Init timed out", httpTimeoutEx);
+        var wrappedUserCancel = new Core.Exceptions.AudioSourceException("Init aborted", userCancelEx);
+        var wrappedHttpTimeout = new Core.Exceptions.AudioSourceException("Init timed out", httpTimeoutEx);
         TestAssert.True(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(wrappedUserCancel));
         TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(wrappedHttpTimeout));
 

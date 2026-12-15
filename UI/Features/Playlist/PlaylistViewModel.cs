@@ -35,7 +35,6 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     private DateTime _lastLocalMutationTime = DateTime.MinValue;
     private const int LocalMutationDebounceMs = 1500;
 
-    private volatile bool _isSuspended;
     private volatile bool _disposed;
     private int _syncInProgressGate;
 
@@ -95,7 +94,6 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     [ObservableProperty] public partial bool HasCloudSource { get; private set; }
     [ObservableProperty] public partial bool CanRefreshFromCloud { get; private set; }
-    [ObservableProperty] public partial bool IsTwoWaySynced { get; private set; }
     [ObservableProperty] public partial bool IsSyncing { get; private set; }
     [ObservableProperty] public partial bool HasStatusChips { get; private set; }
     [ObservableProperty] public partial string? LastSyncedText { get; private set; }
@@ -108,9 +106,6 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     #region Properties — Playback State
 
     [ObservableProperty] public partial bool IsPlayingThisPlaylist { get; private set; }
-    [ObservableProperty] public partial bool IsPlaybackActive { get; private set; }
-    [ObservableProperty] public partial double VolumeOverdriveFactor { get; private set; } = 1.0;
-    [ObservableProperty] public partial double TopGlowAttenuation { get; set; } = 1.0;
     [ObservableProperty] public partial bool IsShuffleActive { get; private set; }
     [ObservableProperty] public partial bool IsDownloadingActive { get; private set; }
     [ObservableProperty] public partial bool IsQueuePure { get; private set; }
@@ -119,7 +114,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     public partial bool IsPlayingPure { get; private set; }
 
     public bool IsPageActive { get; private set; }
-    public bool IsPlayingBarsActive => IsPlayingPure && IsPageActive && !_isSuspended;
+    public bool IsPlayingBarsActive => IsPlayingPure && IsPageActive && !IsEffectivelySuspended;
 
     public string PlayButtonTooltip
     {
@@ -165,6 +160,11 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     public IRelayCommand AddToQueueCommand { get; }
     public IAsyncRelayCommand EditPlaylistCommand { get; }
     public IRelayCommand OpenAuthorCommand { get; }
+
+    /// <summary>
+    /// Raised when switching to a different playlist so the track list resets scroll position to the top.
+    /// </summary>
+    public event Action? ScrollToTopRequested;
 
     #endregion
 
@@ -233,19 +233,14 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         LibService.OnDataChanged += OnLibraryDataChanged;
         _playlistService.OnPlaylistChanged += OnServicePlaylistChanged;
         PlayerControl.PlaybackPurityChanged += OnPlaybackPurityChanged;
-        PlayerControl.IsPlayingChanged += OnPlayerIsPlayingChanged;
-        PlayerControl.VolumeOverdriveChanged += OnPlayerVolumeOverdriveChanged;
-
-        IsPlaybackActive = PlayerControl.IsPlaying;
-        VolumeOverdriveFactor = PlayerControl.VolumeOverdriveFactor;
     }
 
     private void OnServicePlaylistChanged(Core.Models.Playlist playlist)
     {
-        if (_disposed || _isSuspended || playlist.Id != _currentPlaylistId) return;
-        Dispatcher.UIThread.Post(() =>
+        if (_disposed || IsEffectivelySuspended || playlist.Id != _currentPlaylistId) return;
+        PostToUiIfAlive(() =>
         {
-            if (_disposed || _isSuspended || playlist.Id != _currentPlaylistId) return;
+            if (_disposed || IsEffectivelySuspended || playlist.Id != _currentPlaylistId) return;
             if ((DateTime.Now - _lastLocalMutationTime).TotalMilliseconds >= LocalMutationDebounceMs)
             {
                 _ = LoadPlaylistAsync(_currentPlaylistId, showLoader: false, CancellationToken.None);
@@ -255,11 +250,11 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     private void OnLibraryDataChanged()
     {
-        if (_disposed || _isSuspended || !IsLikedPlaylist) return;
+        if (_disposed || IsEffectivelySuspended || !IsLikedPlaylist) return;
 
         if (!Dispatcher.UIThread.CheckAccess())
         {
-            Dispatcher.UIThread.Post(OnLibraryDataChanged);
+            PostToUiIfAlive(OnLibraryDataChanged);
             return;
         }
 
@@ -272,7 +267,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
             (_, _) =>
             {
                 _dataChangedDebounceTimer?.Stop();
-                if (_isSuspended || !IsLikedPlaylist || string.IsNullOrEmpty(_currentPlaylistId)) return;
+                if (_disposed || IsEffectivelySuspended || !IsLikedPlaylist || string.IsNullOrEmpty(_currentPlaylistId)) return;
 
                 _ = LoadPlaylistAsync(_currentPlaylistId, showLoader: false, CancellationToken.None);
             });
@@ -285,18 +280,16 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     public override Task OnNavigatedToAsync()
     {
-        _isSuspended = CurrentSuspendLevel != SuspendLevel.None;
+        var baseTask = base.OnNavigatedToAsync();
         IsPageActive = true;
-        IsPlaybackActive = PlayerControl.IsPlaying;
-        VolumeOverdriveFactor = PlayerControl.VolumeOverdriveFactor;
         if (IsLikedPlaylist)
-            AmbientColor = ThemeManagerService.GetThemeColor("Accent");
+            AmbientColor = ResolvePlaylistAccentColor(isLikedPlaylist: true, colorHex: null);
 
         if (_currentPlaylist != null && string.Equals(_currentPlaylist.Id, _currentPlaylistId, StringComparison.Ordinal))
             _discordRpc.SetViewingPlaylist(_currentPlaylist);
 
         OnPropertyChanged(nameof(IsPlayingBarsActive));
-        return base.OnNavigatedToAsync();
+        return baseTask;
     }
 
     public override void OnNavigatedFrom()
@@ -306,17 +299,15 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         base.OnNavigatedFrom();
     }
 
-    protected override void OnSuspend()
+    protected override void OnSuspend(SuspendLevel level)
     {
-        _isSuspended = true;
         OnPropertyChanged(nameof(IsPlayingBarsActive));
+        base.OnSuspend(level);
     }
 
-    protected override void OnResume()
+    protected override void OnResume(SuspendLevel previousLevel)
     {
-        _isSuspended = false;
-        IsPlaybackActive = PlayerControl.IsPlaying;
-        VolumeOverdriveFactor = PlayerControl.VolumeOverdriveFactor;
+        base.OnResume(previousLevel);
         UpdatePlaybackState();
         OnPropertyChanged(nameof(IsPlayingBarsActive));
         OnPropertyChanged(nameof(FormattedTrackCount));
@@ -340,24 +331,20 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
         _lastLocalMutationTime = DateTime.Now;
 
-        TimeSpan durationRemoved = TimeSpan.Zero;
-        for (int i = 0; i < targets.Count; i++)
-        {
-            var t = targets[i];
-            RemoveTrackLocally(t.Id);
-            if (t.Duration > TimeSpan.Zero)
-                durationRemoved += t.Duration;
-        }
+        var (removedCount, durationRemoved) = RemoveTracksLocally(targets);
 
-        TrackCount = Math.Max(0, TrackCount - targets.Count);
-        OnPropertyChanged(nameof(FormattedTrackCount));
-
-        if (durationRemoved > TimeSpan.Zero)
+        if (removedCount > 0)
         {
-            TotalDuration = TotalDuration > durationRemoved
-                ? TotalDuration - durationRemoved
-                : TimeSpan.Zero;
-            FormatDuration();
+            TrackCount = Math.Max(0, TrackCount - removedCount);
+            OnPropertyChanged(nameof(FormattedTrackCount));
+
+            if (durationRemoved > TimeSpan.Zero)
+            {
+                TotalDuration = TotalDuration > durationRemoved
+                    ? TotalDuration - durationRemoved
+                    : TimeSpan.Zero;
+                FormatDuration();
+            }
         }
 
         try
@@ -392,14 +379,13 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         var loadCts = ReplacePlaylistLoadCts(ct);
         var loadCt = loadCts.Token;
 
-        if (!string.Equals(_currentPlaylistId, playlistId, StringComparison.Ordinal))
+        bool isDifferentPlaylist = !string.Equals(_currentPlaylistId, playlistId, StringComparison.Ordinal);
+        if (isDifferentPlaylist)
         {
             _currentPlaylist = null;
-            FilterQuery = string.Empty;
+            ClearFilterSilent();
             IsLikedPlaylist = string.Equals(playlistId, LibraryService.LikedPlaylistId, StringComparison.Ordinal);
-            AmbientColor = IsLikedPlaylist
-                ? LMP.UI.Services.ThemeManagerService.GetThemeColor("Accent")
-                : null;
+            AmbientColor = ResolvePlaylistAccentColor(IsLikedPlaylist, colorHex: null);
             IsPlayingThisPlaylist = false;
             IsQueuePure = false;
             IsPlayingPure = false;
@@ -446,7 +432,10 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                 ApplyLoadedPayload(payload);
                 SetTracks(payload.Tracks, payload.TrackIds);
 
-                _ = LoadAmbientColorAsync(playlistId);
+                if (isDifferentPlaylist)
+                    ScrollToTopRequested?.Invoke();
+
+                _ = LoadAmbientColorAsync(payload.Playlist, payload.Playlist.ThumbnailUrl, IsLikedPlaylist, loadCt);
                 _ = HydrateCacheStatusAsync(loadCt);
 
                 UpdatePlaybackState();
@@ -460,7 +449,13 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         finally
         {
             if (ReferenceEquals(_playlistLoadCts, loadCts))
-                IsLoading = false;
+            {
+                RunOnUiIfAlive(() =>
+                {
+                    if (ReferenceEquals(_playlistLoadCts, loadCts))
+                        IsLoading = false;
+                });
+            }
         }
     }
 
@@ -483,8 +478,6 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
         _items.IsPlaylistContext = CanEdit;
 
-        IsTwoWaySynced = playlist.SyncMode == PlaylistSyncMode.TwoWaySync
-                         || (IsLikedPlaylist && _auth.IsAuthenticated);
         HasCloudSource = playlist.HasCloudLink || (IsLikedPlaylist && _auth.IsAuthenticated);
         CanRefreshFromCloud = playlist.CanPullFromCloud || (IsLikedPlaylist && _auth.IsAuthenticated);
         HasStatusChips = IsReadOnly || IsPrivate || IsUnlisted || HasCloudSource;
@@ -506,66 +499,68 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
             _discordRpc.SetViewingPlaylist(playlist);
     }
 
-    private async Task LoadAmbientColorAsync(string targetPlaylistId)
+    private async Task LoadAmbientColorAsync(
+        Core.Models.Playlist targetPlaylist,
+        string? thumbnailUrl,
+        bool isLiked,
+        CancellationToken ct)
     {
         try
         {
-            if (IsLikedPlaylist)
+            if (isLiked)
             {
-                await Dispatcher.UIThread.InvokeAsync(() =>
-                {
-                    if (string.Equals(_currentPlaylistId, targetPlaylistId, StringComparison.Ordinal))
-                        AmbientColor = ThemeManagerService.GetThemeColor("Accent");
-                });
+                await SetAmbientColorAsync(
+                    ResolvePlaylistAccentColor(isLikedPlaylist: true, colorHex: null),
+                    targetPlaylist.Id,
+                    ct);
                 return;
             }
 
-            if (_currentPlaylist?.EffectiveColor is { } colorStr && Color.TryParse(colorStr, out var parsed))
+            if (ResolvePlaylistAccentColor(isLikedPlaylist: false, targetPlaylist.EffectiveColor) is { } cachedColor)
             {
-                await Dispatcher.UIThread.InvokeAsync(() =>
-                {
-                    if (string.Equals(_currentPlaylistId, targetPlaylistId, StringComparison.Ordinal))
-                        AmbientColor = parsed;
-                });
+                await SetAmbientColorAsync(cachedColor, targetPlaylist.Id, ct);
                 return;
             }
 
-            if (string.IsNullOrEmpty(ThumbnailUrl) || !PlaylistEditorViewModel.IsValidUri(ThumbnailUrl))
+            if (string.IsNullOrEmpty(thumbnailUrl) || !PlaylistEditorViewModel.IsValidUri(thumbnailUrl))
             {
-                await SetAmbientColorAsync(null, targetPlaylistId);
+                await SetAmbientColorAsync(null, targetPlaylist.Id, ct);
                 return;
             }
 
-            var dominantColor = await _dominantColor.GetDominantColorAsync(ThumbnailUrl);
+            var dominantColor = await _dominantColor.GetDominantColorAsync(thumbnailUrl);
+            if (ct.IsCancellationRequested || _disposed)
+                return;
+
             if (dominantColor is not null)
             {
-                _ = SaveComputedColorAsync(dominantColor.Value);
-                await SetAmbientColorAsync(dominantColor.Value, targetPlaylistId);
+                _ = SaveComputedColorAsync(targetPlaylist, dominantColor.Value);
+                await SetAmbientColorAsync(dominantColor.Value, targetPlaylist.Id, ct);
             }
             else
             {
-                await SetAmbientColorAsync(null, targetPlaylistId);
+                await SetAmbientColorAsync(null, targetPlaylist.Id, ct);
             }
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             Log.Warn($"[Playlist] Ambient color error: {ex.Message}");
-            await SetAmbientColorAsync(null, targetPlaylistId);
+            if (!ct.IsCancellationRequested && !_disposed)
+                await SetAmbientColorAsync(null, targetPlaylist.Id, ct);
         }
     }
 
-    private async Task SaveComputedColorAsync(Color color)
+    private async Task SaveComputedColorAsync(Core.Models.Playlist targetPlaylist, Color color)
     {
-        if (_currentPlaylist is null) return;
-
         var colorHex = $"#{color.R:X2}{color.G:X2}{color.B:X2}";
-        if (string.Equals(_currentPlaylist.ComputedColor, colorHex, StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(targetPlaylist.ComputedColor, colorHex, StringComparison.OrdinalIgnoreCase))
             return;
 
         try
         {
-            _currentPlaylist.ComputedColor = colorHex;
-            await _playlistService.UpdateComputedColorAsync(_currentPlaylist.Id, colorHex);
+            targetPlaylist.ComputedColor = colorHex;
+            await _playlistService.UpdateComputedColorAsync(targetPlaylist.Id, colorHex);
         }
         catch (Exception ex)
         {
@@ -573,10 +568,10 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         }
     }
 
-    private async Task SetAmbientColorAsync(Color? color, string targetPlaylistId) =>
+    private async Task SetAmbientColorAsync(Color? color, string targetPlaylistId, CancellationToken ct) =>
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
-            if (string.Equals(_currentPlaylistId, targetPlaylistId, StringComparison.Ordinal))
+            if (!_disposed && !ct.IsCancellationRequested && string.Equals(_currentPlaylistId, targetPlaylistId, StringComparison.Ordinal))
                 AmbientColor = color;
         });
 
@@ -635,14 +630,15 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     private async Task PlayFromPlaylistAsync(TrackInfo track)
     {
         IsShuffleActive = false;
-        var allTracks = GetPlaylistTracksSnapshot();
+        var (tracks, preservePrefixCount) = BuildPlaybackQueueForClick(track);
 
         await PlayerControl.PlayPlaylistAsync(
             _currentPlaylistId,
-            allTracks,
+            tracks,
             track,
             enableShuffle: null,
-            playlistName: PlaylistName);
+            playlistName: PlaylistName,
+            preservePrefixCount: preservePrefixCount);
     }
 
     private async Task DownloadAllAsync()
@@ -673,34 +669,6 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     }
 
     private void OnPlaybackPurityChanged(string? activeId, bool isPure, bool isPlayingPure) => UpdatePlaybackState();
-
-    private void OnPlayerIsPlayingChanged(bool isPlaying)
-    {
-        if (_disposed) return;
-
-        if (Dispatcher.UIThread.CheckAccess())
-            IsPlaybackActive = isPlaying;
-        else
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (!_disposed)
-                    IsPlaybackActive = isPlaying;
-            });
-    }
-
-    private void OnPlayerVolumeOverdriveChanged(double factor)
-    {
-        if (_disposed) return;
-
-        if (Dispatcher.UIThread.CheckAccess())
-            VolumeOverdriveFactor = factor;
-        else
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (!_disposed)
-                    VolumeOverdriveFactor = factor;
-            });
-    }
 
     private void UpdatePlaybackState()
     {
@@ -931,8 +899,6 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
             LibService.OnDataChanged -= OnLibraryDataChanged;
             _playlistService.OnPlaylistChanged -= OnServicePlaylistChanged;
             PlayerControl.PlaybackPurityChanged -= OnPlaybackPurityChanged;
-            PlayerControl.IsPlayingChanged -= OnPlayerIsPlayingChanged;
-            PlayerControl.VolumeOverdriveChanged -= OnPlayerVolumeOverdriveChanged;
 
             _dataChangedDebounceTimer?.Stop();
             _dataChangedDebounceTimer = null;
@@ -949,6 +915,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
             _items.RemoveFromPlaylistAction = null;
             _items.StartRadioAction = null;
+            ScrollToTopRequested = null;
         }
         base.Dispose(disposing);
     }

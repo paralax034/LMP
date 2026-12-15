@@ -24,11 +24,14 @@ public sealed class VirtualTrackList : IVirtualTrackList
     private int _filteredCount;
 
     private readonly Dictionary<int, TrackItemViewModel> _activeVms = new(MaxActiveVms);
+    private List<(int Key, TrackItemViewModel Vm)>? _remapBuffer;
+    private readonly HashSet<TrackItemViewModel> _realizedVms = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<string> _selectedTrackIds = new(StringComparer.Ordinal);
 
     private string? _currentActiveTrackId;
     private string _currentFilterQuery = string.Empty;
     private bool _currentIsPlaying;
+    private bool _suppressSelectionCallback;
 
     private bool _isDisposed;
 
@@ -51,6 +54,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
     public string? SourceContextId { get; set; }
     public Action<IReadOnlyList<TrackInfo>>? RemoveFromPlaylistAction { get; set; }
     public Action<TrackInfo>? StartRadioAction { get; set; }
+    internal bool DispatchCollectionChangedSynchronously { get; set; }
 
     public VirtualTrackList(TrackViewModelFactory vmFactory, Action<TrackInfo>? onPlay = null)
     {
@@ -114,6 +118,9 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
     private void HandleVmPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (_suppressSelectionCallback)
+            return;
+
         if (e.PropertyName == nameof(TrackItemViewModel.IsSelected) && sender is TrackItemViewModel vm)
         {
             bool changed = vm.IsSelected
@@ -129,7 +136,14 @@ public sealed class VirtualTrackList : IVirtualTrackList
     /// Initializes the list with a new collection, preserving selected tracks in O(S) time.
     /// </summary>
     public void SetTracks(IEnumerable<TrackInfo> tracks, IReadOnlyList<string>? explicitOrder = null,
-        bool preserveSelection = false)
+        bool preserveSelection = false) =>
+        SetTracks(tracks, explicitOrder, preserveSelection, filterQuery: null);
+
+    /// <summary>
+    /// Initializes the list with a new collection and optional active filter in a single collection reset.
+    /// </summary>
+    internal void SetTracks(IEnumerable<TrackInfo> tracks, IReadOnlyList<string>? explicitOrder,
+        bool preserveSelection, string? filterQuery)
     {
         ClearActiveViewModels();
 
@@ -144,8 +158,10 @@ public sealed class VirtualTrackList : IVirtualTrackList
             _selectedTrackIds.RemoveWhere(id => _index.FindIndexById(id) < 0);
         }
 
-        _currentFilterQuery = string.Empty;
+        _currentFilterQuery = filterQuery ?? string.Empty;
         RebuildFilteredIndices(_currentFilterQuery);
+        if (preserveSelection && _selectedTrackIds.Count > 0)
+            PruneHiddenSelections();
         RaiseReset();
         NotifySelectionChanged();
     }
@@ -162,11 +178,76 @@ public sealed class VirtualTrackList : IVirtualTrackList
     }
     public void ApplyFilter(string query)
     {
-        _currentFilterQuery = query ?? string.Empty;
+        string normalized = query ?? string.Empty;
+        if (string.Equals(_currentFilterQuery, normalized, StringComparison.Ordinal))
+            return;
+
+        _currentFilterQuery = normalized;
         RebuildFilteredIndices(_currentFilterQuery);
+        bool selectionPruned = PruneHiddenSelections();
         PruneUnfilteredViewModels();
         RaiseReset();
-        NotifySelectionChanged();
+        if (selectionPruned)
+            NotifySelectionChanged();
+    }
+
+    private bool PruneHiddenSelections()
+    {
+        if (_selectedTrackIds.Count == 0 || _filteredCount == _index.Count)
+            return false;
+
+        if (_filteredCount == 0)
+        {
+            _selectedTrackIds.Clear();
+            _suppressSelectionCallback = true;
+            try
+            {
+                foreach (var vm in _activeVms.Values)
+                {
+                    if (vm.IsSelected)
+                        vm.IsSelected = false;
+                }
+            }
+            finally
+            {
+                _suppressSelectionCallback = false;
+            }
+            return true;
+        }
+
+        var visibleSpan = _filteredIndices.AsSpan(0, _filteredCount);
+        List<string>? hiddenIds = null;
+
+        foreach (var id in _selectedTrackIds)
+        {
+            int masterIndex = _index.FindIndexById(id);
+            if (masterIndex < 0 || visibleSpan.BinarySearch(masterIndex) < 0)
+            {
+                (hiddenIds ??= []).Add(id);
+            }
+        }
+
+        if (hiddenIds == null)
+            return false;
+
+        _suppressSelectionCallback = true;
+        try
+        {
+            for (int i = 0; i < hiddenIds.Count; i++)
+            {
+                string hiddenId = hiddenIds[i];
+                _selectedTrackIds.Remove(hiddenId);
+                int masterIdx = _index.FindIndexById(hiddenId);
+                if (masterIdx >= 0 && _activeVms.TryGetValue(masterIdx, out var vm) && vm.IsSelected)
+                    vm.IsSelected = false;
+            }
+        }
+        finally
+        {
+            _suppressSelectionCallback = false;
+        }
+
+        return true;
     }
 
     private void PruneUnfilteredViewModels()
@@ -178,7 +259,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
         foreach (var kvp in _activeVms)
         {
-            if (!span.Contains(kvp.Key))
+            if (span.BinarySearch(kvp.Key) < 0)
             {
                 _evictionBuffer.Add(kvp.Key);
             }
@@ -188,6 +269,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
         {
             if (_activeVms.Remove(_evictionBuffer[i], out var vm))
             {
+                _realizedVms.Remove(vm);
                 vm.PropertyChanged -= HandleVmPropertyChanged;
                 vm.Dispose();
             }
@@ -250,7 +332,8 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
         if (_activeVms.Count > 0)
         {
-            var remapped = new Dictionary<int, TrackItemViewModel>(_activeVms.Count);
+            var remap = _remapBuffer ??= new List<(int Key, TrackItemViewModel Vm)>(_activeVms.Count);
+            remap.Clear();
             foreach (var kvp in _activeVms)
             {
                 int oldKey = kvp.Key;
@@ -273,14 +356,16 @@ public sealed class VirtualTrackList : IVirtualTrackList
                     newKey = oldKey;
                 }
 
-                remapped[newKey] = kvp.Value;
+                remap.Add((newKey, kvp.Value));
             }
 
             _activeVms.Clear();
-            foreach (var kvp in remapped)
+            for (int i = 0; i < remap.Count; i++)
             {
-                _activeVms[kvp.Key] = kvp.Value;
+                var (key, vm) = remap[i];
+                _activeVms[key] = vm;
             }
+            remap.Clear();
         }
 
         RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(
@@ -312,6 +397,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
         if (_activeVms.Remove(masterIndex, out var vm))
         {
+            _realizedVms.Remove(vm);
             vm.PropertyChanged -= HandleVmPropertyChanged;
             vm.Dispose();
         }
@@ -333,19 +419,22 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
         if (_activeVms.Count > 0)
         {
-            var remapped = new Dictionary<int, TrackItemViewModel>(_activeVms.Count);
+            var remap = _remapBuffer ??= new List<(int Key, TrackItemViewModel Vm)>(_activeVms.Count);
+            remap.Clear();
             foreach (var kvp in _activeVms)
             {
                 int key = kvp.Key;
                 int newKey = key > masterIndex ? key - 1 : key;
-                remapped[newKey] = kvp.Value;
+                remap.Add((newKey, kvp.Value));
             }
 
             _activeVms.Clear();
-            foreach (var kvp in remapped)
+            for (int i = 0; i < remap.Count; i++)
             {
-                _activeVms[kvp.Key] = kvp.Value;
+                var (key, entryVm) = remap[i];
+                _activeVms[key] = entryVm;
             }
+            remap.Clear();
         }
 
         if (visualIndex >= 0)
@@ -355,6 +444,115 @@ public sealed class VirtualTrackList : IVirtualTrackList
             NotifySelectionChanged();
 
         return true;
+    }
+
+    /// <summary>
+    /// Removes a batch of tracks in a single O(N) pass, preserving surviving ViewModels,
+    /// active filter state, and emitting a single collection reset.
+    /// </summary>
+    internal int RemoveTracks(IReadOnlyList<string> trackIds) =>
+        RemoveTracks(trackIds, out _);
+
+    /// <summary>
+    /// Removes a batch of tracks in a single O(N) pass, accumulating total removed duration,
+    /// preserving surviving ViewModels and active filter state, and emitting a single collection reset.
+    /// </summary>
+    internal int RemoveTracks(IReadOnlyList<string> trackIds, out TimeSpan removedDuration)
+    {
+        removedDuration = TimeSpan.Zero;
+        if (trackIds.Count == 0 || _index.Count == 0)
+            return 0;
+
+        if (trackIds.Count == 1)
+        {
+            string singleId = trackIds[0];
+            int masterIndex = _index.FindIndexById(singleId);
+            if (masterIndex < 0)
+                return 0;
+
+            var singleTrack = _index.GetTrack(masterIndex);
+            if (!RemoveTrack(singleId))
+                return 0;
+
+            if (singleTrack != null && singleTrack.Duration > TimeSpan.Zero)
+                removedDuration = singleTrack.Duration;
+            return 1;
+        }
+
+        var toRemove = new HashSet<string>(trackIds.Count, StringComparer.Ordinal);
+        for (int i = 0; i < trackIds.Count; i++)
+        {
+            var id = trackIds[i];
+            if (!string.IsNullOrEmpty(id))
+                toRemove.Add(id);
+        }
+
+        if (toRemove.Count == 0)
+            return 0;
+
+        int oldCount = _index.Count;
+        var surviving = new List<TrackInfo>(oldCount);
+        var remap = _remapBuffer ??= new List<(int Key, TrackItemViewModel Vm)>(_activeVms.Count);
+        remap.Clear();
+
+        int removedCount = 0;
+        bool selectionChanged = false;
+
+        for (int oldMaster = 0; oldMaster < oldCount; oldMaster++)
+        {
+            var track = _index.GetTrack(oldMaster);
+            if (track == null) continue;
+
+            if (toRemove.Contains(track.Id))
+            {
+                removedCount++;
+                if (track.Duration > TimeSpan.Zero)
+                    removedDuration += track.Duration;
+
+                if (_selectedTrackIds.Remove(track.Id))
+                    selectionChanged = true;
+
+                if (_activeVms.Remove(oldMaster, out var removedVm))
+                {
+                    _realizedVms.Remove(removedVm);
+                    removedVm.PropertyChanged -= HandleVmPropertyChanged;
+                    removedVm.Dispose();
+                }
+            }
+            else
+            {
+                int newMaster = surviving.Count;
+                surviving.Add(track);
+                if (_activeVms.TryGetValue(oldMaster, out var keptVm))
+                    remap.Add((newMaster, keptVm));
+            }
+        }
+
+        if (removedCount == 0)
+        {
+            remap.Clear();
+            return 0;
+        }
+
+        _index.Load(surviving, explicitOrder: null);
+
+        _activeVms.Clear();
+        for (int i = 0; i < remap.Count; i++)
+        {
+            var (key, vm) = remap[i];
+            _activeVms[key] = vm;
+        }
+        remap.Clear();
+
+        RebuildFilteredIndices(_currentFilterQuery);
+        PruneHiddenSelections();
+        PruneUnfilteredViewModels();
+        RaiseReset();
+
+        if (selectionChanged)
+            NotifySelectionChanged();
+
+        return removedCount;
     }
 
     public int IndexOfTrackId(string? trackId)
@@ -367,13 +565,8 @@ public sealed class VirtualTrackList : IVirtualTrackList
         if (_filteredCount == _index.Count)
             return masterIndex;
 
-        for (int i = 0; i < _filteredCount; i++)
-        {
-            if (_filteredIndices[i] == masterIndex)
-                return i;
-        }
-
-        return -1;
+        int visualIndex = _filteredIndices.AsSpan(0, _filteredCount).BinarySearch(masterIndex);
+        return visualIndex >= 0 ? visualIndex : -1;
     }
 
     public TrackInfo? GetTrackAt(int visualIndex)
@@ -452,9 +645,17 @@ public sealed class VirtualTrackList : IVirtualTrackList
                 _selectedTrackIds.Add(track.Id);
         }
 
-        foreach (var vm in _activeVms.Values)
+        _suppressSelectionCallback = true;
+        try
         {
-            vm.IsSelected = true;
+            foreach (var vm in _activeVms.Values)
+            {
+                vm.IsSelected = _selectedTrackIds.Contains(vm.Id);
+            }
+        }
+        finally
+        {
+            _suppressSelectionCallback = false;
         }
 
         NotifySelectionChanged();
@@ -466,9 +667,17 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
         _selectedTrackIds.Clear();
 
-        foreach (var vm in _activeVms.Values)
+        _suppressSelectionCallback = true;
+        try
         {
-            vm.IsSelected = false;
+            foreach (var vm in _activeVms.Values)
+            {
+                vm.IsSelected = false;
+            }
+        }
+        finally
+        {
+            _suppressSelectionCallback = false;
         }
 
         NotifySelectionChanged();
@@ -481,23 +690,34 @@ public sealed class VirtualTrackList : IVirtualTrackList
         int start = Math.Clamp(Math.Min(fromVisualIndex, toVisualIndex), 0, _filteredCount - 1);
         int end = Math.Clamp(Math.Max(fromVisualIndex, toVisualIndex), 0, _filteredCount - 1);
 
-        if (!addToExisting)
+        _suppressSelectionCallback = true;
+        try
         {
-            _selectedTrackIds.Clear();
-            foreach (var vm in _activeVms.Values)
-                vm.IsSelected = false;
-        }
-
-        for (int i = start; i <= end; i++)
-        {
-            var track = GetTrackAt(i);
-            if (track != null)
+            if (!addToExisting)
             {
-                _selectedTrackIds.Add(track.Id);
-                int masterIdx = _filteredIndices[i];
-                if (_activeVms.TryGetValue(masterIdx, out var vm))
-                    vm.IsSelected = true;
+                _selectedTrackIds.Clear();
             }
+
+            for (int i = start; i <= end; i++)
+            {
+                var track = GetTrackAt(i);
+                if (track != null)
+                {
+                    _selectedTrackIds.Add(track.Id);
+                }
+            }
+
+            foreach (var kvp in _activeVms)
+            {
+                var track = _index.GetTrack(kvp.Key);
+                bool shouldBeSelected = track != null && _selectedTrackIds.Contains(track.Id);
+                if (kvp.Value.IsSelected != shouldBeSelected)
+                    kvp.Value.IsSelected = shouldBeSelected;
+            }
+        }
+        finally
+        {
+            _suppressSelectionCallback = false;
         }
 
         NotifySelectionChanged();
@@ -539,8 +759,18 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
     public void UpdatePlaybackState(TrackInfo? currentTrack, bool isPlaying)
     {
-        _currentActiveTrackId = currentTrack?.Id;
+        string? nextId = currentTrack?.Id;
+        if (string.Equals(_currentActiveTrackId, nextId, StringComparison.Ordinal)
+            && _currentIsPlaying == isPlaying)
+        {
+            return;
+        }
+
+        _currentActiveTrackId = nextId;
         _currentIsPlaying = isPlaying;
+
+        if (_activeVms.Count == 0)
+            return;
 
         foreach (var kvp in _activeVms)
         {
@@ -633,6 +863,16 @@ public sealed class VirtualTrackList : IVirtualTrackList
         _filteredCount = _index.Filter(query, ref _filteredIndices);
     }
 
+    internal void PinRealizedVm(TrackItemViewModel vm)
+    {
+        if (!_isDisposed)
+            _realizedVms.Add(vm);
+    }
+
+    internal void UnpinRealizedVm(TrackItemViewModel vm) => _realizedVms.Remove(vm);
+
+    internal void ClearRealizedVms() => _realizedVms.Clear();
+
     private void EvictDistantViewModels(int currentVisualIndex)
     {
         int minVisual = Math.Max(0, currentVisualIndex - EvictionKeepRadius);
@@ -641,31 +881,23 @@ public sealed class VirtualTrackList : IVirtualTrackList
         _evictionBuffer.Clear();
 
         bool isUnfiltered = _filteredCount == _index.Count;
+        ReadOnlySpan<int> visibleWindow = !isUnfiltered && maxVisual >= minVisual
+            ? _filteredIndices.AsSpan(minVisual, maxVisual - minVisual + 1)
+            : ReadOnlySpan<int>.Empty;
 
         foreach (var kvp in _activeVms)
         {
+            if (_realizedVms.Contains(kvp.Value))
+                continue;
+
             int masterIdx = kvp.Key;
             var track = _index.GetTrack(masterIdx);
             if (track != null && _selectedTrackIds.Contains(track.Id))
                 continue;
 
-            bool isVisible;
-            if (isUnfiltered)
-            {
-                isVisible = masterIdx >= minVisual && masterIdx <= maxVisual;
-            }
-            else
-            {
-                isVisible = false;
-                for (int i = minVisual; i <= maxVisual; i++)
-                {
-                    if (_filteredIndices[i] == masterIdx)
-                    {
-                        isVisible = true;
-                        break;
-                    }
-                }
-            }
+            bool isVisible = isUnfiltered
+                ? masterIdx >= minVisual && masterIdx <= maxVisual
+                : visibleWindow.BinarySearch(masterIdx) >= 0;
 
             if (!isVisible)
             {
@@ -693,6 +925,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
     private void ClearActiveViewModels()
     {
+        _realizedVms.Clear();
         UnsubscribeActiveViewModels();
         foreach (var vm in _activeVms.Values)
         {
@@ -711,7 +944,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
     private void RaiseCollectionChanged(NotifyCollectionChangedEventArgs e)
     {
-        if (Dispatcher.UIThread.CheckAccess())
+        if (DispatchCollectionChangedSynchronously || Dispatcher.UIThread.CheckAccess())
         {
             CollectionChanged?.Invoke(this, e);
         }
@@ -727,9 +960,17 @@ public sealed class VirtualTrackList : IVirtualTrackList
         _isDisposed = true;
 
         ClearActiveViewModels();
+        _remapBuffer?.Clear();
+        _remapBuffer = null;
         _index.Clear();
         _selectedTrackIds.Clear();
         _filteredCount = 0;
         _filteredIndices = [];
+
+        SelectionProvider = null;
+        RemoveFromPlaylistAction = null;
+        StartRadioAction = null;
+        CollectionChanged = null;
+        SelectionChanged = null;
     }
 }

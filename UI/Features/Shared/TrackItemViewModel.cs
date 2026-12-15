@@ -493,16 +493,25 @@ public sealed partial class TrackItemViewModel : ViewModelBase
         if (!IsQueueContext) return;
 
         var targets = GetActionTargets();
-        for (int i = 0; i < targets.Count; i++)
-            _playerControl.RemoveFromQueue(targets[i]);
+        if (targets.Count == 1)
+            _playerControl.RemoveFromQueue(targets[0]);
+        else if (targets.Count > 1)
+            _playerControl.RemoveRangeFromQueue(targets);
     }
 
     private async Task PlayAsync()
     {
-        if (_playerControl.CurrentTrack?.Id == Id)
+        if (string.Equals(_playerControl.CurrentTrack?.Id, Id, StringComparison.Ordinal))
+        {
             await _playerControl.PlayPauseAsync().ConfigureAwait(false);
+            return;
+        }
+
+        var onPlay = _onPlay;
+        if (onPlay != null)
+            onPlay(Track);
         else
-            _onPlay?.Invoke(Track);
+            await _playerControl.PlayTrackAsync(Track).ConfigureAwait(false);
     }
 
     private async Task SaveToDownloadsAsync()
@@ -613,7 +622,7 @@ public sealed partial class TrackItemViewModel : ViewModelBase
             _submenuCts?.Dispose();
             _submenuCts = null;
 
-            _trackSubscription.Unsubscribe();
+            _trackSubscription?.Unsubscribe();
             _onPlay = null;
             StartRadioAction = null;
             RemoveFromPlaylistAction = null;

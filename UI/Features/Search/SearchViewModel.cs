@@ -19,9 +19,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
 {
     #region Constants
 
-    /// <inheritdoc />
-    protected override bool HandlesAccountChanges => true;
-
     private const int DebounceMs = 300;
     private const int LocalSearchDebounceMs = 150;
     private const int MaxResults = 300;
@@ -111,7 +108,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     [ObservableProperty] public partial bool HasResults { get; private set; }
     [ObservableProperty] public partial string? ErrorMessage { get; private set; }
     [ObservableProperty] public partial bool IsFromCache { get; private set; }
-    [ObservableProperty] public partial bool IsOfflineMode { get; private set; }
 
     private void OnSearchQueryChanged(string value)
     {
@@ -160,7 +156,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         OnPropertyChanged(nameof(IsSourceYtm));
         OnPropertyChanged(nameof(IsSourceYt));
         OnPropertyChanged(nameof(IsSourceLocal));
-        IsOfflineMode = value == ContentSource.Local;
 
         NotifyCanExecuteSafe();
 
@@ -175,7 +170,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
 
     partial void OnIsFromCacheChanged(bool value)
     {
-        OnPropertyChanged(nameof(ShowForceSearchButton));
         NotifyCanExecuteSafe();
     }
 
@@ -196,11 +190,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     /// Counter value displayed to the left of the search bar.
     /// </summary>
     public int BadgeCount => DisplayTrackCount > 0 ? DisplayTrackCount : Suggestions.Count;
-
-    /// <summary>
-    /// Counter visibility indicator.
-    /// </summary>
-    public bool IsBadgeVisible => true;
 
     /// <summary>
     /// Tooltip for the tracks/suggestions counter.
@@ -229,12 +218,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     }
 
     /// <summary>
-    /// Force-refresh button: visible only when cached results exist.
-    /// </summary>
-    public bool ShowForceSearchButton =>
-        LibService.Settings.EnableSearchCache && IsFromCache && !IsLoading;
-
-    /// <summary>
     /// Locally saved search history.
     /// </summary>
     public ObservableCollection<string> RecentSearches { get; } = [];
@@ -254,22 +237,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     /// </summary>
     public bool HasSuggestions => Suggestions.Count > 0;
 
-    /// <summary>
-    /// Flag indicating the presence of history items in suggestions (zero-alloc pass without LINQ).
-    /// </summary>
-    public bool HasHistoryInSuggestions
-    {
-        get
-        {
-            for (int i = 0; i < Suggestions.Count; i++)
-            {
-                if (Suggestions[i].IsFromHistory)
-                    return true;
-            }
-            return false;
-        }
-    }
-
     #endregion
 
     #region Commands
@@ -278,10 +245,8 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     public IAsyncRelayCommand ForceSearchCommand { get; }
     public IAsyncRelayCommand<string> SuggestionClickCommand { get; }
     public IRelayCommand<string> RemoveSuggestionCommand { get; }
-    public IRelayCommand<string> RemoveHistoryCommand => RemoveSuggestionCommand;
     public IRelayCommand ClearHistoryCommand { get; }
     public IRelayCommand ClearQueryCommand { get; }
-    public IRelayCommand CompleteGhostTextCommand { get; }
     public IRelayCommand<string> SetSourceCommand { get; }
 
     #endregion
@@ -427,8 +392,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
             await ExecuteSearchAsync(forceNetwork: false, bypassDebounce: true);
         });
 
-        CompleteGhostTextCommand = new RelayCommand(CompleteGhostText);
-
         RemoveSuggestionCommand = new RelayCommand<string>(q =>
         {
             if (_isDisposed || string.IsNullOrEmpty(q)) return;
@@ -492,7 +455,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     private void NotifyBadgeChanged()
     {
         OnPropertyChanged(nameof(BadgeCount));
-        OnPropertyChanged(nameof(IsBadgeVisible));
         OnPropertyChanged(nameof(BadgeTooltip));
     }
 
@@ -500,7 +462,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     {
         NotifyBadgeChanged();
         OnPropertyChanged(nameof(HasSuggestions));
-        OnPropertyChanged(nameof(HasHistoryInSuggestions));
         OnPropertyChanged(nameof(RibbonPlaceholderText));
         OnPropertyChanged(nameof(HasGhostText));
     }
@@ -539,6 +500,14 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     protected override void OnPlay(TrackInfo track)
     {
         if (_isDisposed) return;
+
+        var tracks = GetItemsSnapshot();
+        if (tracks.Count > 0)
+        {
+            _ = PlayerControl.PlayPlaylistAsync(string.Empty, tracks, startTrack: track);
+            return;
+        }
+
         _ = PlayerControl.PlayTrackAsync(track);
     }
 
@@ -749,7 +718,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
 
                 OnPropertyChanged(nameof(IsBusy));
                 OnPropertyChanged(nameof(ShowEmptyState));
-                OnPropertyChanged(nameof(ShowForceSearchButton));
                 SearchCommand.NotifyCanExecuteChanged();
                 ForceSearchCommand.NotifyCanExecuteChanged();
             }

@@ -11,14 +11,18 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
 {
     private readonly PlaylistService _playlistService;
     private readonly PlaylistEditService _editService;
+    private readonly Action _syncQueueOnUiDelegate;
+    private readonly Action _syncSourceStateOnUiDelegate;
+    private readonly Action _handleCurrentTrackChangedOnUiDelegate;
+    private readonly Action _ensureCurrentVisibleOnUiDelegate;
 
-    private int _selfMoveCounter;
     private string? _activePlaylistId;
     private bool _isLikedSource;
     private CancellationTokenSource? _colorLoadCts;
     private TimeSpan _elapsedBeforeCurrent;
     private TimeSpan _totalQueueDuration;
     private long _lastRenderedPositionSecond = long.MinValue;
+    private int _queueSyncPending;
     private bool _isPageActive;
     private bool _isLivePositionSubscribed;
     private bool _disposed;
@@ -33,9 +37,8 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     [ObservableProperty] public partial bool HasSourcePlaylist { get; private set; }
     [ObservableProperty] public partial bool IsQueueMixed { get; private set; }
     [ObservableProperty] public partial Color? SourcePlaylistColor { get; private set; }
-    [ObservableProperty] public partial bool IsPlaybackActive { get; private set; }
-    [ObservableProperty] public partial double VolumeOverdriveFactor { get; private set; } = 1.0;
-    [ObservableProperty] public partial double TopGlowAttenuation { get; set; } = 1.0;
+
+    protected override bool HandlesAccountChanges => false;
 
     public IVirtualTrackList QueueItems => Items;
 
@@ -71,6 +74,17 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     public event Action? ScrollToCurrentRequested;
 
     /// <summary>
+    /// Raised when the queue list should scroll smoothly to the top (e.g., after shuffling).
+    /// </summary>
+    public event Action? ScrollToTopRequested;
+
+    /// <summary>
+    /// Raised when playback advances to another track while the queue screen is active
+    /// so the view can smoothly bring the active track into view if it is off-screen.
+    /// </summary>
+    public event Action? EnsureCurrentVisibleRequested;
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="QueueViewModel"/> class.
     /// </summary>
     public QueueViewModel(
@@ -84,22 +98,24 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         _playlistService = playlistService;
         _editService = editService;
 
+        _syncQueueOnUiDelegate = SyncQueueFromPendingOnUi;
+        _syncSourceStateOnUiDelegate = SyncSourcePlaylistState;
+        _handleCurrentTrackChangedOnUiDelegate = HandleCurrentTrackChangedOnUi;
+        _ensureCurrentVisibleOnUiDelegate = EnsureCurrentVisibleOnUi;
+
         _items.IsQueueContext = true;
 
         ScrollToCurrentTrackCommand = new RelayCommand(RequestScrollToCurrentTrack, () => CurrentTrackIndex >= 0);
         GoToSourcePlaylistCommand = new RelayCommand(GoToSourcePlaylist, () => HasSourcePlaylist);
-        ClearQueueCommand = new RelayCommand(AudioClearQueue, () => TotalCount > 0);
+        ClearQueueCommand = new RelayCommand(AudioClearQueue, CanClearQueue);
         ShuffleQueueCommand = new RelayCommand(AudioShuffleQueue, () => TotalCount > 1);
         DownloadAllCommand = new AsyncRelayCommand(DownloadAllAsync, () => TotalCount > 0);
         SaveQueueToPlaylistCommand = new AsyncRelayCommand(SaveQueueToPlaylistAsync, () => TotalCount > 0);
 
         PlayerControl.QueueChanged += OnAudioQueueChanged;
+        PlayerControl.QueueShuffled += OnAudioQueueShuffled;
         PlayerControl.CurrentTrackChanged += OnCurrentTrackChanged;
-        PlayerControl.IsPlayingChanged += OnIsPlayingChanged;
         PlayerControl.PlaybackPurityChanged += OnPlaybackPurityChanged;
-        PlayerControl.VolumeOverdriveChanged += OnPlayerVolumeOverdriveChanged;
-        IsPlaybackActive = PlayerControl.IsPlaying;
-        VolumeOverdriveFactor = PlayerControl.VolumeOverdriveFactor;
         _playlistService.OnPlaylistChanged += OnSourcePlaylistChanged;
         LocalizationService.Instance.LanguageChanged += OnLanguageChanged;
 
@@ -110,21 +126,20 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
 
     public override Task OnNavigatedToAsync()
     {
+        var baseTask = base.OnNavigatedToAsync();
         _isPageActive = true;
-        UpdateLivePositionSubscription(IsSuspended);
-        IsPlaybackActive = PlayerControl.IsPlaying;
-        VolumeOverdriveFactor = PlayerControl.VolumeOverdriveFactor;
+        UpdateLivePositionSubscription(IsEffectivelySuspended);
         RefreshPlaybackTiming(force: true);
         if (_isLikedSource)
             ApplyLikedAccentColor();
 
-        return base.OnNavigatedToAsync();
+        return baseTask;
     }
 
     public override void OnNavigatedFrom()
     {
         _isPageActive = false;
-        UpdateLivePositionSubscription(IsSuspended);
+        UpdateLivePositionSubscription(IsEffectivelySuspended);
         base.OnNavigatedFrom();
     }
 
@@ -138,16 +153,44 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     {
         base.OnResume(previousLevel);
         UpdateLivePositionSubscription(isSuspended: false);
-        IsPlaybackActive = PlayerControl.IsPlaying;
-        VolumeOverdriveFactor = PlayerControl.VolumeOverdriveFactor;
         if (_isPageActive)
             RefreshPlaybackTiming(force: true);
     }
 
+    public int GetCurrentTrackVisualIndex()
+    {
+        int masterIndex = CurrentTrackIndex;
+        var playingId = CurrentPlayingTrack?.Id;
+        if (masterIndex < 0 || string.IsNullOrEmpty(playingId))
+            return -1;
+
+        if (string.IsNullOrWhiteSpace(FilterQuery)
+            && (uint)masterIndex < (uint)_items.FilteredCount
+            && string.Equals(_items.GetMasterTrackAt(masterIndex)?.Id, playingId, StringComparison.Ordinal))
+        {
+            return masterIndex;
+        }
+
+        return _items.IndexOfTrackId(playingId);
+    }
+
     private void RequestScrollToCurrentTrack()
     {
-        if (CurrentTrackIndex >= 0)
-            ScrollToCurrentRequested?.Invoke();
+        if (CurrentTrackIndex < 0)
+            return;
+
+        if (!string.IsNullOrWhiteSpace(FilterQuery) && GetCurrentTrackVisualIndex() < 0)
+        {
+            FilterQuery = string.Empty;
+            PostToUiIfAlive(() =>
+            {
+                if (!_disposed && CurrentTrackIndex >= 0)
+                    ScrollToCurrentRequested?.Invoke();
+            }, DispatcherPriority.Loaded);
+            return;
+        }
+
+        ScrollToCurrentRequested?.Invoke();
     }
 
     private void GoToSourcePlaylist()
@@ -159,27 +202,48 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         NavigateToPlaylistRequested?.Invoke(playlistId);
     }
 
-    private void AudioClearQueue() => PlayerControl.ClearQueue();
+    private bool CanClearQueue() =>
+        TotalCount > 1
+        || (TotalCount == 1 && (PlayerControl.CurrentTrack == null || HasSourcePlaylist));
+
+    private void AudioClearQueue()
+    {
+        if (!string.IsNullOrWhiteSpace(FilterQuery))
+        {
+            if (TotalCount > 1)
+                ClearFilterSilent();
+            else
+                FilterQuery = string.Empty;
+        }
+
+        PlayerControl.ClearQueue();
+    }
+
     private void AudioShuffleQueue() => PlayerControl.ShuffleQueue();
 
     protected override void OnPlay(TrackInfo track)
     {
+        if (_disposed) return;
+
+        FlushPendingFilter();
+
+        if (!string.IsNullOrWhiteSpace(FilterQuery))
+        {
+            var visible = GetFilteredItemsSnapshot();
+            if (visible.Count > 0 && AudioEngine.FindTrackIndexById(visible, track.Id) >= 0)
+            {
+                _ = PlayerControl.ReorderQueueAndPlayAsync(visible, track);
+                return;
+            }
+        }
+
         _ = PlayerControl.PlayTrackAsync(track);
     }
 
     protected override Task SaveMoveAsync(int fromVisualIndex, int toVisualIndex, CancellationToken ct)
     {
-        Interlocked.Increment(ref _selfMoveCounter);
-        try
-        {
-            PlayerControl.MoveQueueItem(fromVisualIndex, toVisualIndex);
-            RecalculateQueueTimingState();
-        }
-        finally
-        {
-            Dispatcher.UIThread.Post(() => Interlocked.Decrement(ref _selfMoveCounter), DispatcherPriority.Background);
-        }
-
+        PlayerControl.MoveQueueItem(fromVisualIndex, toVisualIndex);
+        RecalculateQueueTimingState();
         return Task.CompletedTask;
     }
 
@@ -194,93 +258,144 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         {
             PlayerControl.PositionChanged += OnPlayerPositionChanged;
             PlayerControl.SeekCompleted += OnPlayerSeekCompleted;
-            PlayerControl.ForceSyncTriggered += OnPlayerForceSyncTriggered;
         }
         else
         {
             PlayerControl.PositionChanged -= OnPlayerPositionChanged;
             PlayerControl.SeekCompleted -= OnPlayerSeekCompleted;
-            PlayerControl.ForceSyncTriggered -= OnPlayerForceSyncTriggered;
         }
     }
 
     private void OnPlayerPositionChanged(TimeSpan position)
     {
-        if (_disposed || !_isPageActive)
+        if (_disposed || !_isPageActive || IsEffectivelySuspended)
             return;
 
-        if (!Dispatcher.UIThread.CheckAccess())
+        if (Dispatcher.UIThread.CheckAccess())
         {
-            Dispatcher.UIThread.Post(() => RefreshPlaybackTiming(force: false, explicitPosition: position));
+            RefreshPlaybackTiming(force: false, explicitPosition: position);
             return;
         }
 
-        RefreshPlaybackTiming(force: false, explicitPosition: position);
+        PostToUiIfAlive(() =>
+        {
+            if (_disposed || !_isPageActive || IsEffectivelySuspended)
+                return;
+
+            RefreshPlaybackTiming(force: false, explicitPosition: position);
+        });
     }
 
     private void OnPlayerSeekCompleted(TimeSpan position)
     {
-        if (_disposed || !_isPageActive)
+        if (_disposed || !_isPageActive || IsEffectivelySuspended)
             return;
-
-        if (!Dispatcher.UIThread.CheckAccess())
-        {
-            Dispatcher.UIThread.Post(() => RefreshPlaybackTiming(force: true, explicitPosition: position));
-            return;
-        }
-
-        RefreshPlaybackTiming(force: true, explicitPosition: position);
-    }
-
-    private void OnPlayerForceSyncTriggered()
-    {
-        if (_disposed) return;
-
-        void Sync()
-        {
-            if (_disposed) return;
-            IsPlaybackActive = PlayerControl.IsPlaying;
-            VolumeOverdriveFactor = PlayerControl.VolumeOverdriveFactor;
-            if (_isPageActive)
-                RefreshPlaybackTiming(force: true);
-        }
 
         if (Dispatcher.UIThread.CheckAccess())
-            Sync();
-        else
-            Dispatcher.UIThread.Post(Sync);
+        {
+            RefreshPlaybackTiming(force: true, explicitPosition: position);
+            return;
+        }
+
+        PostToUiIfAlive(() =>
+        {
+            if (_disposed || !_isPageActive || IsEffectivelySuspended)
+                return;
+
+            RefreshPlaybackTiming(force: true, explicitPosition: position);
+        });
+    }
+
+    protected override void OnPlayerForceSynced()
+    {
+        if (!_disposed && _isPageActive)
+            RefreshPlaybackTiming(force: true);
     }
 
     private void OnCurrentTrackChanged(TrackInfo? _)
     {
         if (_disposed) return;
 
-        if (!Dispatcher.UIThread.CheckAccess())
-        {
-            Dispatcher.UIThread.Post(RecalculateQueueTimingState);
-            return;
-        }
+        if (Dispatcher.UIThread.CheckAccess())
+            HandleCurrentTrackChangedOnUi();
+        else
+            Dispatcher.UIThread.Post(_handleCurrentTrackChangedOnUiDelegate);
+    }
+
+    private void HandleCurrentTrackChangedOnUi()
+    {
+        if (_disposed) return;
 
         RecalculateQueueTimingState();
+        ClearQueueCommand.NotifyCanExecuteChanged();
+
+        if (_isPageActive && GetCurrentTrackVisualIndex() >= 0)
+            Dispatcher.UIThread.Post(_ensureCurrentVisibleOnUiDelegate, DispatcherPriority.Loaded);
+    }
+
+    private void EnsureCurrentVisibleOnUi()
+    {
+        if (!_disposed && _isPageActive && GetCurrentTrackVisualIndex() >= 0)
+            EnsureCurrentVisibleRequested?.Invoke();
     }
 
     private void OnAudioQueueChanged()
     {
-        if (Volatile.Read(ref _selfMoveCounter) > 0) return;
-        Dispatcher.UIThread.Post(SyncWithAudioQueue);
+        if (_disposed) return;
+        if (Interlocked.CompareExchange(ref _queueSyncPending, 1, 0) != 0)
+            return;
+
+        Dispatcher.UIThread.Post(_syncQueueOnUiDelegate);
+    }
+
+    private void SyncQueueFromPendingOnUi()
+    {
+        Volatile.Write(ref _queueSyncPending, 0);
+        if (!_disposed)
+            SyncWithAudioQueue();
+    }
+
+    private void OnAudioQueueShuffled()
+    {
+        if (_disposed) return;
+
+        PostToUiIfAlive(() =>
+        {
+            if (_disposed) return;
+
+            bool syncedNow = Interlocked.Exchange(ref _queueSyncPending, 0) != 0;
+            if (syncedNow)
+                SyncWithAudioQueue();
+
+            if (!_isPageActive)
+                return;
+
+            void TriggerScroll()
+            {
+                if (_disposed || !_isPageActive)
+                    return;
+
+                if (GetCurrentTrackVisualIndex() >= 0)
+                    ScrollToCurrentRequested?.Invoke();
+                else
+                    ScrollToTopRequested?.Invoke();
+            }
+
+            if (syncedNow)
+                PostToUiIfAlive(TriggerScroll, DispatcherPriority.Loaded);
+            else
+                TriggerScroll();
+        }, DispatcherPriority.Background);
     }
 
     private void OnPlaybackPurityChanged(string? playlistId, bool isQueuePure, bool isPlayingPure)
     {
         if (_disposed) return;
 
-        if (!Dispatcher.UIThread.CheckAccess())
-        {
-            Dispatcher.UIThread.Post(SyncSourcePlaylistState);
-            return;
-        }
-
-        SyncSourcePlaylistState();
+        if (Dispatcher.UIThread.CheckAccess())
+            SyncSourcePlaylistState();
+        else
+            Dispatcher.UIThread.Post(_syncSourceStateOnUiDelegate);
     }
 
     private void OnLanguageChanged(object? sender, string _)
@@ -311,6 +426,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         {
             HasSourcePlaylist = hasSource;
             GoToSourcePlaylistCommand.NotifyCanExecuteChanged();
+            ClearQueueCommand.NotifyCanExecuteChanged();
         }
 
         if (mixedChanged)
@@ -341,7 +457,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         else
         {
             string targetId = playlist.Id;
-            Dispatcher.UIThread.Post(() =>
+            PostToUiIfAlive(() =>
             {
                 if (!_disposed && string.Equals(_activePlaylistId, targetId, StringComparison.Ordinal))
                     ApplyPlaylistColor(colorHex);
@@ -373,7 +489,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     }
 
     private void ApplyLikedAccentColor() =>
-        SourcePlaylistColor = ThemeManagerService.GetThemeColor("Accent");
+        SourcePlaylistColor = ResolvePlaylistAccentColor(isLikedPlaylist: true, colorHex: null);
 
     private async Task LoadSourcePlaylistMetadataAsync(string playlistId, CancellationToken ct)
     {
@@ -384,7 +500,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
                 return;
 
             string? colorHex = playlist?.EffectiveColor;
-            Dispatcher.UIThread.Post(() =>
+            PostToUiIfAlive(() =>
             {
                 if (_disposed || ct.IsCancellationRequested || !string.Equals(_activePlaylistId, playlistId, StringComparison.Ordinal))
                     return;
@@ -402,37 +518,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     }
 
     private void ApplyPlaylistColor(string? colorHex) =>
-        SourcePlaylistColor = !string.IsNullOrWhiteSpace(colorHex) && Color.TryParse(colorHex, out var parsed)
-            ? parsed
-            : null;
-
-    private void OnIsPlayingChanged(bool isPlaying)
-    {
-        if (_disposed) return;
-
-        if (Dispatcher.UIThread.CheckAccess())
-            IsPlaybackActive = isPlaying;
-        else
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (!_disposed)
-                    IsPlaybackActive = isPlaying;
-            });
-    }
-
-    private void OnPlayerVolumeOverdriveChanged(double factor)
-    {
-        if (_disposed) return;
-
-        if (Dispatcher.UIThread.CheckAccess())
-            VolumeOverdriveFactor = factor;
-        else
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (!_disposed)
-                    VolumeOverdriveFactor = factor;
-            });
-    }
+        SourcePlaylistColor = ResolvePlaylistAccentColor(isLikedPlaylist: false, colorHex);
 
     private void CancelColorLoad()
     {
@@ -446,6 +532,11 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         if (_disposed) return;
 
         var rawQueue = PlayerControl.Queue;
+
+        if (rawQueue.Count == 0 && !string.IsNullOrWhiteSpace(FilterQuery))
+        {
+            ClearFilterSilent();
+        }
 
         if (!IsQueueContentIdentical(rawQueue))
         {
@@ -470,20 +561,34 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         var currentTrack = PlayerControl.CurrentTrack;
         string? currentId = currentTrack?.Id;
 
+        int currentIndex = -1;
+        if (currentId != null)
+        {
+            int engineIndex = PlayerControl.CurrentQueueIndex;
+            if ((uint)engineIndex < (uint)rawQueue.Count
+                && string.Equals(rawQueue[engineIndex].Id, currentId, StringComparison.Ordinal))
+            {
+                currentIndex = engineIndex;
+            }
+            else
+            {
+                currentIndex = AudioEngine.FindTrackIndexById(rawQueue, currentId);
+            }
+        }
+
         TimeSpan total = TimeSpan.Zero;
         TimeSpan beforeCurrent = TimeSpan.Zero;
-        int currentIndex = -1;
 
         for (int i = 0; i < rawQueue.Count; i++)
         {
-            var track = rawQueue[i];
-            if (currentIndex < 0 && currentId != null && string.Equals(track.Id, currentId, StringComparison.Ordinal))
-            {
-                currentIndex = i;
-                beforeCurrent = total;
-            }
+            var duration = rawQueue[i].Duration;
+            if (duration <= TimeSpan.Zero)
+                continue;
 
-            total += track.Duration;
+            if (i < currentIndex)
+                beforeCurrent += duration;
+
+            total += duration;
         }
 
         _totalQueueDuration = total;
@@ -580,18 +685,19 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
             UpdateLivePositionSubscription(isSuspended: true);
 
             PlayerControl.QueueChanged -= OnAudioQueueChanged;
+            PlayerControl.QueueShuffled -= OnAudioQueueShuffled;
             PlayerControl.CurrentTrackChanged -= OnCurrentTrackChanged;
             PlayerControl.PlaybackPurityChanged -= OnPlaybackPurityChanged;
             _playlistService.OnPlaylistChanged -= OnSourcePlaylistChanged;
             LocalizationService.Instance.LanguageChanged -= OnLanguageChanged;
 
             CancelColorLoad();
-            PlayerControl.IsPlayingChanged -= OnIsPlayingChanged;
-            PlayerControl.VolumeOverdriveChanged -= OnPlayerVolumeOverdriveChanged;
             SourcePlaylistColor = null;
 
             NavigateToPlaylistRequested = null;
             ScrollToCurrentRequested = null;
+            ScrollToTopRequested = null;
+            EnsureCurrentVisibleRequested = null;
         }
 
         base.Dispose(disposing);

@@ -437,11 +437,6 @@ public sealed class ImageCacheService : IDisposable
 
     /// <summary>
     /// Adds a bitmap to the memory cache with LRU eviction.
-    /// GC pressure calls are moved OUTSIDE <c>_lruLock</c>:
-    /// p/invoke into CLR runtime must not block concurrent cache readers.
-    /// </summary>
-    /// <summary>
-    /// Adds a bitmap to the memory cache with LRU eviction.
     /// Releasing evicted native buffers and GC pressure calls are moved OUTSIDE <c>_lruLock</c>:
     /// p/invoke into CLR runtime and Skia must not block concurrent cache readers.
     /// </summary>
@@ -451,6 +446,8 @@ public sealed class ImageCacheService : IDisposable
         long estimatedBytes = entry.EstimatedBytes;
         bool added = false;
         long evictedBytes = 0;
+        RefCountedBitmap? firstEvicted = null;
+        List<RefCountedBitmap>? extraEvicted = null;
 
         lock (_lruLock)
         {
@@ -459,7 +456,13 @@ public sealed class ImageCacheService : IDisposable
                 && _lruOrder.Last != null)
             {
                 evictedBytes += EvictLastUnsafe(out var removed);
-                removed?.Dispose();
+                if (removed != null)
+                {
+                    if (firstEvicted == null)
+                        firstEvicted = removed;
+                    else
+                        (extraEvicted ??= new List<RefCountedBitmap>(4)).Add(removed);
+                }
             }
 
             if (!_memoryCache.ContainsKey(key))
@@ -470,11 +473,17 @@ public sealed class ImageCacheService : IDisposable
                 Interlocked.Add(ref _currentMemoryCacheBytes, estimatedBytes);
                 added = true;
             }
-            else
-            {
-                entry.Dispose();
-            }
         }
+
+        firstEvicted?.Dispose();
+        if (extraEvicted != null)
+        {
+            for (int i = 0; i < extraEvicted.Count; i++)
+                extraEvicted[i].Dispose();
+        }
+
+        if (!added)
+            entry.Dispose();
 
         if (evictedBytes > 0)
             GC.RemoveMemoryPressure(evictedBytes);
@@ -525,6 +534,7 @@ public sealed class ImageCacheService : IDisposable
     private void EnforceMemoryLimits(bool aggressive = false)
     {
         long evictedBytes = 0;
+        List<RefCountedBitmap>? evicted = null;
 
         lock (_lruLock)
         {
@@ -538,8 +548,15 @@ public sealed class ImageCacheService : IDisposable
                    && _lruOrder.Last != null)
             {
                 evictedBytes += EvictLastUnsafe(out var removed);
-                removed?.Dispose();
+                if (removed != null)
+                    (evicted ??= new List<RefCountedBitmap>(8)).Add(removed);
             }
+        }
+
+        if (evicted != null)
+        {
+            for (int i = 0; i < evicted.Count; i++)
+                evicted[i].Dispose();
         }
 
         if (evictedBytes > 0)

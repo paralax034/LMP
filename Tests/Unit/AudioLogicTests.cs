@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using LMP.Core.Audio.Backends;
+using LMP.Core.Audio.Decoders;
 using LMP.Core.Audio.Helpers;
 using LMP.Core.Audio.Interfaces;
 using LMP.Core.Audio.Normalization;
@@ -624,7 +625,7 @@ public static class AudioLogicTests
         TestAssert.Equal(0xCCDD, bitStream.ReadBits(16));
 
         // Direct float output in AacDecoder (silence/empty frame fast path & FilterBank SIMD windowing)
-        using var aacDecoder = new LMP.Core.Audio.Decoders.AacDecoder(44100, 2);
+        using var aacDecoder = new AacDecoder(44100, 2);
         float[] aacOut = new float[2048 * 2];
         int aacSilenceFrames = aacDecoder.Decode(ReadOnlySpan<byte>.Empty, aacOut);
         TestAssert.Equal(aacDecoder.MaxFrameSize, aacSilenceFrames);
@@ -672,16 +673,16 @@ public static class AudioLogicTests
     }
 
     // Private members of AudioPlayer without reflection: signatures are bound on first call, compatible with AOT.
-    [System.Runtime.CompilerServices.UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_state")]
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_state")]
     private static extern ref PlayerState PlayerStateField(AudioPlayer player);
 
-    [System.Runtime.CompilerServices.UnsafeAccessor(UnsafeAccessorKind.Method, Name = "StartPositionTimerDelayed")]
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "StartPositionTimerDelayed")]
     private static extern void StartPositionTimerDelayed(AudioPlayer player);
 
-    [System.Runtime.CompilerServices.UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_bufferTimer")]
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_bufferTimer")]
     private static extern ref Timer? BufferTimerField(AudioPlayer player);
 
-    [System.Runtime.CompilerServices.UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_positionTimer")]
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_positionTimer")]
     private static extern ref Timer? PositionTimerField(AudioPlayer player);
 
     /// <summary>Verifies parser ResyncOccurred propagation, premature-EOF filtering without resync, Seek state transitions/timers in Paused state, PlayAsync cancellation, and OpusDecoder safe dispose.</summary>
@@ -725,14 +726,14 @@ public static class AudioLogicTests
         // 2. WebMContainerParser & Mp4ContainerParser RequireResync / Reset flag contract
         using (var ms = new MemoryStream())
         {
-            using var webm = new LMP.Core.Audio.Parsers.WebMContainerParser(ms);
+            using var webm = new Core.Audio.Parsers.WebMContainerParser(ms);
             TestAssert.False(webm.ResyncOccurred);
             webm.RequireResync();
             TestAssert.True(webm.ResyncOccurred);
             webm.Reset();
             TestAssert.False(webm.ResyncOccurred);
 
-            using var mp4 = new LMP.Core.Audio.Parsers.Mp4ContainerParser(ms);
+            using var mp4 = new Core.Audio.Parsers.Mp4ContainerParser(ms);
             TestAssert.False(mp4.ResyncOccurred);
             mp4.RequireResync();
             TestAssert.True(mp4.ResyncOccurred);
@@ -783,7 +784,7 @@ public static class AudioLogicTests
         TestAssert.True(threwDisposedPlayer, "PlayAsync on a disposed AudioPlayer must throw ObjectDisposedException");
 
         // 5. OpusDecoder ref-counted dispose safety: FlushState after Dispose is a safe no-op and Decode throws ObjectDisposedException
-        var opus = new LMP.Core.Audio.Decoders.OpusDecoder(SampleRate, Channels);
+        var opus = new OpusDecoder(SampleRate, Channels);
         opus.FlushState();
         opus.Dispose();
         opus.FlushState();
@@ -855,7 +856,7 @@ public static class AudioLogicTests
         // 8. Runtime format change (HE-AAC v2 24kHz/1ch -> 48kHz/2ch) must rescale _decodedSamples so GetPlaybackPosition stays accurate
         byte[] aot29Asc = [0xEB, 0x09, 0x88, 0x00];
         var fmtBackend = new NullAudioBackend();
-        var fmtDecoder = new LMP.Core.Audio.Decoders.AacDecoder(24_000, 1);
+        var fmtDecoder = new AacDecoder(24_000, 1);
         var fmtPipeline = AudioPipelineTestHarness.Create(
             new ShortCleanAudioSource(24_000, 1, durationMs: 120_000, positionMs: 60_000),
             fmtDecoder,
@@ -985,7 +986,7 @@ public static class AudioLogicTests
 
         // 4. AacDecoder HE-AAC v2 (AOT=29, mono core -> 2ch output) & MaxFrameSize
         byte[] aot29Asc = [0xEB, 0x09, 0x88, 0x00]; // AOT=29 (PS), idx=6 (24kHz), ch=1, extIdx=3 (48kHz)
-        using (var psDec = new LMP.Core.Audio.Decoders.AacDecoder(24000, 1))
+        using (var psDec = new AacDecoder(24000, 1))
         {
             psDec.Initialize(aot29Asc);
             TestAssert.Equal(2, psDec.Channels, "HE-AAC v2 (AOT=29) must report 2 output channels");
@@ -1619,26 +1620,263 @@ public static class AudioLogicTests
         return Task.CompletedTask;
     }
 
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "EvictDistantViewModels")]
+    private static extern void CallVirtualTrackListEvict(
+        VirtualTrackList list,
+        int currentVisualIndex);
+
+    [TestMethod(TestCategory.Unit, "Filtered Priority Queue, Tail Shuffle & Realized VM Eviction Pin", Group = TestGroups.Audio, Order = 51)]
+    public static Task TestFilteredPriorityQueueAndRealizedVmPinningAsync()
+    {
+        static TrackInfo Track(string id, string title) => new() { Id = id, Title = title, Author = "Artist" };
+
+        // 1. BuildFilteredPriorityQueue puts visible tracks first in display order, then remaining tracks without duplicates
+        var all = new List<TrackInfo>
+        {
+            Track("yt_1", "Alpha"),
+            Track("yt_2", "Beta match"),
+            Track("yt_3", "Gamma"),
+            Track("yt_4", "Delta match"),
+            Track("yt_5", "Epsilon"),
+            Track("yt_6", "Zeta")
+        };
+        var visible = new List<TrackInfo> { all[1], all[3] };
+        var built = AudioEngine.BuildFilteredPriorityQueue(visible, all, out int prefixCount);
+        TestAssert.Equal(2, prefixCount);
+        TestAssert.Equal(6, built.Count);
+        TestAssert.Equal("yt_2", built[0].Id);
+        TestAssert.Equal("yt_4", built[1].Id);
+        TestAssert.Equal("yt_1", built[2].Id);
+        TestAssert.Equal("yt_3", built[3].Id);
+        TestAssert.Equal("yt_5", built[4].Id);
+        TestAssert.Equal("yt_6", built[5].Id);
+
+        // 2. ShuffleTailInPlace preserves [0..prefixCount-1] and currentIndex inside prefix while shuffling tail
+        int currentIdx = 1; // yt_4 inside prefix
+        bool shuffled = AudioEngine.ShuffleTailInPlace(built, ref currentIdx, prefixCount, new Random(42));
+        TestAssert.True(shuffled);
+        TestAssert.Equal(1, currentIdx);
+        TestAssert.Equal("yt_2", built[0].Id);
+        TestAssert.Equal("yt_4", built[1].Id);
+        var tailSet = new HashSet<string>(StringComparer.Ordinal) { built[2].Id, built[3].Id, built[4].Id, built[5].Id };
+        TestAssert.Equal(4, tailSet.Count);
+        TestAssert.True(tailSet.Contains("yt_1") && tailSet.Contains("yt_3") && tailSet.Contains("yt_5") && tailSet.Contains("yt_6"));
+
+        // 2b. ShuffleTailInPlace with currentIndex inside tail pins it at tailStartIndex, and boundary tailStartIndex >= count - 1 is a no-op
+        var tailCurQueue = new List<TrackInfo>(built);
+        string tailAnchorId = tailCurQueue[4].Id;
+        int tailCurIdx = 4;
+        TestAssert.True(AudioEngine.ShuffleTailInPlace(tailCurQueue, ref tailCurIdx, prefixCount, new Random(7)));
+        TestAssert.Equal(prefixCount, tailCurIdx);
+        TestAssert.Equal(tailAnchorId, tailCurQueue[prefixCount].Id);
+        TestAssert.False(AudioEngine.ShuffleTailInPlace(tailCurQueue, ref tailCurIdx, tailCurQueue.Count - 1, new Random(7)));
+
+        // 3. ReorderWithPriorityPrefix moves filtered prefix to front without resetting QueueSource purity
+        int gen = 0;
+        var queue = new List<TrackInfo>(all);
+        var source = AudioEngine.TransitionOnStartQueue(ref gen, queue, "pl_1", "Playlist");
+        int queueIndex = 1; // yt_2 already playing
+        int reorderedPrefix = AudioEngine.ReorderWithPriorityPrefix(queue, ref queueIndex, visible, all[1]);
+        TestAssert.Equal(2, reorderedPrefix);
+        TestAssert.Equal(0, queueIndex, "Already-playing filtered track yt_2 must now sit at index 0");
+        TestAssert.Equal("yt_2", queue[0].Id);
+        TestAssert.Equal("yt_4", queue[1].Id);
+        TestAssert.Equal(6, queue.Count);
+        TestAssert.True(AudioEngine.ComputeIsQueuePure(queue, source), "Reordering active queue must preserve purity");
+
+        // 3b. ReorderWithPriorityPrefix inserts startTrack at index 0 if concurrently removed from queue
+        var missingStartQueue = new List<TrackInfo> { all[0], all[2] };
+        int missingIdx = 0;
+        int missingPrefix = AudioEngine.ReorderWithPriorityPrefix(missingStartQueue, ref missingIdx, [all[2]], all[3]);
+        TestAssert.Equal(2, missingPrefix);
+        TestAssert.Equal(0, missingIdx);
+        TestAssert.Equal("yt_4", missingStartQueue[0].Id);
+        TestAssert.Equal("yt_3", missingStartQueue[1].Id);
+
+        // 4. VirtualTrackList.PinRealizedVm protects realized last row from EvictDistantViewModels
+        var factory = (TrackViewModelFactory)RuntimeHelpers.GetUninitializedObject(
+            typeof(TrackViewModelFactory));
+        using var vtl = new VirtualTrackList(factory);
+        var bigList = new List<TrackInfo>(220);
+        for (int i = 0; i < 220; i++)
+            bigList.Add(Track($"yt_{i}", $"Track {i}"));
+        vtl.SetTracks(bigList);
+
+        var activeVms = VirtualTrackListActiveVms(vtl);
+        try
+        {
+            var lastVm = (UI.Features.Shared.TrackItemViewModel)RuntimeHelpers.GetUninitializedObject(
+                typeof(UI.Features.Shared.TrackItemViewModel));
+            var farVm = (UI.Features.Shared.TrackItemViewModel)RuntimeHelpers.GetUninitializedObject(
+                typeof(UI.Features.Shared.TrackItemViewModel));
+
+            activeVms[219] = lastVm;
+            activeVms[180] = farVm;
+            vtl.PinRealizedVm(lastVm);
+
+            CallVirtualTrackListEvict(vtl, currentVisualIndex: 0);
+            TestAssert.True(activeVms.ContainsKey(219), "Pinned realized VM at index 219 must not be evicted/disposed");
+            TestAssert.False(activeVms.ContainsKey(180), "Unpinned distant VM at index 180 must be evicted");
+
+            vtl.UnpinRealizedVm(lastVm);
+            CallVirtualTrackListEvict(vtl, currentVisualIndex: 0);
+            TestAssert.False(activeVms.ContainsKey(219), "Unpinned VM at index 219 must be evicted once cleared");
+        }
+        finally
+        {
+            activeVms.Clear();
+        }
+
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Batch Queue/List Removal & Filter Selection Pruning", Group = TestGroups.Audio, Order = 52)]
+    public static Task TestBatchRemoveAndFilterSelectionPruningAsync()
+    {
+        static TrackInfo Track(string id, string title) => new() { Id = id, Title = title, Author = "Artist" };
+
+        var tracks = new List<TrackInfo>
+        {
+            Track("yt_A", "Alpha"),
+            Track("yt_B", "Beta match"),
+            Track("yt_C", "Gamma match"),
+            Track("yt_D", "Delta"),
+            Track("yt_E", "Epsilon")
+        };
+
+        // 1. RemoveRangeFromQueueCore: removing current + next lands next step on first surviving track (D)
+        var queue = new List<TrackInfo>(tracks);
+        int currentIndex = 1; // B
+        var (removed, removedCurrent) = AudioEngine.RemoveRangeFromQueueCore(queue, ref currentIndex, [tracks[1], tracks[2]]);
+        TestAssert.Equal(2, removed);
+        TestAssert.True(removedCurrent);
+        TestAssert.Equal(3, queue.Count);
+        TestAssert.Equal(0, currentIndex);
+        int nextIdx = AudioEngine.ComputeNextIndex(currentIndex, queue.Count, repeatAll: false, userInitiated: true);
+        TestAssert.Equal(1, nextIdx);
+        TestAssert.Equal("yt_D", queue[nextIdx].Id);
+
+        // 2. RemoveRangeFromQueueCore: removing tracks strictly before current shifts index without removing current
+        var queueBefore = new List<TrackInfo>(tracks);
+        int beforeCurrent = 3; // D
+        var (removedBefore, removedBeforeCurrent) = AudioEngine.RemoveRangeFromQueueCore(queueBefore, ref beforeCurrent, [tracks[0], tracks[1]]);
+        TestAssert.Equal(2, removedBefore);
+        TestAssert.False(removedBeforeCurrent);
+        TestAssert.Equal(1, beforeCurrent);
+        TestAssert.Equal("yt_D", queueBefore[beforeCurrent].Id);
+
+        // 3. RemoveRangeFromQueueCore: removing current + tail with RepeatMode.None yields no next (-1), and removing all empties queue
+        var queueTail = new List<TrackInfo> { tracks[0], tracks[1], tracks[2] };
+        int tailCurrent = 1; // B
+        var (removedTail, removedTailCurrent) = AudioEngine.RemoveRangeFromQueueCore(queueTail, ref tailCurrent, [tracks[1], tracks[2]]);
+        TestAssert.Equal(2, removedTail);
+        TestAssert.True(removedTailCurrent);
+        TestAssert.Equal(1, queueTail.Count);
+        TestAssert.Equal(-1, AudioEngine.ComputeNextIndex(tailCurrent, queueTail.Count, repeatAll: false, userInitiated: true));
+        TestAssert.Equal(0, AudioEngine.ComputeNextIndex(tailCurrent, queueTail.Count, repeatAll: true, userInitiated: true));
+
+        var queueAll = new List<TrackInfo> { tracks[0], tracks[1] };
+        int allCurrent = 0;
+        var (removedAll, removedAllCurrent) = AudioEngine.RemoveRangeFromQueueCore(queueAll, ref allCurrent, [tracks[0], tracks[1]]);
+        TestAssert.Equal(2, removedAll);
+        TestAssert.True(removedAllCurrent);
+        TestAssert.Equal(0, queueAll.Count);
+        TestAssert.Equal(-1, AudioEngine.ComputeNextIndex(allCurrent, queueAll.Count, repeatAll: true, userInitiated: true));
+
+        // 4. VirtualTrackList.ApplyFilter / SetTracks prune hidden selections & RemoveTracks removes batch with duration and VM remap in one reset
+        tracks[1].Duration = TimeSpan.FromSeconds(120);
+        tracks[2].Duration = TimeSpan.FromSeconds(180);
+
+        var factory = (TrackViewModelFactory)RuntimeHelpers.GetUninitializedObject(
+            typeof(TrackViewModelFactory));
+        using var vtl = new VirtualTrackList(factory)
+        {
+            DispatchCollectionChangedSynchronously = true
+        };
+        vtl.SetTracks(tracks);
+
+        // Select hidden track A (index 0) and visible track B (index 1), then filter by "match"
+        vtl.SetIndexSelected(0, true);
+        vtl.SetIndexSelected(1, true);
+        TestAssert.Equal(2, vtl.SelectedCount);
+
+        vtl.ApplyFilter("match");
+        TestAssert.Equal(2, vtl.FilteredCount);
+        TestAssert.Equal(1, vtl.SelectedCount, "Hidden track yt_A must be pruned from selection on ApplyFilter");
+        TestAssert.True(vtl.IsIndexSelected(0)); // yt_B
+        TestAssert.Equal(1, vtl.IndexOfTrackId("yt_C"));
+        TestAssert.Equal(-1, vtl.IndexOfTrackId("yt_A"));
+
+        // SetTracks with preserveSelection + filterQuery prunes selections hidden by active filter
+        vtl.SetTracks(tracks, explicitOrder: null, preserveSelection: true, filterQuery: "Alpha");
+        TestAssert.Equal(1, vtl.FilteredCount);
+        TestAssert.Equal(0, vtl.SelectedCount, "SetTracks with active filter must prune hidden selected tracks");
+
+        vtl.SetTracks(tracks, explicitOrder: null, preserveSelection: false, filterQuery: "match");
+        vtl.SetIndexSelected(0, true); // yt_B
+
+        var activeVms = VirtualTrackListActiveVms(vtl);
+        var stubD = (UI.Features.Shared.TrackItemViewModel)RuntimeHelpers.GetUninitializedObject(
+            typeof(UI.Features.Shared.TrackItemViewModel));
+        activeVms[3] = stubD; // yt_D before removal
+
+        int resetCount = 0;
+        vtl.CollectionChanged += (_, _) => resetCount++;
+        try
+        {
+            // No-op ApplyFilter with identical query must not emit redundant Reset
+            vtl.ApplyFilter("match");
+            TestAssert.Equal(0, resetCount, "Re-applying identical filter query must not raise Reset");
+
+            // SelectRange must not flicker (true -> false -> true) on already-selected VMs
+            var stubB = (UI.Features.Shared.TrackItemViewModel)RuntimeHelpers.GetUninitializedObject(
+                typeof(UI.Features.Shared.TrackItemViewModel));
+            stubB.IsSelected = true;
+            activeVms[1] = stubB; // yt_B (visual index 0 under "match")
+            int stubBChanges = 0;
+            stubB.PropertyChanged += (_, _) => stubBChanges++;
+
+            vtl.SelectRange(0, 1, addToExisting: false);
+            TestAssert.Equal(0, stubBChanges, "Extending SelectRange must not toggle IsSelected on already-selected rows");
+            TestAssert.True(stubB.IsSelected);
+
+            int batchRemoved = vtl.RemoveTracks(["yt_B", "yt_C"], out var removedDuration);
+            TestAssert.Equal(2, batchRemoved);
+            TestAssert.Equal(TimeSpan.FromSeconds(300), removedDuration);
+            TestAssert.Equal(1, resetCount, "Batch RemoveTracks must raise exactly one Reset");
+            TestAssert.Equal(3, vtl.TotalCount);
+            TestAssert.Equal(0, vtl.FilteredCount);
+            TestAssert.Equal(0, vtl.SelectedCount);
+            TestAssert.False(activeVms.ContainsKey(3), "Unfiltered VM stubD must be pruned/remapped consistently");
+        }
+        finally
+        {
+            activeVms.Clear();
+        }
+
+        return Task.CompletedTask;
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_activeVms")]
-    private static extern ref Dictionary<int, LMP.UI.Features.Shared.TrackItemViewModel> VirtualTrackListActiveVms(
-        LMP.UI.ViewModels.VirtualTrackList list);
+    private static extern ref Dictionary<int, UI.Features.Shared.TrackItemViewModel> VirtualTrackListActiveVms(
+        VirtualTrackList list);
 
     [TestMethod(TestCategory.Unit, "VirtualTrackList RemoveTrack & MoveTrack Under Active Filter", Group = TestGroups.System, Order = 50)]
     public static Task TestVirtualTrackListFilteredRemoveAndMoveAsync()
     {
         static TrackInfo Track(string id, string title) => new() { Id = id, Title = title, Author = "Artist" };
 
-        var factory = (LMP.UI.Services.TrackViewModelFactory)RuntimeHelpers.GetUninitializedObject(
-            typeof(LMP.UI.Services.TrackViewModelFactory));
-        using var list = new LMP.UI.ViewModels.VirtualTrackList(factory);
+        var factory = (TrackViewModelFactory)RuntimeHelpers.GetUninitializedObject(
+            typeof(TrackViewModelFactory));
+        using var list = new VirtualTrackList(factory);
 
         var activeVms = VirtualTrackListActiveVms(list);
         try
         {
-            var stubB = (LMP.UI.Features.Shared.TrackItemViewModel)RuntimeHelpers.GetUninitializedObject(
-                typeof(LMP.UI.Features.Shared.TrackItemViewModel));
-            var stubD = (LMP.UI.Features.Shared.TrackItemViewModel)RuntimeHelpers.GetUninitializedObject(
-                typeof(LMP.UI.Features.Shared.TrackItemViewModel));
+            var stubB = (UI.Features.Shared.TrackItemViewModel)RuntimeHelpers.GetUninitializedObject(
+                typeof(UI.Features.Shared.TrackItemViewModel));
+            var stubD = (UI.Features.Shared.TrackItemViewModel)RuntimeHelpers.GetUninitializedObject(
+                typeof(UI.Features.Shared.TrackItemViewModel));
 
             // 1. RemoveTrack for tracks hidden by active FilterQuery (before, between, and after visible items)
             list.SetTracks([

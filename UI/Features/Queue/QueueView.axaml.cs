@@ -89,14 +89,44 @@ public partial class QueueView : UserControl
         if (ReferenceEquals(_currentVm, vm))
             return;
 
-        _currentVm?.ScrollToCurrentRequested -= OnScrollToCurrentRequested;
+        if (_currentVm != null)
+        {
+            _currentVm.ScrollToCurrentRequested -= OnScrollToCurrentRequested;
+            _currentVm.ScrollToTopRequested -= OnScrollToTopRequested;
+            _currentVm.EnsureCurrentVisibleRequested -= OnEnsureCurrentVisibleRequested;
+        }
 
         _currentVm = vm;
 
-        _currentVm?.ScrollToCurrentRequested += OnScrollToCurrentRequested;
+        if (_currentVm != null)
+        {
+            _currentVm.ScrollToCurrentRequested += OnScrollToCurrentRequested;
+            _currentVm.ScrollToTopRequested += OnScrollToTopRequested;
+            _currentVm.EnsureCurrentVisibleRequested += OnEnsureCurrentVisibleRequested;
+        }
     }
 
     private void OnScrollToCurrentRequested() => ScrollToPlayingTrack(smooth: true);
+
+    private void OnEnsureCurrentVisibleRequested()
+    {
+        if (DataContext is not QueueViewModel vm) return;
+
+        var trackList = _trackList ?? this.FindControl<TrackListControl>("QueueTrackList");
+        if (trackList == null) return;
+
+        int visualIndex = vm.GetCurrentTrackVisualIndex();
+        if (visualIndex >= 0)
+        {
+            trackList.EnsureTrackVisible(visualIndex, preferContextFraming: true, smooth: true);
+        }
+    }
+
+    private void OnScrollToTopRequested()
+    {
+        var trackList = _trackList ?? this.FindControl<TrackListControl>("QueueTrackList");
+        trackList?.ScrollToTop(smooth: true);
+    }
 
     private void ScrollToPlayingTrackInstant() => ScrollToPlayingTrack(smooth: false);
 
@@ -107,10 +137,7 @@ public partial class QueueView : UserControl
         var trackList = _trackList ?? this.FindControl<TrackListControl>("QueueTrackList");
         if (trackList == null) return;
 
-        var playingTrackId = vm.CurrentPlayingTrack?.Id;
-        if (string.IsNullOrEmpty(playingTrackId)) return;
-
-        int visualIndex = vm.QueueItems.IndexOfTrackId(playingTrackId);
+        int visualIndex = vm.GetCurrentTrackVisualIndex();
         if (visualIndex >= 0)
         {
             trackList.ScrollToTrackIndex(visualIndex, smooth: smooth);

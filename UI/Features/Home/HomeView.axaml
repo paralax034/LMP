@@ -42,17 +42,29 @@
 
         </StackPanel>
 
+        <!-- Filter No Results -->
+        <StackPanel Grid.Row="1"
+            IsVisible="{Binding IsFilterEmpty}"
+            HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12">
+            <PathIcon Data="{StaticResource Icon.MagnifyClose}"
+                Width="48" Height="48"
+                Foreground="{DynamicResource TextMutedBrush}"
+                Opacity="0.6"
+                HorizontalAlignment="Center" />
+            <TextBlock Text="{Binding L[Search_NoResults]}" FontSize="15"
+                FontWeight="Medium"
+                Foreground="{DynamicResource TextMutedBrush}" TextAlignment="Center" />
+        </StackPanel>
+
         <!-- MAIN CONTENT -->
         <ScrollViewer Grid.Row="1"
             HorizontalScrollBarVisibility="Disabled"
-            UseLayoutRounding="True">
+            UseLayoutRounding="True"
+            IsVisible="{Binding !IsFilterEmpty}">
             <controls:TrackListControl
                 Margin="24,12,24,0"
                 Items="{Binding Items}"
-                FilterText="{Binding FilterQuery}"
-                IsLoading="{Binding IsLoading}"
-                EnableReordering="{Binding CanReorderItems}"
-                MoveItemCommand="{Binding MoveItemCommand}" />
+                FilterText="{Binding FilterQuery}" />
         </ScrollViewer>
 
     </Grid>

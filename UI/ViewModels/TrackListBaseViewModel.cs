@@ -1,3 +1,4 @@
+using Avalonia.Media;
 using Avalonia.Threading;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -22,6 +23,8 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
     private int _consecutiveEmptyLoads;
 
     private bool _isDataLoading = true;
+    private bool _suppressFilterQueryChange;
+    private volatile bool _isBaseDisposed;
 
     public IVirtualTrackList Items => _items;
 
@@ -29,6 +32,12 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
     /// The player's currently active track for direct view access without ViewModel materialization.
     /// </summary>
     public TrackInfo? CurrentPlayingTrack => PlayerControl.CurrentTrack;
+
+    [ObservableProperty] public partial bool IsPlaybackActive { get; protected set; }
+    [ObservableProperty] public partial double VolumeOverdriveFactor { get; protected set; } = 1.0;
+    [ObservableProperty] public partial double TopGlowAttenuation { get; set; } = 1.0;
+
+    protected bool IsEffectivelySuspended => IsSuspended || CurrentSuspendLevel != SuspendLevel.None;
 
     public bool IsLoading
     {
@@ -96,6 +105,9 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
         PlayerControl.CurrentTrackChanged += HandleTrackChanged;
         PlayerControl.IsPlayingChanged += HandlePlaybackStateChanged;
         PlayerControl.ForceSyncTriggered += HandleForceSyncTriggered;
+        PlayerControl.VolumeOverdriveChanged += HandleVolumeOverdriveChanged;
+
+        SyncBackdropPlaybackState();
 
         Downloads.OnProgress += HandleDownloadProgress;
         Downloads.OnCompleted += HandleDownloadCompleted;
@@ -103,36 +115,112 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
         AudioSourceFactory.OnFormatCached += HandleFormatCached;
     }
 
-    public override Task OnNavigatedToAsync() => base.OnNavigatedToAsync();
+    public override Task OnNavigatedToAsync()
+    {
+        SyncBackdropPlaybackState();
+        return base.OnNavigatedToAsync();
+    }
+
+    protected override void OnResume(SuspendLevel previousLevel)
+    {
+        SyncBackdropPlaybackState();
+        base.OnResume(previousLevel);
+    }
+
+    private void SyncBackdropPlaybackState()
+    {
+        IsPlaybackActive = PlayerControl.IsPlaying;
+        VolumeOverdriveFactor = PlayerControl.VolumeOverdriveFactor;
+    }
+
+    private void CancelFilterDebounce()
+    {
+        _filterDebounceCts?.Cancel();
+        _filterDebounceCts?.Dispose();
+        _filterDebounceCts = null;
+    }
+
+    private void ApplyFilterCore(string query)
+    {
+        _items.ApplyFilter(query);
+
+        OnPropertyChanged(nameof(FilteredCount));
+        OnPropertyChanged(nameof(IsFilterEmpty));
+        OnPropertyChanged(nameof(CanReorderItems));
+        OnFilterApplied();
+    }
+
+    protected void ClearFilterSilent()
+    {
+        CancelFilterDebounce();
+        if (string.IsNullOrEmpty(FilterQuery))
+            return;
+
+        _suppressFilterQueryChange = true;
+        try
+        {
+            FilterQuery = string.Empty;
+        }
+        finally
+        {
+            _suppressFilterQueryChange = false;
+        }
+
+        OnPropertyChanged(nameof(CanReorder));
+        OnPropertyChanged(nameof(CanReorderItems));
+    }
+
+    protected void FlushPendingFilter()
+    {
+        if (_filterDebounceCts == null)
+            return;
+
+        CancelFilterDebounce();
+        ApplyFilterCore(FilterQuery);
+    }
 
     partial void OnFilterQueryChanged(string value)
     {
+        if (_suppressFilterQueryChange)
+            return;
+
         OnPropertyChanged(nameof(CanReorder));
         OnPropertyChanged(nameof(CanReorderItems));
 
-        _filterDebounceCts?.Cancel();
-        _filterDebounceCts?.Dispose();
+        CancelFilterDebounce();
+
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            if (Dispatcher.UIThread.CheckAccess())
+                ApplyFilterCore(string.Empty);
+            else
+                PostToUiIfAlive(() => ApplyFilterCore(string.Empty));
+            return;
+        }
+
         var cts = new CancellationTokenSource();
         _filterDebounceCts = cts;
 
-        _ = DebounceFilterAsync(value, cts.Token);
+        _ = DebounceFilterAsync(value, cts);
     }
 
-    private async Task DebounceFilterAsync(string query, CancellationToken ct)
+    private async Task DebounceFilterAsync(string query, CancellationTokenSource cts)
     {
+        var ct = cts.Token;
         if (!await ct.DelayNoThrowAsync(FilterDebounceMs, continueOnCapturedContext: false))
             return;
 
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
-            if (ct.IsCancellationRequested) return;
+            if (ct.IsCancellationRequested || _isBaseDisposed) return;
 
-            _items.ApplyFilter(query);
+            if (ReferenceEquals(_filterDebounceCts, cts))
+            {
+                _filterDebounceCts = null;
+                cts.Dispose();
+            }
 
-            OnPropertyChanged(nameof(FilteredCount));
-            OnPropertyChanged(nameof(IsFilterEmpty));
-            OnPropertyChanged(nameof(CanReorderItems));
-            OnFilterApplied();
+            ApplyFilterCore(query);
         }, DispatcherPriority.Background);
     }
 
@@ -278,6 +366,36 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
         return list;
     }
 
+    /// <summary>
+    /// Builds a playback queue starting with visible filtered tracks in display order
+    /// followed by remaining tracks without duplicates, returning the protected prefix length.
+    /// </summary>
+    protected (List<TrackInfo> Tracks, int PreservePrefixCount) BuildPlaybackQueueForClick(TrackInfo clickedTrack)
+    {
+        FlushPendingFilter();
+
+        var allTracks = GetItemsSnapshot();
+        if (string.IsNullOrWhiteSpace(FilterQuery))
+            return (allTracks, 0);
+
+        var visibleTracks = GetFilteredItemsSnapshot();
+        if (visibleTracks.Count == 0 || AudioEngine.FindTrackIndexById(visibleTracks, clickedTrack.Id) < 0)
+            return (allTracks, 0);
+
+        var prioritized = AudioEngine.BuildFilteredPriorityQueue(visibleTracks, allTracks, out int prefixCount);
+        return (prioritized, prefixCount);
+    }
+
+    protected static Color? ResolvePlaylistAccentColor(bool isLikedPlaylist, string? colorHex)
+    {
+        if (isLikedPlaylist)
+            return ThemeManagerService.GetThemeColor("Accent");
+
+        return !string.IsNullOrWhiteSpace(colorHex) && Color.TryParse(colorHex, out var parsed)
+            ? parsed
+            : null;
+    }
+
     public List<string> GetLoadedItemsIds()
     {
         var list = new List<string>(TotalCount);
@@ -293,12 +411,9 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
     protected void SetTracks(IEnumerable<TrackInfo> tracks, IReadOnlyList<string>? explicitOrder = null,
             bool preserveSelection = false)
     {
-        _items.SetTracks(tracks, explicitOrder, preserveSelection);
-
-        if (!string.IsNullOrWhiteSpace(FilterQuery))
-        {
-            _items.ApplyFilter(FilterQuery);
-        }
+        CancelFilterDebounce();
+        string? activeFilter = string.IsNullOrWhiteSpace(FilterQuery) ? null : FilterQuery;
+        _items.SetTracks(tracks, explicitOrder, preserveSelection, activeFilter);
 
         _items.UpdatePlaybackState(PlayerControl.CurrentTrack, PlayerControl.IsPlaying);
         _isDataLoading = false;
@@ -315,6 +430,31 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
         }
 
         return ok;
+    }
+
+    protected (int RemovedCount, TimeSpan RemovedDuration) RemoveTracksLocally(IReadOnlyList<TrackInfo> targets)
+    {
+        if (targets.Count == 0)
+            return (0, TimeSpan.Zero);
+
+        var ids = new List<string>(targets.Count);
+        for (int i = 0; i < targets.Count; i++)
+        {
+            var id = targets[i]?.Id;
+            if (!string.IsNullOrEmpty(id))
+                ids.Add(id);
+        }
+
+        if (ids.Count == 0)
+            return (0, TimeSpan.Zero);
+
+        int removedCount = _items.RemoveTracks(ids, out var removedDuration);
+        if (removedCount > 0)
+        {
+            NotifyCountProperties();
+        }
+
+        return (removedCount, removedDuration);
     }
 
     protected async Task HydrateCacheStatusAsync(CancellationToken ct = default)
@@ -354,36 +494,136 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
         NotifyCountProperties();
     }
 
-    private void HandleTrackChanged(TrackInfo? track) =>
-        Dispatcher.UIThread.Post(() => _items.UpdatePlaybackState(track, PlayerControl.IsPlaying));
+    protected void PostToUiIfAlive(Action action) =>
+        PostToUiIfAlive(action, DispatcherPriority.Normal);
 
-    private void HandlePlaybackStateChanged(bool isPlaying) =>
-        Dispatcher.UIThread.Post(() => _items.UpdatePlaybackState(PlayerControl.CurrentTrack, isPlaying));
+    protected void PostToUiIfAlive(Action action, DispatcherPriority priority)
+    {
+        if (_isBaseDisposed) return;
 
-    private void HandleForceSyncTriggered() =>
-        Dispatcher.UIThread.Post(() => _items.UpdatePlaybackState(PlayerControl.CurrentTrack, PlayerControl.IsPlaying));
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!_isBaseDisposed)
+                action();
+        }, priority);
+    }
 
-    private void HandleDownloadProgress(string id, float progress) =>
-        Dispatcher.UIThread.Post(() => _items.UpdateDownloadProgress(id, progress));
+    protected void RunOnUiIfAlive(Action action)
+    {
+        if (_isBaseDisposed) return;
 
-    private void HandleDownloadCompleted(string id, bool ok, string? path) =>
-        Dispatcher.UIThread.Post(() => _items.UpdateDownloadCompleted(id, ok, path));
+        if (Dispatcher.UIThread.CheckAccess())
+            action();
+        else
+            PostToUiIfAlive(action);
+    }
 
-    private void HandleFormatCached(string trackId, AudioFormat format, int bitrate, bool isExport) =>
-        Dispatcher.UIThread.Post(() => _items.UpdateCacheStatus(trackId, format, bitrate));
+    protected virtual void OnPlayerForceSynced()
+    {
+    }
+
+    private void HandleTrackChanged(TrackInfo? track)
+    {
+        if (_isBaseDisposed || _items.TotalCount == 0) return;
+
+        if (Dispatcher.UIThread.CheckAccess())
+            _items.UpdatePlaybackState(track, PlayerControl.IsPlaying);
+        else
+            PostToUiIfAlive(() => _items.UpdatePlaybackState(track, PlayerControl.IsPlaying));
+    }
+
+    private void HandlePlaybackStateChanged(bool isPlaying)
+    {
+        if (_isBaseDisposed) return;
+
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            IsPlaybackActive = isPlaying;
+            if (_items.TotalCount > 0)
+                _items.UpdatePlaybackState(PlayerControl.CurrentTrack, isPlaying);
+        }
+        else
+        {
+            PostToUiIfAlive(() =>
+            {
+                IsPlaybackActive = isPlaying;
+                if (_items.TotalCount > 0)
+                    _items.UpdatePlaybackState(PlayerControl.CurrentTrack, isPlaying);
+            });
+        }
+    }
+
+    private void HandleVolumeOverdriveChanged(double factor)
+    {
+        if (_isBaseDisposed) return;
+
+        if (Dispatcher.UIThread.CheckAccess())
+            VolumeOverdriveFactor = factor;
+        else
+            PostToUiIfAlive(() => VolumeOverdriveFactor = factor);
+    }
+
+    private void HandleForceSyncTriggered()
+    {
+        if (_isBaseDisposed) return;
+
+        if (Dispatcher.UIThread.CheckAccess())
+            ApplyForceSyncOnUi();
+        else
+            PostToUiIfAlive(ApplyForceSyncOnUi);
+    }
+
+    private void ApplyForceSyncOnUi()
+    {
+        SyncBackdropPlaybackState();
+        if (_items.TotalCount > 0)
+            _items.UpdatePlaybackState(PlayerControl.CurrentTrack, PlayerControl.IsPlaying);
+        OnPlayerForceSynced();
+    }
+
+    private void HandleDownloadProgress(string id, float progress)
+    {
+        if (_isBaseDisposed || IsEffectivelySuspended || _items.TotalCount == 0) return;
+
+        if (Dispatcher.UIThread.CheckAccess())
+            _items.UpdateDownloadProgress(id, progress);
+        else
+            PostToUiIfAlive(() => _items.UpdateDownloadProgress(id, progress));
+    }
+
+    private void HandleDownloadCompleted(string id, bool ok, string? path)
+    {
+        if (_isBaseDisposed || _items.TotalCount == 0) return;
+
+        if (Dispatcher.UIThread.CheckAccess())
+            _items.UpdateDownloadCompleted(id, ok, path);
+        else
+            PostToUiIfAlive(() => _items.UpdateDownloadCompleted(id, ok, path));
+    }
+
+    private void HandleFormatCached(string trackId, AudioFormat format, int bitrate, bool isExport)
+    {
+        if (_isBaseDisposed || _items.TotalCount == 0) return;
+
+        if (Dispatcher.UIThread.CheckAccess())
+            _items.UpdateCacheStatus(trackId, format, bitrate);
+        else
+            PostToUiIfAlive(() => _items.UpdateCacheStatus(trackId, format, bitrate));
+    }
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && !_isBaseDisposed)
         {
+            _isBaseDisposed = true;
+
             CancelLoading();
-            _filterDebounceCts?.Cancel();
-            _filterDebounceCts?.Dispose();
-            _filterDebounceCts = null;
+            CancelFilterDebounce();
 
             PlayerControl.CurrentTrackChanged -= HandleTrackChanged;
             PlayerControl.IsPlayingChanged -= HandlePlaybackStateChanged;
             PlayerControl.ForceSyncTriggered -= HandleForceSyncTriggered;
+            PlayerControl.VolumeOverdriveChanged -= HandleVolumeOverdriveChanged;
 
             Downloads.OnProgress -= HandleDownloadProgress;
             Downloads.OnCompleted -= HandleDownloadCompleted;

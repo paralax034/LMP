@@ -494,16 +494,30 @@
                       ResizeBehavior="PreviousAndNext"
                       HorizontalAlignment="Stretch" />
 
+        <!-- Filter No Results -->
+        <StackPanel Grid.Row="2"
+            IsVisible="{Binding IsFilterEmpty}"
+            HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="12">
+            <PathIcon Data="{StaticResource Icon.MagnifyClose}"
+                Width="48" Height="48"
+                Foreground="{DynamicResource TextMutedBrush}"
+                Opacity="0.6"
+                HorizontalAlignment="Center" />
+            <TextBlock Text="{Binding L[Search_NoResults]}" FontSize="15"
+                FontWeight="Medium"
+                Foreground="{DynamicResource TextMutedBrush}" TextAlignment="Center" />
+        </StackPanel>
+
         <!-- TRACK LIST -->
         <ScrollViewer x:Name="PlaylistScrollViewer"
                       Grid.Row="2"
                       HorizontalScrollBarVisibility="Disabled"
-                      UseLayoutRounding="True">
-            <controls:TrackListControl
+                      UseLayoutRounding="True"
+                      IsVisible="{Binding !IsFilterEmpty}">
+            <controls:TrackListControl x:Name="PlaylistTrackList"
                 Margin="24,12,24,24"
                 Items="{Binding Items}"
                 FilterText="{Binding FilterQuery}"
-                IsLoading="{Binding IsLoading}"
                 IsPlaylistContext="{Binding CanEdit}"
                 EnableReordering="{Binding CanReorderItems}"
                 MoveItemCommand="{Binding MoveItemCommand}" />

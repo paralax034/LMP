@@ -352,13 +352,13 @@ public static class VisualizerSpectrumGateTests
 
     /// <summary>
     /// Verifies left-to-right hydrodynamic flow, heavy-bass headroom without flat-top clipping, zero-pop exit continuity,
-    /// dispersion, 0 B allocations in <see cref="LMP.UI.Controls.AudioWaveBorder"/>, and both SkSL shaders,
-    /// non-evicting full-width travel, reactivity calibration, and smooth pause fade in <see cref="LMP.UI.Controls.AmbientBackdrop"/>.
+    /// dispersion, 0 B allocations in <see cref="UI.Controls.AudioWaveBorder"/>, and both SkSL shaders,
+    /// non-evicting full-width travel, reactivity calibration, and smooth pause fade in <see cref="UI.Controls.AmbientBackdrop"/>.
     /// </summary>
     [TestMethod(TestCategory.Unit, "WaveBorder Left-to-Right Flow, Heavy-Bass Headroom, Zero-Pop Exit & SkSL Shaders (0 Alloc)", Group = TestGroups.Audio, Order = 18)]
     public static Task TestWaveBorderLeftToRightFlowAndBackdropShadersAsync()
     {
-        var packets = new LMP.UI.Controls.AudioWaveBorder.WavePacket[UI.Controls.AudioWaveBorder.MaxWavePackets];
+        var packets = new UI.Controls.AudioWaveBorder.WavePacket[UI.Controls.AudioWaveBorder.MaxWavePackets];
         float[] disp = new float[UI.Controls.AudioWaveBorder.RailSamples];
         float[] prevDisp = new float[UI.Controls.AudioWaveBorder.RailSamples];
 
@@ -485,7 +485,7 @@ public static class VisualizerSpectrumGateTests
         }, warmup: 20, iterations: 500, context: "AudioWaveBorder.StepPackets + EvaluateRailDisplacement");
 
         // 6. AmbientBackdrop FluidWave: full-width travel (never dies mid-screen), zero mid-screen eviction, smooth exit to 0
-        var fluidSlots = new LMP.UI.Controls.AmbientBackdrop.WaveSlot[UI.Controls.AmbientBackdrop.MaxFluidWavePackets];
+        var fluidSlots = new UI.Controls.AmbientBackdrop.WaveSlot[UI.Controls.AmbientBackdrop.MaxFluidWavePackets];
         UI.Controls.AmbientBackdrop.SpawnFluidPacketCore(fluidSlots, halfWidth: 0.21f, speed: 0.55f, amplitude: 0.85f, tint: -0.7f);
         for (int f = 0; f < 60; f++) // ~1.0 s -> should be around Position ~0.56 with strong amplitude
             UI.Controls.AmbientBackdrop.StepFluidPacketsCore(fluidSlots, 1f / 60f, isPlaying: true);
@@ -773,13 +773,13 @@ public static class VisualizerSpectrumGateTests
     [TestMethod(TestCategory.Unit, "WaveBorder Dense Chorus Entry Coalescing & Headroom", Group = TestGroups.Audio, Order = 22)]
     public static Task TestWaveBorderDenseChorusCoalescingAndHeadroomAsync()
     {
-        var packets = new LMP.UI.Controls.AudioWaveBorder.WavePacket[UI.Controls.AudioWaveBorder.MaxWavePackets];
+        var packets = new UI.Controls.AudioWaveBorder.WavePacket[UI.Controls.AudioWaveBorder.MaxWavePackets];
         float[] disp = new float[UI.Controls.AudioWaveBorder.RailSamples];
 
         // Fill 23 slots with mid-rail waves (Position > 0.25)
         for (int i = 0; i < packets.Length - 1; i++)
         {
-            var kind = (LMP.UI.Controls.AudioWaveBorder.WavePacketKind)(i % 4);
+            var kind = (UI.Controls.AudioWaveBorder.WavePacketKind)(i % 4);
             UI.Controls.AudioWaveBorder.SpawnPacket(packets, kind, amplitude: 1.5f, centroid: 0.45f, speedMult: 1.0);
             for (int step = 0; step < 3; step++)
                 UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);

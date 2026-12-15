@@ -42,6 +42,14 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         int Session,
         string? PlaylistId = null,
         string? PlaylistName = null,
+        int PauseEpoch = -1,
+        int PreservePrefixCount = 0) : IEngineCommand;
+
+    /// <summary>Reorders the active queue with filtered priority tracks first without resetting queue source.</summary>
+    private sealed record ReorderQueueAndPlayCommand(
+        IReadOnlyList<TrackInfo> PriorityPrefix,
+        TrackInfo StartTrack,
+        int Session,
         int PauseEpoch = -1) : IEngineCommand;
 
     /// <summary>Play the current queue index; when StartPlaying = false, the track is loaded in a paused state.</summary>
@@ -380,6 +388,7 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
     public event Action<RepeatMode, bool>? OnPlaybackModesChanged;
     public event Action? OnQueueChanged;
     public event Action? OnQueueSourceChanged;
+    public event Action? OnQueueShuffled;
     public event Action<bool>? OnLoadingStateChanged;
     public event Action<int>? OnMaxVolumeChanged;
     public event Action? OnEqualizerChanged;
@@ -395,6 +404,7 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
 
     private readonly Action _raiseQueueChangedOnUIDelegate;
     private readonly Action _raiseQueueSourceChangedOnUIDelegate;
+    private readonly Action _raiseQueueShuffledOnUIDelegate;
     private readonly Action _raiseCurrentTrackPropertyChangedDelegate;
     private readonly Action _raiseStreamInfoPropertyChangedDelegate;
 
@@ -446,6 +456,12 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
             OnQueueSourceChanged?.Invoke();
         };
         _raiseQueueSourceChangedOnUIDelegate = () => OnQueueSourceChanged?.Invoke();
+        _raiseQueueShuffledOnUIDelegate = () =>
+        {
+            OnQueueChanged?.Invoke();
+            OnQueueSourceChanged?.Invoke();
+            OnQueueShuffled?.Invoke();
+        };
         _raiseCurrentTrackPropertyChangedDelegate = () => OnPropertyChanged(nameof(CurrentTrack));
         _raiseStreamInfoPropertyChangedDelegate = () => OnPropertyChanged(nameof(StreamInfo));
 
@@ -717,7 +733,8 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         IEnumerable<TrackInfo> tracks,
         TrackInfo startTrack,
         string? playlistId = null,
-        string? playlistName = null)
+        string? playlistName = null,
+        int preservePrefixCount = 0)
     {
         ResetSealedFailedTrack();
 
@@ -731,7 +748,38 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
             session = BeginNewSession();
         }
 
-        EnqueueCommand(new StartQueueCommand(tracks, startTrack, session, playlistId, playlistName, PauseEpoch: pauseEpoch));
+        EnqueueCommand(new StartQueueCommand(
+            tracks,
+            startTrack,
+            session,
+            playlistId,
+            playlistName,
+            PauseEpoch: pauseEpoch,
+            PreservePrefixCount: preservePrefixCount));
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Reorders the active playback queue so <paramref name="priorityPrefix"/> comes first in display order
+    /// followed by the remaining queued tracks, then starts playback from <paramref name="startTrack"/>
+    /// without resetting <see cref="QueueSource"/>.
+    /// </summary>
+    public Task ReorderQueueAndPlayAsync(IReadOnlyList<TrackInfo> priorityPrefix, TrackInfo startTrack)
+    {
+        if (startTrack == null) return Task.CompletedTask;
+        ResetSealedFailedTrack();
+
+        int session;
+        int pauseEpoch;
+        lock (_playerDispatchLock)
+        {
+            _playIntent = true;
+            Interlocked.Increment(ref _queueReplaceSeq);
+            pauseEpoch = Volatile.Read(ref _pauseEpoch);
+            session = BeginNewSession();
+        }
+
+        EnqueueCommand(new ReorderQueueAndPlayCommand(priorityPrefix, startTrack, session, PauseEpoch: pauseEpoch));
         return Task.CompletedTask;
     }
 

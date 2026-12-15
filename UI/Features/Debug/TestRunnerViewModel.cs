@@ -181,7 +181,7 @@ public sealed partial class TestRunnerViewModel : ViewModelBase
         ToggleCategoryFilterCommand = new RelayCommand<TestCategory?>(cat => SelectedCategory = SelectedCategory == cat ? null : cat);
         SetStateFilterCommand = new RelayCommand<TestStateFilter>(filter => StateFilter = StateFilter == filter ? TestStateFilter.All : filter);
 
-        CancelCommand = new RelayCommand(() => _runCts?.Cancel(), () => IsRunning);
+        CancelCommand = new RelayCommand(CancelCurrentRun, () => IsRunning);
         ResetCommand = new RelayCommand(ResetAll);
 
         OpenConfigCommand = new RelayCommand(() =>
@@ -322,7 +322,8 @@ public sealed partial class TestRunnerViewModel : ViewModelBase
         _activeBatchTotal = tests.Count;
         _activeBatchCompleted = 0;
         _isBatchRunning = true;
-        _runCts = new CancellationTokenSource();
+        var runCts = new CancellationTokenSource();
+        Volatile.Write(ref _runCts, runCts);
 
         var header = $"\n── Running {tests.Count} items [{label}] ──";
         Log.Info(header);
@@ -333,7 +334,7 @@ public sealed partial class TestRunnerViewModel : ViewModelBase
             for (int i = 0; i < tests.Count; i++)
                 descriptors[i] = tests[i].Descriptor;
 
-            await _runner.RunBatchAsync(descriptors, _runCts.Token).ConfigureAwait(false);
+            await _runner.RunBatchAsync(descriptors, runCts.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -341,8 +342,8 @@ public sealed partial class TestRunnerViewModel : ViewModelBase
         }
         finally
         {
-            _runCts?.Dispose();
-            _runCts = null;
+            Interlocked.CompareExchange(ref _runCts, null, runCts);
+            runCts.Dispose();
 
             Dispatcher.UIThread.Post(() =>
             {
@@ -365,7 +366,8 @@ public sealed partial class TestRunnerViewModel : ViewModelBase
         if (item is null) return;
 
         SetIsRunningOnUI(true);
-        _runCts = new CancellationTokenSource();
+        var runCts = new CancellationTokenSource();
+        Volatile.Write(ref _runCts, runCts);
         _isBatchRunning = false;
         _activeBatchTotal = 1;
         _activeBatchCompleted = 0;
@@ -375,7 +377,7 @@ public sealed partial class TestRunnerViewModel : ViewModelBase
 
         try
         {
-            await _runner.RunAsync(item.Descriptor, _runCts.Token).ConfigureAwait(false);
+            await _runner.RunAsync(item.Descriptor, runCts.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -383,8 +385,8 @@ public sealed partial class TestRunnerViewModel : ViewModelBase
         }
         finally
         {
-            _runCts?.Dispose();
-            _runCts = null;
+            Interlocked.CompareExchange(ref _runCts, null, runCts);
+            runCts.Dispose();
 
             Dispatcher.UIThread.Post(() =>
             {
@@ -397,6 +399,14 @@ public sealed partial class TestRunnerViewModel : ViewModelBase
                 ApplyFilter();
             });
         }
+    }
+
+    private void CancelCurrentRun()
+    {
+        var cts = Volatile.Read(ref _runCts);
+        if (cts is null) return;
+        try { cts.Cancel(); }
+        catch (ObjectDisposedException) { }
     }
 
     private void SetIsRunningOnUI(bool value)
@@ -457,7 +467,7 @@ public sealed partial class TestRunnerViewModel : ViewModelBase
         }
         else
         {
-            Dispatcher.UIThread.Post(ProcessPendingUpdatesOnUi, DispatcherPriority.Background);
+            Dispatcher.UIThread.Post(_flushUiAction, DispatcherPriority.Background);
         }
     }
 
@@ -662,8 +672,12 @@ public sealed partial class TestRunnerViewModel : ViewModelBase
         if (disposing)
         {
             _uiFlushTimer.Dispose();
-            _runCts?.Cancel();
-            _runCts?.Dispose();
+            var runCts = Interlocked.Exchange(ref _runCts, null);
+            if (runCts is not null)
+            {
+                try { runCts.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
             _runner.TestStarting -= OnTestStarting;
             _runner.TestCompleted -= OnTestCompleted;
         }

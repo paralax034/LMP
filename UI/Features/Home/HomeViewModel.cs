@@ -99,8 +99,25 @@ public sealed partial class HomeViewModel : TrackListBaseViewModel
 
     #region Base Implementation
 
-    protected override void OnPlay(TrackInfo track) =>
+    public override bool CanReorderItems => false;
+
+    protected override void OnPlay(TrackInfo track)
+    {
+        if (_isDisposed) return;
+
+        var (tracks, preservePrefixCount) = BuildPlaybackQueueForClick(track);
+        if (tracks.Count > 0)
+        {
+            _ = PlayerControl.PlayPlaylistAsync(
+                string.Empty,
+                tracks,
+                startTrack: track,
+                preservePrefixCount: preservePrefixCount);
+            return;
+        }
+
         _ = PlayerControl.PlayTrackAsync(track);
+    }
 
     /// <inheritdoc />
     protected override void OnAccountChanged()

@@ -28,6 +28,10 @@ public sealed partial class AudioEngine
                             await HandleStartQueueAsync(start).ConfigureAwait(false);
                             break;
 
+                        case ReorderQueueAndPlayCommand reorder:
+                            await HandleReorderQueueAndPlayAsync(reorder).ConfigureAwait(false);
+                            break;
+
                         case PlayCurrentIndexCommand pci:
                             await PlayCurrentIndexAsync(pci.Session, startPlaying: pci.StartPlaying, pauseEpoch: pci.PauseEpoch).ConfigureAwait(false);
                             break;
@@ -141,7 +145,43 @@ public sealed partial class AudioEngine
                 cmd.PlaylistId,
                 cmd.PlaylistName);
 
-            if (ShuffleEnabled && _queue.Count > 1) ApplyShuffleInPlace(preserveCurrentAtStart: true);
+            if (ShuffleEnabled && _queue.Count > 1)
+            {
+                if (cmd.PreservePrefixCount > 0)
+                    ApplyShuffleTailInPlace(cmd.PreservePrefixCount);
+                else
+                    ApplyShuffleInPlace(preserveCurrentAtStart: true);
+            }
+
+            RecalculateQueuePurityLocked();
+            InvalidateQueueSnapshot();
+        }
+
+        RaiseOnUI(_raiseQueueChangedOnUIDelegate);
+        await PlayCurrentIndexAsync(cmd.Session, pauseEpoch: cmd.PauseEpoch).ConfigureAwait(false);
+    }
+
+    private async Task HandleReorderQueueAndPlayAsync(ReorderQueueAndPlayCommand cmd)
+    {
+        if (_session.IsStale(cmd.Session)) return;
+
+        Volatile.Write(ref _cacheRetryCount, 0);
+
+        lock (_queueLock)
+        {
+            if (_queue.Count == 0)
+            {
+                _queue.Add(cmd.StartTrack);
+                _currentIndex = 0;
+                _queueSource = TransitionOnPlayTrack(_queueSource, ref _queueSourceGeneration, wasInQueue: false);
+            }
+            else
+            {
+                int prefixCount = ReorderQueueWithPriorityPrefixLocked(cmd.PriorityPrefix, cmd.StartTrack);
+                if (ShuffleEnabled && _queue.Count > 1 && prefixCount > 0)
+                    ApplyShuffleTailInPlace(prefixCount);
+            }
+
             RecalculateQueuePurityLocked();
             InvalidateQueueSnapshot();
         }

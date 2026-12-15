@@ -1521,7 +1521,7 @@ public sealed class AudioWaveBorder : Decorator
             Thickness = thickness,
             CornerRadius = (float)CornerRadius.TopLeft,
             VolumeFactor = Math.Clamp(_globalPlayerControl?.VolumeOverdriveFactor ?? 1.0, 1.0, 1.60),
-            TrackId = (DataContext as LMP.UI.Features.Shared.TrackItemViewModel)?.Id,
+            TrackId = (DataContext as Features.Shared.TrackItemViewModel)?.Id,
             Color = color,
             Seed = _currentSeed,
             SeedChanged = preserveSeedFlag,

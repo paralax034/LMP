@@ -225,7 +225,7 @@ public abstract partial class ViewModelBase : ObservableObject, IDisposable, ISu
     /// </summary>
     protected virtual void Dispose(bool disposing)
     {
-        if (disposing)
+        if (disposing && _disposablesLock is not null && Disposables is not null)
         {
             lock (_disposablesLock)
             {

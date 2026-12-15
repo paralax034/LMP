@@ -314,7 +314,7 @@ public sealed partial class AudioEngine
             ApplyShuffleInPlace(preserveCurrentAtStart: true);
             RecalculateQueuePurityLocked();
         }
-        RaiseOnUI(_raiseQueueChangedOnUIDelegate);
+        RaiseOnUI(_raiseQueueShuffledOnUIDelegate);
     }
 
     internal void ClearQueue()
@@ -336,7 +336,9 @@ public sealed partial class AudioEngine
     /// Removes a track from the queue. A removed currently playing track is immediately replaced by the next one according to the "Next" rules:
     /// at the end of the queue — loops if RepeatMode.All or stops; if paused, the next track is loaded without starting playback.
     /// </summary>
-    public void RemoveFromQueue(TrackInfo track)
+    public void RemoveFromQueue(TrackInfo track) => _ = RemoveFromQueueCore(track);
+
+    private bool RemoveFromQueueCore(TrackInfo track)
     {
         bool removedCurrent;
         bool canMove = false;
@@ -344,16 +346,27 @@ public sealed partial class AudioEngine
         lock (_queueLock)
         {
             int removedIndex = FindTrackIndexById(_queue, track.Id);
-            if (removedIndex == -1) return;
+            if (removedIndex == -1) return false;
 
             removedCurrent = removedIndex == _currentIndex;
             _queue.RemoveAt(removedIndex);
             _currentIndex = ComputeIndexAfterRemove(removedIndex, _currentIndex);
-            if (removedCurrent) canMove = TryMoveNext(userInitiated: true);
+            if (removedCurrent)
+            {
+                canMove = TryMoveNext(userInitiated: true);
+                if (!canMove)
+                    _currentIndex = -1;
+            }
             RecalculateQueuePurityLocked();
             InvalidateQueueSnapshot();
         }
 
+        NotifyAfterQueueRemoval(removedCurrent, canMove);
+        return true;
+    }
+
+    private void NotifyAfterQueueRemoval(bool removedCurrent, bool canMove)
+    {
         RaiseOnUI(_raiseQueueChangedOnUIDelegate);
 
         if (!removedCurrent) return;
@@ -367,6 +380,105 @@ public sealed partial class AudioEngine
         {
             Stop();
         }
+    }
+
+    /// <summary>
+    /// Atomically removes a batch of tracks from the queue in a single O(N) pass under <see cref="_queueLock"/>,
+    /// emitting at most one UI notification and at most one playback transition if the active track was removed.
+    /// </summary>
+    public int RemoveRangeFromQueue(IReadOnlyList<TrackInfo> tracks)
+    {
+        if (tracks.Count == 0)
+            return 0;
+
+        if (tracks.Count == 1)
+        {
+            var single = tracks[0];
+            return single != null && RemoveFromQueueCore(single) ? 1 : 0;
+        }
+
+        int removedCount;
+        bool removedCurrent;
+        bool canMove = false;
+
+        lock (_queueLock)
+        {
+            (removedCount, removedCurrent) = RemoveRangeFromQueueCore(_queue, ref _currentIndex, tracks);
+            if (removedCount == 0)
+                return 0;
+
+            if (removedCurrent)
+            {
+                canMove = TryMoveNext(userInitiated: true);
+                if (!canMove)
+                    _currentIndex = -1;
+            }
+
+            RecalculateQueuePurityLocked();
+            InvalidateQueueSnapshot();
+        }
+
+        NotifyAfterQueueRemoval(removedCurrent, canMove);
+        return removedCount;
+    }
+
+    /// <summary>
+    /// Pure single-pass O(N) batch removal compaction preserving track order and aligning
+    /// <paramref name="currentIndex"/> so a subsequent <see cref="TryMoveNext"/> lands on the next surviving track.
+    /// </summary>
+    internal static (int RemovedCount, bool RemovedCurrent) RemoveRangeFromQueueCore(
+        List<TrackInfo> queue,
+        ref int currentIndex,
+        IReadOnlyList<TrackInfo> tracks)
+    {
+        if (queue.Count == 0 || tracks.Count == 0)
+            return (0, false);
+
+        var removeIds = new HashSet<string>(tracks.Count, StringComparer.Ordinal);
+        for (int i = 0; i < tracks.Count; i++)
+        {
+            var id = tracks[i]?.Id;
+            if (!string.IsNullOrEmpty(id))
+                removeIds.Add(id);
+        }
+
+        if (removeIds.Count == 0)
+            return (0, false);
+
+        int writeIdx = 0;
+        int removedCount = 0;
+        bool removedCurrent = false;
+        int newCurrentIndex = currentIndex;
+
+        for (int readIdx = 0; readIdx < queue.Count; readIdx++)
+        {
+            var item = queue[readIdx];
+            if (removeIds.Contains(item.Id))
+            {
+                removedCount++;
+                if (readIdx == currentIndex)
+                {
+                    removedCurrent = true;
+                    newCurrentIndex = writeIdx - 1;
+                }
+                else if (!removedCurrent && readIdx < currentIndex)
+                {
+                    newCurrentIndex--;
+                }
+            }
+            else
+            {
+                if (writeIdx != readIdx)
+                    queue[writeIdx] = item;
+                writeIdx++;
+            }
+        }
+
+        if (removedCount > 0)
+            queue.RemoveRange(writeIdx, queue.Count - writeIdx);
+
+        currentIndex = newCurrentIndex;
+        return (removedCount, removedCurrent);
     }
 
     internal void MoveQueueItem(int from, int to)
@@ -492,6 +604,37 @@ public sealed partial class AudioEngine
                 return i;
         }
         return -1;
+    }
+
+    /// <summary>
+    /// Builds a playback queue prioritizing <paramref name="visibleTracks"/> in their display order,
+    /// followed by remaining tracks from <paramref name="allTracks"/> without duplicates.
+    /// </summary>
+    internal static List<TrackInfo> BuildFilteredPriorityQueue(
+        IReadOnlyList<TrackInfo> visibleTracks,
+        IReadOnlyList<TrackInfo> allTracks,
+        out int prefixCount)
+    {
+        var result = new List<TrackInfo>(Math.Max(visibleTracks.Count, allTracks.Count));
+        var seen = new HashSet<string>(result.Capacity, StringComparer.Ordinal);
+
+        for (int i = 0; i < visibleTracks.Count; i++)
+        {
+            var track = visibleTracks[i];
+            if (track != null && !string.IsNullOrEmpty(track.Id) && seen.Add(track.Id))
+                result.Add(track);
+        }
+
+        prefixCount = result.Count;
+
+        for (int i = 0; i < allTracks.Count; i++)
+        {
+            var track = allTracks[i];
+            if (track != null && !string.IsNullOrEmpty(track.Id) && seen.Add(track.Id))
+                result.Add(track);
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -917,6 +1060,118 @@ public sealed partial class AudioEngine
         }
 
         InvalidateQueueSnapshot();
+    }
+
+    /// <summary>
+    /// Shuffles only the tail of <see cref="_queue"/> starting at <paramref name="tailStartIndex"/>,
+    /// keeping any preceding filtered prefix intact in display order.
+    /// </summary>
+    private void ApplyShuffleTailInPlace(int tailStartIndex)
+    {
+        if (tailStartIndex <= 0)
+        {
+            ApplyShuffleInPlace(preserveCurrentAtStart: true);
+            return;
+        }
+
+        if (ShuffleTailInPlace(_queue, ref _currentIndex, tailStartIndex))
+            InvalidateQueueSnapshot();
+    }
+
+    /// <summary>
+    /// Pure Fisher-Yates shuffle over the queue tail starting at <paramref name="tailStartIndex"/>,
+    /// preserving any preceding filtered prefix in display order.
+    /// </summary>
+    internal static bool ShuffleTailInPlace(
+        List<TrackInfo> queue,
+        ref int currentIndex,
+        int tailStartIndex,
+        Random? random = null)
+    {
+        int count = queue.Count;
+        if (tailStartIndex < 0 || tailStartIndex >= count - 1)
+            return false;
+
+        int shuffleStart = tailStartIndex;
+        if (currentIndex >= tailStartIndex && currentIndex < count)
+        {
+            if (currentIndex != tailStartIndex)
+                (queue[tailStartIndex], queue[currentIndex]) = (queue[currentIndex], queue[tailStartIndex]);
+            currentIndex = tailStartIndex;
+            shuffleStart = tailStartIndex + 1;
+        }
+
+        var rng = random ?? Random.Shared;
+        for (int n = count - 1; n > shuffleStart; n--)
+        {
+            int k = shuffleStart + rng.Next(n - shuffleStart + 1);
+            (queue[k], queue[n]) = (queue[n], queue[k]);
+        }
+
+        return true;
+    }
+
+    private int ReorderQueueWithPriorityPrefixLocked(IReadOnlyList<TrackInfo> priorityPrefix, TrackInfo startTrack) =>
+        ReorderWithPriorityPrefix(_queue, ref _currentIndex, priorityPrefix, startTrack);
+
+    /// <summary>
+    /// Pure reorder placing <paramref name="priorityPrefix"/> tracks present in <paramref name="queue"/> first
+    /// in display order followed by remaining queued tracks without duplicates, setting <paramref name="currentIndex"/>
+    /// to <paramref name="startTrack"/>.
+    /// </summary>
+    internal static int ReorderWithPriorityPrefix(
+        List<TrackInfo> queue,
+        ref int currentIndex,
+        IReadOnlyList<TrackInfo> priorityPrefix,
+        TrackInfo startTrack)
+    {
+        var remainingById = new Dictionary<string, TrackInfo>(queue.Count, StringComparer.Ordinal);
+        for (int i = 0; i < queue.Count; i++)
+        {
+            var t = queue[i];
+            remainingById.TryAdd(t.Id, t);
+        }
+
+        var reordered = new List<TrackInfo>(queue.Count);
+
+        for (int i = 0; i < priorityPrefix.Count; i++)
+        {
+            var candidate = priorityPrefix[i];
+            if (candidate != null
+                && !string.IsNullOrEmpty(candidate.Id)
+                && remainingById.Remove(candidate.Id, out var existingInQueue))
+            {
+                reordered.Add(string.Equals(candidate.Id, startTrack.Id, StringComparison.Ordinal)
+                    ? startTrack
+                    : existingInQueue);
+            }
+        }
+
+        int prefixCount = reordered.Count;
+
+        for (int i = 0; i < queue.Count; i++)
+        {
+            var existing = queue[i];
+            if (remainingById.Remove(existing.Id, out _))
+            {
+                reordered.Add(string.Equals(existing.Id, startTrack.Id, StringComparison.Ordinal)
+                    ? startTrack
+                    : existing);
+            }
+        }
+
+        queue.Clear();
+        queue.AddRange(reordered);
+
+        currentIndex = FindTrackIndexById(queue, startTrack.Id);
+        if (currentIndex < 0)
+        {
+            queue.Insert(0, startTrack);
+            currentIndex = 0;
+            prefixCount++;
+        }
+
+        return prefixCount;
     }
 
     private void InvalidateQueueSnapshot() => _queueSnapshot = null;
