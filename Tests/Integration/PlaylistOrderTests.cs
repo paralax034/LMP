@@ -101,7 +101,7 @@ public static class PlaylistOrderTests
         Group = TestGroups.Playlists, Order = 4, RequiresNetwork = false, TimeoutSeconds = 15)]
     public static async Task TestLikedTracksMonotonicOrderingAsync(IServiceProvider services)
     {
-        LMP.Tests.Unit.DataSmokeTests.RequireIsolatedDatabase();
+        Unit.DataSmokeTests.RequireIsolatedDatabase();
 
         var playlistService = services.GetRequiredService<PlaylistService>();
 
@@ -144,7 +144,7 @@ public static class PlaylistOrderTests
         Group = TestGroups.Playlists, Order = 5, RequiresNetwork = false, TimeoutSeconds = 15)]
     public static async Task TestPlaylistCrudOrderAndCompactionAsync(IServiceProvider services)
     {
-        LMP.Tests.Unit.DataSmokeTests.RequireIsolatedDatabase();
+        Unit.DataSmokeTests.RequireIsolatedDatabase();
 
         var playlistService = services.GetRequiredService<PlaylistService>();
 
@@ -194,7 +194,7 @@ public static class PlaylistOrderTests
         Group = TestGroups.Playlists, Order = 7, RequiresNetwork = false, TimeoutSeconds = 15)]
     public static async Task TestSmartOutboxCoalescingAndSetVideoIdPreservationAsync(IServiceProvider services)
     {
-        LMP.Tests.Unit.DataSmokeTests.RequireIsolatedDatabase();
+        Unit.DataSmokeTests.RequireIsolatedDatabase();
 
         var playlistRepo = services.GetRequiredService<IPlaylistRepository>();
         var trackRepo = services.GetRequiredService<ITrackRepository>();

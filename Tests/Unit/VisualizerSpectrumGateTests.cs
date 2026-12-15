@@ -358,21 +358,21 @@ public static class VisualizerSpectrumGateTests
     [TestMethod(TestCategory.Unit, "WaveBorder Left-to-Right Flow, Heavy-Bass Headroom, Zero-Pop Exit & SkSL Shaders (0 Alloc)", Group = TestGroups.Audio, Order = 18)]
     public static Task TestWaveBorderLeftToRightFlowAndBackdropShadersAsync()
     {
-        var packets = new LMP.UI.Controls.AudioWaveBorder.WavePacket[LMP.UI.Controls.AudioWaveBorder.MaxWavePackets];
-        float[] disp = new float[LMP.UI.Controls.AudioWaveBorder.RailSamples];
-        float[] prevDisp = new float[LMP.UI.Controls.AudioWaveBorder.RailSamples];
+        var packets = new LMP.UI.Controls.AudioWaveBorder.WavePacket[UI.Controls.AudioWaveBorder.MaxWavePackets];
+        float[] disp = new float[UI.Controls.AudioWaveBorder.RailSamples];
+        float[] prevDisp = new float[UI.Controls.AudioWaveBorder.RailSamples];
 
         // 1. Immediate visibility near left edge within 0..80 ms audiovisual binding window (no off-screen blind zone)
-        LMP.UI.Controls.AudioWaveBorder.SpawnPacket(
+        UI.Controls.AudioWaveBorder.SpawnPacket(
             packets,
-            LMP.UI.Controls.AudioWaveBorder.WavePacketKind.KickBullet,
+            UI.Controls.AudioWaveBorder.WavePacketKind.KickBullet,
             amplitude: 2.4f,
             centroid: 0.35f,
             speedMult: 1.0);
 
-        LMP.UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
-        LMP.UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0); // ~33 ms
-        LMP.UI.Controls.AudioWaveBorder.EvaluateRailDisplacement(packets, disp, vocalAmp: 0f, harmAmp: 0f, vocalPhase: 0f, centroid: 0.35f);
+        UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
+        UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0); // ~33 ms
+        UI.Controls.AudioWaveBorder.EvaluateRailDisplacement(packets, disp, vocalAmp: 0f, harmAmp: 0f, vocalPhase: 0f, centroid: 0.35f);
 
         float leftEdgePeak = 0f;
         for (int i = 1; i <= 14; i++)
@@ -403,8 +403,8 @@ public static class VisualizerSpectrumGateTests
         Array.Copy(disp, prevDisp, disp.Length);
         for (int f = 1; f <= 260; f++)
         {
-            bool stillActive = LMP.UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
-            LMP.UI.Controls.AudioWaveBorder.EvaluateRailDisplacement(packets, disp, vocalAmp: 0f, harmAmp: 0f, vocalPhase: 0f, centroid: 0.35f);
+            bool stillActive = UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
+            UI.Controls.AudioWaveBorder.EvaluateRailDisplacement(packets, disp, vocalAmp: 0f, harmAmp: 0f, vocalPhase: 0f, centroid: 0.35f);
 
             float frameJump = 0f;
             for (int i = 0; i < disp.Length; i++)
@@ -428,33 +428,33 @@ public static class VisualizerSpectrumGateTests
             com1 > 0f && com2 > com1 + 4f && com3 > com2 + 4f,
             $"Wave center-of-mass must strictly travel left-to-right: t1={com1:F2}, t2={com2:F2}, t3={com3:F2}");
         TestAssert.True(
-            globalMax < LMP.UI.Controls.AudioWaveBorder.MaxSafeDisplacement,
-            $"Displacement must stay smoothly below tanh ceiling {LMP.UI.Controls.AudioWaveBorder.MaxSafeDisplacement:F2}, got {globalMax:F3}");
+            globalMax < UI.Controls.AudioWaveBorder.MaxSafeDisplacement,
+            $"Displacement must stay smoothly below tanh ceiling {UI.Controls.AudioWaveBorder.MaxSafeDisplacement:F2}, got {globalMax:F3}");
         TestAssert.True(
             !wasActive && deactivationJump < 0.02f,
             $"Packet must fade completely to zero before deactivation (no abrupt snap), jump={deactivationJump:F4}");
 
         // 3. Heavy-bass stress (12 dense Kick/Bass packets): never peg flat at max, real crests & valleys preserved, never evicts mid-rail packets
         Array.Clear(packets);
-        LMP.UI.Controls.AudioWaveBorder.SpawnPacket(packets, LMP.UI.Controls.AudioWaveBorder.WavePacketKind.KickBullet, 2.4f, 0.3f, 1.0);
+        UI.Controls.AudioWaveBorder.SpawnPacket(packets, UI.Controls.AudioWaveBorder.WavePacketKind.KickBullet, 2.4f, 0.3f, 1.0);
         for (int f = 0; f < 45; f++) // move packet[0] to mid-rail (~0.42)
-            LMP.UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
+            UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
         float trackedMidPos = packets[0].Position;
 
-        for (int k = 0; k < LMP.UI.Controls.AudioWaveBorder.MaxWavePackets + 8; k++)
+        for (int k = 0; k < UI.Controls.AudioWaveBorder.MaxWavePackets + 8; k++)
         {
             var kind = (k & 1) == 0
-                ? LMP.UI.Controls.AudioWaveBorder.WavePacketKind.KickBullet
-                : LMP.UI.Controls.AudioWaveBorder.WavePacketKind.BassSwell;
-            LMP.UI.Controls.AudioWaveBorder.SpawnPacket(packets, kind, 2.5f, 0.25f, 1.0);
-            LMP.UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
+                ? UI.Controls.AudioWaveBorder.WavePacketKind.KickBullet
+                : UI.Controls.AudioWaveBorder.WavePacketKind.BassSwell;
+            UI.Controls.AudioWaveBorder.SpawnPacket(packets, kind, 2.5f, 0.25f, 1.0);
+            UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
         }
 
         TestAssert.True(
             packets[0].IsActive && packets[0].Position > trackedMidPos,
             $"Saturating the packet pool must NEVER evict an active mid-rail wave: active={packets[0].IsActive}, pos={packets[0].Position:F3}");
 
-        LMP.UI.Controls.AudioWaveBorder.EvaluateRailDisplacement(packets, disp, vocalAmp: 0.2f, harmAmp: 0.2f, vocalPhase: 0.8f, centroid: 0.3f);
+        UI.Controls.AudioWaveBorder.EvaluateRailDisplacement(packets, disp, vocalAmp: 0.2f, harmAmp: 0.2f, vocalPhase: 0.8f, centroid: 0.3f);
         float heavyMax = float.MinValue;
         float heavyMin = float.MaxValue;
         for (int i = 6; i < disp.Length - 6; i++)
@@ -464,15 +464,15 @@ public static class VisualizerSpectrumGateTests
         }
 
         TestAssert.True(
-            heavyMax < LMP.UI.Controls.AudioWaveBorder.MaxSafeDisplacement && (heavyMax - heavyMin) > 0.80f && heavyMin < 0.40f,
+            heavyMax < UI.Controls.AudioWaveBorder.MaxSafeDisplacement && (heavyMax - heavyMin) > 0.80f && heavyMin < 0.40f,
             $"Heavy-bass rail must oscillate dynamically without pegging flat at ceiling: min={heavyMin:F3}, max={heavyMax:F3}");
 
         // 4. Physical dispersion: HighNeedle overtakes BassSwell spawned simultaneously
         Array.Clear(packets);
-        LMP.UI.Controls.AudioWaveBorder.SpawnPacket(packets, LMP.UI.Controls.AudioWaveBorder.WavePacketKind.BassSwell, 1.8f, 0.3f, 1.0);
-        LMP.UI.Controls.AudioWaveBorder.SpawnPacket(packets, LMP.UI.Controls.AudioWaveBorder.WavePacketKind.HighNeedle, 1.5f, 0.8f, 1.0);
+        UI.Controls.AudioWaveBorder.SpawnPacket(packets, UI.Controls.AudioWaveBorder.WavePacketKind.BassSwell, 1.8f, 0.3f, 1.0);
+        UI.Controls.AudioWaveBorder.SpawnPacket(packets, UI.Controls.AudioWaveBorder.WavePacketKind.HighNeedle, 1.5f, 0.8f, 1.0);
         for (int f = 0; f < 30; f++)
-            LMP.UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
+            UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
         TestAssert.True(
             packets[1].Position > packets[0].Position + 0.15f,
             $"HighNeedle must overtake BassSwell via dispersion: high={packets[1].Position:F3}, bass={packets[0].Position:F3}");
@@ -480,25 +480,25 @@ public static class VisualizerSpectrumGateTests
         // 5. Zero-alloc hot-path verification
         TestAssert.ZeroAlloc(() =>
         {
-            LMP.UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
-            LMP.UI.Controls.AudioWaveBorder.EvaluateRailDisplacement(packets, disp, vocalAmp: 0.4f, harmAmp: 0.3f, vocalPhase: 1.2f, centroid: 0.55f);
+            UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
+            UI.Controls.AudioWaveBorder.EvaluateRailDisplacement(packets, disp, vocalAmp: 0.4f, harmAmp: 0.3f, vocalPhase: 1.2f, centroid: 0.55f);
         }, warmup: 20, iterations: 500, context: "AudioWaveBorder.StepPackets + EvaluateRailDisplacement");
 
         // 6. AmbientBackdrop FluidWave: full-width travel (never dies mid-screen), zero mid-screen eviction, smooth exit to 0
-        var fluidSlots = new LMP.UI.Controls.AmbientBackdrop.WaveSlot[LMP.UI.Controls.AmbientBackdrop.MaxFluidWavePackets];
-        LMP.UI.Controls.AmbientBackdrop.SpawnFluidPacketCore(fluidSlots, halfWidth: 0.21f, speed: 0.55f, amplitude: 0.85f, tint: -0.7f);
+        var fluidSlots = new LMP.UI.Controls.AmbientBackdrop.WaveSlot[UI.Controls.AmbientBackdrop.MaxFluidWavePackets];
+        UI.Controls.AmbientBackdrop.SpawnFluidPacketCore(fluidSlots, halfWidth: 0.21f, speed: 0.55f, amplitude: 0.85f, tint: -0.7f);
         for (int f = 0; f < 60; f++) // ~1.0 s -> should be around Position ~0.56 with strong amplitude
-            LMP.UI.Controls.AmbientBackdrop.StepFluidPacketsCore(fluidSlots, 1f / 60f, isPlaying: true);
+            UI.Controls.AmbientBackdrop.StepFluidPacketsCore(fluidSlots, 1f / 60f, isPlaying: true);
 
         float midScreenPos = fluidSlots[0].Position;
-        float midScreenAmp = LMP.UI.Controls.AmbientBackdrop.ComputeFluidEffectiveAmplitude(in fluidSlots[0]);
+        float midScreenAmp = UI.Controls.AmbientBackdrop.ComputeFluidEffectiveAmplitude(in fluidSlots[0]);
         TestAssert.True(
             fluidSlots[0].IsActive && midScreenPos > 0.45f && midScreenAmp > 0.50f,
             $"FluidWave packet must stay alive & strong across mid-screen: active={fluidSlots[0].IsActive}, pos={midScreenPos:F3}, amp={midScreenAmp:F3}");
 
         // Saturate all 12 slots + overflow: mid-screen wave must NEVER be evicted
-        for (int s = 0; s < LMP.UI.Controls.AmbientBackdrop.MaxFluidWavePackets + 8; s++)
-            LMP.UI.Controls.AmbientBackdrop.SpawnFluidPacketCore(fluidSlots, halfWidth: 0.16f, speed: 0.65f, amplitude: 0.75f, tint: 0.3f);
+        for (int s = 0; s < UI.Controls.AmbientBackdrop.MaxFluidWavePackets + 8; s++)
+            UI.Controls.AmbientBackdrop.SpawnFluidPacketCore(fluidSlots, halfWidth: 0.16f, speed: 0.65f, amplitude: 0.75f, tint: 0.3f);
         TestAssert.True(
             fluidSlots[0].IsActive && MathF.Abs(fluidSlots[0].Position - midScreenPos) < 0.001f,
             "FluidWave pool saturation must NEVER overwrite a visible mid-screen wave");
@@ -507,8 +507,8 @@ public static class VisualizerSpectrumGateTests
         float lastAmpBeforeExit = midScreenAmp;
         for (int f = 0; f < 180 && fluidSlots[0].IsActive; f++)
         {
-            lastAmpBeforeExit = LMP.UI.Controls.AmbientBackdrop.ComputeFluidEffectiveAmplitude(in fluidSlots[0]);
-            LMP.UI.Controls.AmbientBackdrop.StepFluidPacketsCore(fluidSlots, 1f / 60f, isPlaying: true);
+            lastAmpBeforeExit = UI.Controls.AmbientBackdrop.ComputeFluidEffectiveAmplitude(in fluidSlots[0]);
+            UI.Controls.AmbientBackdrop.StepFluidPacketsCore(fluidSlots, 1f / 60f, isPlaying: true);
         }
         TestAssert.True(
             !fluidSlots[0].IsActive && lastAmpBeforeExit < 0.02f,
@@ -516,32 +516,32 @@ public static class VisualizerSpectrumGateTests
 
         // 7. Both AmbientBackdrop GPU SkSL shaders must compile cleanly
         TestAssert.True(
-            LMP.UI.Controls.AmbientBackdrop.IsFluidWaveShaderCompiled,
+            UI.Controls.AmbientBackdrop.IsFluidWaveShaderCompiled,
             "AmbientBackdrop FluidWave GPU SkSL shader failed to compile");
         TestAssert.True(
-            LMP.UI.Controls.AmbientBackdrop.IsAuroraShaderCompiled,
+            UI.Controls.AmbientBackdrop.IsAuroraShaderCompiled,
             "AmbientBackdrop Aurora GPU SkSL shader failed to compile");
 
         // 8. Backdrop reactivity calibration (0% steady, 60% balanced raised floor / tamed peak, 100% wide range) & smooth pause fade
-        double steadyQuiet = LMP.UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
+        double steadyQuiet = UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
             playingBlend: 1.0, macroEnergy: 0.12, kickPos: 0.0, vocalAura: 0.05, dropBloom: 0.0, reactivity: 0.0);
-        double steadyDrop = LMP.UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
+        double steadyDrop = UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
             playingBlend: 1.0, macroEnergy: 1.15, kickPos: 0.90, vocalAura: 0.40, dropBloom: 0.80, reactivity: 0.0);
         TestAssert.True(
             Math.Abs(steadyDrop - steadyQuiet) < 0.001,
             $"0% reactivity must keep steady brightness: quiet={steadyQuiet:F3}, drop={steadyDrop:F3}");
 
-        double quietEnergy = LMP.UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
+        double quietEnergy = UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
             playingBlend: 1.0, macroEnergy: 0.12, kickPos: 0.0, vocalAura: 0.05, dropBloom: 0.0, reactivity: 0.60);
-        double dropEnergy = LMP.UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
+        double dropEnergy = UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
             playingBlend: 1.0, macroEnergy: 1.15, kickPos: 0.90, vocalAura: 0.40, dropBloom: 0.80, reactivity: 0.60);
         TestAssert.True(
             quietEnergy >= 0.52 && dropEnergy <= 0.88 && dropEnergy > quietEnergy * 1.35,
             $"Default 60% reactivity must maintain visible floor and tamed peak: quiet={quietEnergy:F3}, drop={dropEnergy:F3}");
 
-        double fullQuiet = LMP.UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
+        double fullQuiet = UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
             playingBlend: 1.0, macroEnergy: 0.12, kickPos: 0.0, vocalAura: 0.05, dropBloom: 0.0, reactivity: 1.0);
-        double fullDrop = LMP.UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
+        double fullDrop = UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
             playingBlend: 1.0, macroEnergy: 1.15, kickPos: 0.90, vocalAura: 0.40, dropBloom: 0.80, reactivity: 1.0);
         TestAssert.True(
             fullDrop > fullQuiet * 1.75,
@@ -551,7 +551,7 @@ public static class VisualizerSpectrumGateTests
         for (int step = 1; step <= 20; step++)
         {
             double blend = 1.0 - (step / 20.0);
-            double curE = LMP.UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
+            double curE = UI.Controls.AmbientBackdrop.ComputeDynamicEnergy(
                 playingBlend: blend, macroEnergy: 0.12 * blend, kickPos: 0.0, vocalAura: 0.05 * blend, dropBloom: 0.0, reactivity: 0.60);
             double delta = Math.Abs(curE - prevE);
             TestAssert.True(delta < 0.04, $"Discontinuous brightness pop detected during pause fade: delta={delta:F4}");
@@ -773,35 +773,35 @@ public static class VisualizerSpectrumGateTests
     [TestMethod(TestCategory.Unit, "WaveBorder Dense Chorus Entry Coalescing & Headroom", Group = TestGroups.Audio, Order = 22)]
     public static Task TestWaveBorderDenseChorusCoalescingAndHeadroomAsync()
     {
-        var packets = new LMP.UI.Controls.AudioWaveBorder.WavePacket[LMP.UI.Controls.AudioWaveBorder.MaxWavePackets];
-        float[] disp = new float[LMP.UI.Controls.AudioWaveBorder.RailSamples];
+        var packets = new LMP.UI.Controls.AudioWaveBorder.WavePacket[UI.Controls.AudioWaveBorder.MaxWavePackets];
+        float[] disp = new float[UI.Controls.AudioWaveBorder.RailSamples];
 
         // Fill 23 slots with mid-rail waves (Position > 0.25)
         for (int i = 0; i < packets.Length - 1; i++)
         {
             var kind = (LMP.UI.Controls.AudioWaveBorder.WavePacketKind)(i % 4);
-            LMP.UI.Controls.AudioWaveBorder.SpawnPacket(packets, kind, amplitude: 1.5f, centroid: 0.45f, speedMult: 1.0);
+            UI.Controls.AudioWaveBorder.SpawnPacket(packets, kind, amplitude: 1.5f, centroid: 0.45f, speedMult: 1.0);
             for (int step = 0; step < 3; step++)
-                LMP.UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
+                UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
         }
 
         // Fill the last slot with a fresh kick and advance by exactly one kick cooldown (160 ms)
         int entrySlot = packets.Length - 1;
-        LMP.UI.Controls.AudioWaveBorder.SpawnPacket(packets, LMP.UI.Controls.AudioWaveBorder.WavePacketKind.KickBullet, amplitude: 1.4f, centroid: 0.35f, speedMult: 1.0);
+        UI.Controls.AudioWaveBorder.SpawnPacket(packets, UI.Controls.AudioWaveBorder.WavePacketKind.KickBullet, amplitude: 1.4f, centroid: 0.35f, speedMult: 1.0);
         for (int f = 0; f < 10; f++) // ~166 ms
-            LMP.UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
+            UI.Controls.AudioWaveBorder.StepPackets(packets, dt: 1.0 / 60.0, speedMult: 1.0);
 
         float ampBeforeMerge = packets[entrySlot].Amplitude;
         TestAssert.True(packets[entrySlot].IsActive && packets[entrySlot].Position < 0.16f,
             $"Fresh kick after 166 ms must remain inside left-edge merge window (<0.16), got pos={packets[entrySlot].Position:F3}");
 
         // Next kick arrives while pool is full: must coalesce into entrySlot instead of silently dropping
-        LMP.UI.Controls.AudioWaveBorder.SpawnPacket(packets, LMP.UI.Controls.AudioWaveBorder.WavePacketKind.KickBullet, amplitude: 2.0f, centroid: 0.35f, speedMult: 1.0);
+        UI.Controls.AudioWaveBorder.SpawnPacket(packets, UI.Controls.AudioWaveBorder.WavePacketKind.KickBullet, amplitude: 2.0f, centroid: 0.35f, speedMult: 1.0);
         TestAssert.True(
             packets[entrySlot].Amplitude > ampBeforeMerge,
             $"Saturated pool must coalesce fresh kick into entry slot: before={ampBeforeMerge:F3}, after={packets[entrySlot].Amplitude:F3}");
 
-        LMP.UI.Controls.AudioWaveBorder.EvaluateRailDisplacement(packets, disp, vocalAmp: 0.2f, harmAmp: 0.15f, vocalPhase: 0.5f, centroid: 0.45f);
+        UI.Controls.AudioWaveBorder.EvaluateRailDisplacement(packets, disp, vocalAmp: 0.2f, harmAmp: 0.15f, vocalPhase: 0.5f, centroid: 0.45f);
         float maxD = float.MinValue;
         float minD = float.MaxValue;
         for (int i = 4; i < disp.Length - 4; i++)
@@ -811,7 +811,7 @@ public static class VisualizerSpectrumGateTests
         }
 
         TestAssert.True(
-            maxD < LMP.UI.Controls.AudioWaveBorder.MaxSafeDisplacement && (maxD - minD) > 1.20f,
+            maxD < UI.Controls.AudioWaveBorder.MaxSafeDisplacement && (maxD - minD) > 1.20f,
             $"Dense chorus rail must keep strong visible excursion without clipping: min={minD:F3}, max={maxD:F3}");
 
         return Task.CompletedTask;

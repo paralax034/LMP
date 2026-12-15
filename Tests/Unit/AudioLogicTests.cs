@@ -672,16 +672,16 @@ public static class AudioLogicTests
     }
 
     // Private members of AudioPlayer without reflection: signatures are bound on first call, compatible with AOT.
-    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "_state")]
+    [System.Runtime.CompilerServices.UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_state")]
     private static extern ref PlayerState PlayerStateField(AudioPlayer player);
 
-    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Method, Name = "StartPositionTimerDelayed")]
+    [System.Runtime.CompilerServices.UnsafeAccessor(UnsafeAccessorKind.Method, Name = "StartPositionTimerDelayed")]
     private static extern void StartPositionTimerDelayed(AudioPlayer player);
 
-    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "_bufferTimer")]
+    [System.Runtime.CompilerServices.UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_bufferTimer")]
     private static extern ref Timer? BufferTimerField(AudioPlayer player);
 
-    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "_positionTimer")]
+    [System.Runtime.CompilerServices.UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_positionTimer")]
     private static extern ref Timer? PositionTimerField(AudioPlayer player);
 
     /// <summary>Verifies parser ResyncOccurred propagation, premature-EOF filtering without resync, Seek state transitions/timers in Paused state, PlayAsync cancellation, and OpusDecoder safe dispose.</summary>

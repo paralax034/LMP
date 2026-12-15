@@ -363,7 +363,7 @@ public partial class PlayerBarView : UserControl
     private bool IsWindowVisibleForAnimation()
     {
         if (_isSuspended) return false;
-        return Controls.PersistentPageHost.CanAnimateVisual(this, _topLevel);
+        return PersistentPageHost.CanAnimateVisual(this, _topLevel);
     }
 
     private void EnsureRafRunning()

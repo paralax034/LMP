@@ -855,7 +855,7 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
         }
 
         BufferProgressPercent = 100;
-        BufferedRanges = Core.Audio.AudioConstants.FullBufferedRanges;
+        BufferedRanges = AudioConstants.FullBufferedRanges;
         IsFullyBuffered = true;
         OnPropertyChanged(nameof(UseSegmentedBuffer));
     }
@@ -1352,7 +1352,7 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
     }
 
     private static string FormatTime(TimeSpan time) =>
-        LMP.Core.Helpers.DurationFormatter.FormatShort(time);
+        DurationFormatter.FormatShort(time);
 
     #endregion
 
@@ -1577,11 +1577,11 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
         const string titleKey = "Error_StreamUnavailable_Title";
 
         string messageKey = exception is not null
-            ? LMP.UI.Services.PlaybackErrorMappingHelper.GetMessageKey(exception, fallbackKey: "Error_Stream_Generic")
+            ? PlaybackErrorMappingHelper.GetMessageKey(exception, fallbackKey: "Error_Stream_Generic")
             : "Error_Stream_Generic";
 
         string? recommendationKey = exception is not null
-            ? LMP.UI.Services.PlaybackErrorMappingHelper.GetRecommendationKey(exception, _youtube.AuthService.IsAuthenticated)
+            ? PlaybackErrorMappingHelper.GetRecommendationKey(exception, _youtube.AuthService.IsAuthenticated)
             : null;
 
         if (recommendationKey == null)

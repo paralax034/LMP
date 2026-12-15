@@ -177,7 +177,7 @@ public sealed class BufferedProgressBar : Control
 
     private void OnTopLevelPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
-        if (e.Property == Window.WindowStateProperty || e.Property == Visual.IsVisibleProperty)
+        if (e.Property == Window.WindowStateProperty || e.Property == IsVisibleProperty)
             HandleResumeIfInterpolating();
     }
 

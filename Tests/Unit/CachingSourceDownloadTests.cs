@@ -25,16 +25,16 @@ public static class CachingSourceDownloadTests
         Task never = new TaskCompletionSource().Task;
 
         // 1. An available slot is granted immediately
-        var acquired = await CachingStreamSource
-            .WaitForSlotOrPromotionAsync(slots, 1_000, never, CancellationToken.None)
+        var acquired = await
+            WaitForSlotOrPromotionAsync(slots, 1_000, never, CancellationToken.None)
             .ConfigureAwait(false);
         TestAssert.Equal(SlotWaitOutcome.Acquired, acquired);
 
         // 2. The only slot is occupied: priority boost completes the wait well before the timeout
         var promotion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         long start = Stopwatch.GetTimestamp();
-        Task<SlotWaitOutcome> queued = CachingStreamSource
-            .WaitForSlotOrPromotionAsync(slots, 30_000, promotion.Task, CancellationToken.None);
+        Task<SlotWaitOutcome> queued =
+            WaitForSlotOrPromotionAsync(slots, 30_000, promotion.Task, CancellationToken.None);
         TestAssert.False(queued.IsCompleted, "Waiter must queue while the only slot is held");
 
         promotion.TrySetResult();
@@ -51,15 +51,15 @@ public static class CachingSourceDownloadTests
 
         // 4. Without priority boost, an occupied slot results in TimedOut
         await slots.WaitAsync().ConfigureAwait(false);
-        var timedOut = await CachingStreamSource
-            .WaitForSlotOrPromotionAsync(slots, 50, never, CancellationToken.None)
+        var timedOut = await
+            WaitForSlotOrPromotionAsync(slots, 50, never, CancellationToken.None)
             .ConfigureAwait(false);
         TestAssert.Equal(SlotWaitOutcome.TimedOut, timedOut);
 
         // 5. Cancellation completes the wait cleanly
         using var cts = new CancellationTokenSource();
-        Task<SlotWaitOutcome> canceled = CachingStreamSource
-            .WaitForSlotOrPromotionAsync(slots, 30_000, never, cts.Token);
+        Task<SlotWaitOutcome> canceled =
+            WaitForSlotOrPromotionAsync(slots, 30_000, never, cts.Token);
         cts.Cancel();
         TestAssert.Equal(SlotWaitOutcome.Cancelled, await canceled.ConfigureAwait(false));
         slots.Release();
@@ -88,7 +88,7 @@ public static class CachingSourceDownloadTests
         TestAssert.Equal(8_192L, freeEnd);
 
         // 3. Disk covers [0, 100 000), but the window is restricted to the gap [1000, 8192)
-        TestAssert.True(CachingStreamSource.TryComputeDiskLoadWindow(
+        TestAssert.True(TryComputeDiskLoadWindow(
             1_500, desiredLength, alignment, 0, 100_000, freeStart, freeEnd,
             out long loadStart, out int loadLength), "Window must contain the miss position");
         TestAssert.Equal(1_000L, loadStart);
@@ -99,7 +99,7 @@ public static class CachingSourceDownloadTests
         TestAssert.True(TryAddBlock(cache, loadStart, loadLength), "Window computed from the free gap must be committed to RAM");
 
         // 5. No neighbors: align down and truncate at the end of the disk range
-        TestAssert.True(CachingStreamSource.TryComputeDiskLoadWindow(
+        TestAssert.True(TryComputeDiskLoadWindow(
             5_000, desiredLength, alignment, 4_096, 6_000, 0, long.MaxValue,
             out long tailStart, out int tailLength), "Tail window must contain the miss position");
         TestAssert.Equal(4_096L, tailStart);
@@ -165,8 +165,8 @@ public static class CachingSourceDownloadTests
         using (var idleCts = new CancellationTokenSource())
         {
             long start = Stopwatch.GetTimestamp();
-            int read = await CachingStreamSource
-                .ReadStreamFullyAsync(stalled, buffer, idleCts, idleTimeoutMs: 300)
+            int read = await
+                ReadStreamFullyAsync(stalled, buffer, idleCts, idleTimeoutMs: 300)
                 .ConfigureAwait(false);
             TimeSpan elapsed = Stopwatch.GetElapsedTime(start);
 
@@ -179,8 +179,8 @@ public static class CachingSourceDownloadTests
         using (var slow = new ScriptedBodyStream(chunkSize: 1_024, chunksBeforeStall: int.MaxValue, chunkDelayMs: 150))
         using (var idleCts = new CancellationTokenSource())
         {
-            int read = await CachingStreamSource
-                .ReadStreamFullyAsync(slow, buffer, idleCts, idleTimeoutMs: 600)
+            int read = await
+                ReadStreamFullyAsync(slow, buffer, idleCts, idleTimeoutMs: 600)
                 .ConfigureAwait(false);
 
             TestAssert.Equal(buffer.Length, read);
@@ -205,11 +205,11 @@ public static class CachingSourceDownloadTests
         AddBlock(cache, 6_000, 500);
         RamRangeBlock[] ram = cache.GetRangesSnapshot();
 
-        int count = CachingStreamSource.MergeBufferedRanges(disk, ram, contentLength, []);
+        int count = MergeBufferedRanges(disk, ram, contentLength, []);
         TestAssert.Equal(4, count);
 
         var merged = new (double Start, double End)[count];
-        TestAssert.Equal(4, CachingStreamSource.MergeBufferedRanges(disk, ram, contentLength, merged));
+        TestAssert.Equal(4, MergeBufferedRanges(disk, ram, contentLength, merged));
         TestAssert.Equal((0.0, 0.15), merged[0]);
         TestAssert.Equal((0.3, 0.45), merged[1]);
         TestAssert.Equal((0.6, 0.65), merged[2]);
@@ -217,8 +217,8 @@ public static class CachingSourceDownloadTests
 
         TestAssert.ZeroAlloc(() =>
         {
-            if (CachingStreamSource.MergeBufferedRanges(disk, ram, contentLength, default) != 4
-                || CachingStreamSource.MergeBufferedRanges(disk, ram, contentLength, merged) != 4)
+            if (MergeBufferedRanges(disk, ram, contentLength, default) != 4
+                || MergeBufferedRanges(disk, ram, contentLength, merged) != 4)
                 TestAssert.Fail("MergeBufferedRanges must return the same segment count on every pass");
         }, warmup: 10, iterations: 5_000, context: "MergeBufferedRanges");
 
@@ -228,13 +228,13 @@ public static class CachingSourceDownloadTests
         const long requested = 1_090_059;
         const long planStart = requested - requested % alignment;
 
-        int span = CachingStreamSource.ComputeCriticalSpan(requested, minimumLength, planStart, 3_657_225);
+        int span = ComputeCriticalSpan(requested, minimumLength, planStart, 3_657_225);
         TestAssert.Equal(57_867, span);
         TestAssert.Equal(requested + minimumLength, planStart + span);
-        TestAssert.Equal(minimumLength, CachingStreamSource.ComputeCriticalSpan(planStart, minimumLength, planStart, 3_657_225));
-        TestAssert.Equal(minimumLength, CachingStreamSource.ComputeCriticalSpan(requested, minimumLength, planStart + 3 * alignment, 3_657_225));
-        TestAssert.Equal(18_656, CachingStreamSource.ComputeCriticalSpan(requested, minimumLength, planStart, 1_100_000));
-        TestAssert.Equal(0, CachingStreamSource.ComputeCriticalSpan(requested, minimumLength, 1_100_000, 1_100_000));
+        TestAssert.Equal(minimumLength, ComputeCriticalSpan(planStart, minimumLength, planStart, 3_657_225));
+        TestAssert.Equal(minimumLength, ComputeCriticalSpan(requested, minimumLength, planStart + 3 * alignment, 3_657_225));
+        TestAssert.Equal(18_656, ComputeCriticalSpan(requested, minimumLength, planStart, 1_100_000));
+        TestAssert.Equal(0, ComputeCriticalSpan(requested, minimumLength, 1_100_000, 1_100_000));
 
         // 3. Coverage probe offset lookup across RAM and disk entries
         const int probeAlignment = 65_536;
@@ -271,7 +271,7 @@ public static class CachingSourceDownloadTests
 
         _ = tempCache.Manager.CreateOrUpdate(
             cacheKey, trackId, "https://rr1---sn-test.googlevideo.com/videoplayback?itag=251&c=WEB_REMIX",
-            contentLength, AudioFormat.WebM, LMP.Core.Audio.Interfaces.AudioCodec.Opus, 160, alignmentBytes: 16_384);
+            contentLength, AudioFormat.WebM, Core.Audio.Interfaces.AudioCodec.Opus, 160, alignmentBytes: 16_384);
         await tempCache.Manager.WriteRangeAsync(cacheKey, 0, bootstrapPrefix).ConfigureAwait(false);
 
         int requests = 0;
@@ -297,7 +297,7 @@ public static class CachingSourceDownloadTests
             $"https://rr1---sn-test.googlevideo.com/videoplayback?expire={nowUnix + 21600}&n=init&itag=251&clen={contentLength}&c=WEB_REMIX",
             contentLength,
             AudioFormat.WebM,
-            LMP.Core.Audio.Interfaces.AudioCodec.Opus,
+            Core.Audio.Interfaces.AudioCodec.Opus,
             160,
             tempCache.Manager,
             config,
@@ -330,7 +330,7 @@ public static class CachingSourceDownloadTests
         {
             _ = await source.ReadAtAsync(initialPrebufferBytes, readBuf, CancellationToken.None).ConfigureAwait(false);
         }
-        catch (LMP.Core.Exceptions.ChunkDownloadFatalException ex) when (ex.Reason == LMP.Core.Exceptions.ChunkDownloadFailureReason.Forbidden403)
+        catch (LMP.Core.Exceptions.ChunkDownloadFatalException ex) when (ex.Reason == Core.Exceptions.ChunkDownloadFailureReason.Forbidden403)
         {
             threwFatal = true;
         }

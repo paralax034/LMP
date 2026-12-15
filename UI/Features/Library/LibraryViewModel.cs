@@ -910,7 +910,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
     }
 
     private static string FormatDurationShort(TimeSpan ts) =>
-        LMP.Core.Helpers.DurationFormatter.FormatShort(ts);
+        DurationFormatter.FormatShort(ts);
 
     private PlaylistCardViewModel CreatePlaylistCardVm(Core.Models.Playlist playlist, int trackCount)
     {

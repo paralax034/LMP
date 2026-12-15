@@ -373,7 +373,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     }
 
     private void ApplyLikedAccentColor() =>
-        SourcePlaylistColor = LMP.UI.Services.ThemeManagerService.GetThemeColor("Accent");
+        SourcePlaylistColor = ThemeManagerService.GetThemeColor("Accent");
 
     private async Task LoadSourcePlaylistMetadataAsync(string playlistId, CancellationToken ct)
     {
@@ -540,7 +540,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     }
 
     private static string FormatDuration(TimeSpan duration) =>
-        LMP.Core.Helpers.DurationFormatter.FormatShort(duration);
+        DurationFormatter.FormatShort(duration);
 
     private bool IsQueueContentIdentical(IReadOnlyList<TrackInfo> rawQueue)
     {

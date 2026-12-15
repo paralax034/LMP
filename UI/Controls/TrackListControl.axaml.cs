@@ -707,7 +707,7 @@ public partial class TrackListControl : UserControl
         int itemIndex = _repeater?.GetElementIndex(sourceControl) ?? (Items is IList list ? list.IndexOf(vm) : -1);
         if (itemIndex < 0) return;
 
-        this.Focus();
+        Focus();
 
         var point = e.GetCurrentPoint(this);
 
@@ -921,7 +921,7 @@ public partial class TrackListControl : UserControl
     private void OnDragLeave(object? sender, RoutedEventArgs e)
     {
         if (e.Source is Visual visual &&
-            this.Bounds.Contains(visual.TranslatePoint(new Point(0, 0), this) ?? new Point(-1, -1)))
+            Bounds.Contains(visual.TranslatePoint(new Point(0, 0), this) ?? new Point(-1, -1)))
         {
             return;
         }
@@ -1229,7 +1229,7 @@ public partial class TrackListControl : UserControl
     {
         if (sender is not Control c || c.DataContext is not TrackItemViewModel vm) return;
 
-        this.Focus();
+        Focus();
 
         if (Items is IVirtualTrackList virtualList)
         {
@@ -1249,7 +1249,7 @@ public partial class TrackListControl : UserControl
 
     private void ShowSharedFlyout(Control target, bool showAtPointer)
     {
-        if (this.Resources.TryGetValue("SharedTrackMenuFlyout", out var res) && res is MenuFlyout f)
+        if (Resources.TryGetValue("SharedTrackMenuFlyout", out var res) && res is MenuFlyout f)
             f.ShowAt(target, showAtPointer);
     }
 

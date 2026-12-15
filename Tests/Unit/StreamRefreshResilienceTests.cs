@@ -193,22 +193,22 @@ public static class StreamRefreshResilienceTests
             new LMP.Core.Youtube.Videos.Streams.Bitrate(142_000),
             "opus", null, null, false);
 
-        TestAssert.True(LMP.Core.Services.YoutubeProvider.IsDegradedMuxedOnlyManifest([itag18]));
-        TestAssert.False(LMP.Core.Services.YoutubeProvider.IsDegradedMuxedOnlyManifest([itag251]));
-        TestAssert.False(LMP.Core.Services.YoutubeProvider.IsDegradedMuxedOnlyManifest([itag18, itag251]));
+        TestAssert.True(YoutubeProvider.IsDegradedMuxedOnlyManifest([itag18]));
+        TestAssert.False(YoutubeProvider.IsDegradedMuxedOnlyManifest([itag251]));
+        TestAssert.False(YoutubeProvider.IsDegradedMuxedOnlyManifest([itag18, itag251]));
 
         var mp4Desc = new ResolvedStreamDescriptor
         {
             TrackId = "yt_strict", Format = AudioFormat.Mp4, Codec = AudioCodec.Aac,
             BitrateKbps = 139, Origin = StreamSource.ProviderMemoryCache
         };
-        TestAssert.False(LMP.Core.Services.YoutubeProvider.MatchesStrictFormat(mp4Desc, AudioFormat.WebM, requireExactFormat: true));
-        TestAssert.True(LMP.Core.Services.YoutubeProvider.MatchesStrictFormat(mp4Desc, AudioFormat.WebM, requireExactFormat: false));
+        TestAssert.False(YoutubeProvider.MatchesStrictFormat(mp4Desc, AudioFormat.WebM, requireExactFormat: true));
+        TestAssert.True(YoutubeProvider.MatchesStrictFormat(mp4Desc, AudioFormat.WebM, requireExactFormat: false));
 
         var webm142 = new StreamSelectionHint(AudioFormat.WebM, 142);
-        TestAssert.True(LMP.Core.Services.AudioEngine.IsSameCacheBucket(webm142, AudioFormat.WebM, 145));
-        TestAssert.False(LMP.Core.Services.AudioEngine.IsSameCacheBucket(webm142, AudioFormat.WebM, 50));
-        TestAssert.False(LMP.Core.Services.AudioEngine.IsSameCacheBucket(webm142, AudioFormat.Mp4, 142));
+        TestAssert.True(AudioEngine.IsSameCacheBucket(webm142, AudioFormat.WebM, 145));
+        TestAssert.False(AudioEngine.IsSameCacheBucket(webm142, AudioFormat.WebM, 50));
+        TestAssert.False(AudioEngine.IsSameCacheBucket(webm142, AudioFormat.Mp4, 142));
 
         // 4. Corruption recovery bypasses local download even before SQLite flush
         string tempFile = Path.Combine(Path.GetTempPath(), "LMP_LocalDlBypass_" + Guid.NewGuid().ToString("N") + ".webm");
@@ -216,8 +216,8 @@ public static class StreamRefreshResilienceTests
         try
         {
             var track = new TrackInfo { Id = "yt_DiDUIfMk7go", IsDownloaded = true, LocalPath = tempFile };
-            TestAssert.True(LMP.Core.Services.AudioEngine.ShouldUseLocalDownload(track, bypassLocalDownload: false));
-            TestAssert.False(LMP.Core.Services.AudioEngine.ShouldUseLocalDownload(track, bypassLocalDownload: true));
+            TestAssert.True(AudioEngine.ShouldUseLocalDownload(track, bypassLocalDownload: false));
+            TestAssert.False(AudioEngine.ShouldUseLocalDownload(track, bypassLocalDownload: true));
         }
         finally
         {
@@ -300,8 +300,8 @@ public static class StreamRefreshResilienceTests
             Bitrate = 142,
             TotalSize = 6_511_915
         };
-        TestAssert.False(LMP.Core.Services.AudioEngine.IsContinuationVariantCompatible(entry, AudioFormat.WebM, 142, 6_511_918));
-        TestAssert.True(LMP.Core.Services.AudioEngine.IsContinuationVariantCompatible(entry, AudioFormat.WebM, 142, 6_511_915));
+        TestAssert.False(AudioEngine.IsContinuationVariantCompatible(entry, AudioFormat.WebM, 142, 6_511_918));
+        TestAssert.True(AudioEngine.IsContinuationVariantCompatible(entry, AudioFormat.WebM, 142, 6_511_915));
 
         return Task.CompletedTask;
     }

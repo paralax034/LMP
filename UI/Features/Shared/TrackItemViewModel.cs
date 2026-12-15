@@ -100,7 +100,7 @@ public sealed partial class TrackItemViewModel : ViewModelBase
     public bool IsLiked => Track.IsLiked;
     public bool IsDownloaded => Track.IsDownloaded;
 
-    public string FormattedDuration => LMP.Core.Helpers.DurationFormatter.FormatShort(Duration);
+    public string FormattedDuration => DurationFormatter.FormatShort(Duration);
 
     [ObservableProperty] public partial bool IsActive { get; private set; }
     [ObservableProperty] public partial bool IsPlaying { get; private set; }

@@ -285,12 +285,12 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     public override Task OnNavigatedToAsync()
     {
-        _isSuspended = ViewModelBase.CurrentSuspendLevel != SuspendLevel.None;
+        _isSuspended = CurrentSuspendLevel != SuspendLevel.None;
         IsPageActive = true;
         IsPlaybackActive = PlayerControl.IsPlaying;
         VolumeOverdriveFactor = PlayerControl.VolumeOverdriveFactor;
         if (IsLikedPlaylist)
-            AmbientColor = LMP.UI.Services.ThemeManagerService.GetThemeColor("Accent");
+            AmbientColor = ThemeManagerService.GetThemeColor("Accent");
 
         if (_currentPlaylist != null && string.Equals(_currentPlaylist.Id, _currentPlaylistId, StringComparison.Ordinal))
             _discordRpc.SetViewingPlaylist(_currentPlaylist);
@@ -515,7 +515,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
                     if (string.Equals(_currentPlaylistId, targetPlaylistId, StringComparison.Ordinal))
-                        AmbientColor = LMP.UI.Services.ThemeManagerService.GetThemeColor("Accent");
+                        AmbientColor = ThemeManagerService.GetThemeColor("Accent");
                 });
                 return;
             }
