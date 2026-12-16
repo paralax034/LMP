@@ -362,21 +362,22 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     public Task LoadPlaylistAsync(string playlistId) =>
         LoadPlaylistAsync(playlistId, showLoader: true, CancellationToken.None);
 
-    private CancellationTokenSource ReplacePlaylistLoadCts(CancellationToken externalCt)
+    private CancellationTokenSource ReplacePlaylistLoadCts()
     {
-        _playlistLoadCts?.Cancel();
-        _playlistLoadCts?.Dispose();
-        _playlistLoadCts = externalCt.CanBeCanceled
-            ? CancellationTokenSource.CreateLinkedTokenSource(externalCt)
-            : new CancellationTokenSource();
-        return _playlistLoadCts;
+        var nextCts = new CancellationTokenSource();
+        var previous = Interlocked.Exchange(ref _playlistLoadCts, nextCts);
+        previous?.Cancel();
+        return nextCts;
     }
 
     private async Task LoadPlaylistAsync(string playlistId, bool showLoader, CancellationToken ct)
     {
         if (_disposed) return;
 
-        var loadCts = ReplacePlaylistLoadCts(ct);
+        var loadCts = ReplacePlaylistLoadCts();
+        using var externalReg = ct.CanBeCanceled
+            ? ct.UnsafeRegister(static state => ((CancellationTokenSource)state!).Cancel(), loadCts)
+            : default;
         var loadCt = loadCts.Token;
 
         bool isDifferentPlaylist = !string.Equals(_currentPlaylistId, playlistId, StringComparison.Ordinal);
@@ -439,7 +440,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                 _ = HydrateCacheStatusAsync(loadCt);
 
                 UpdatePlaybackState();
-            }, DispatcherPriority.Normal, loadCt);
+            }, DispatcherPriority.Normal);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -909,9 +910,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
             _downloadAnimationTimer?.Stop();
             _downloadAnimationTimer = null;
 
-            _playlistLoadCts?.Cancel();
-            _playlistLoadCts?.Dispose();
-            _playlistLoadCts = null;
+            Interlocked.Exchange(ref _playlistLoadCts, null)?.Cancel();
 
             _items.RemoveFromPlaylistAction = null;
             _items.StartRadioAction = null;

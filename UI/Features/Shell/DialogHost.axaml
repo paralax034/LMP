@@ -20,24 +20,16 @@
             <Setter Property="Opacity" Value="1" />
         </Style>
 
-        <!-- Content animation -->
+        <!-- Content animation (opacity-only to avoid re-rasterizing dialog shadows/tiles during scale) -->
         <Style Selector="ContentControl.dialog-content">
-            <Setter Property="RenderTransform">
-                <ScaleTransform ScaleX="0.95" ScaleY="0.95" />
-            </Setter>
             <Setter Property="Opacity" Value="0" />
             <Setter Property="Transitions">
                 <Transitions>
-                    <TransformOperationsTransition Property="RenderTransform" Duration="0:0:0.2"
-                        Easing="CubicEaseOut" />
                     <DoubleTransition Property="Opacity" Duration="0:0:0.15" Easing="CubicEaseOut" />
                 </Transitions>
             </Setter>
         </Style>
         <Style Selector="ContentControl.dialog-content.visible">
-            <Setter Property="RenderTransform">
-                <ScaleTransform ScaleX="1" ScaleY="1" />
-            </Setter>
             <Setter Property="Opacity" Value="1" />
         </Style>
     </UserControl.Styles>

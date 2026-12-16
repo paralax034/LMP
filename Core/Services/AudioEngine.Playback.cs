@@ -328,6 +328,7 @@ public sealed partial class AudioEngine
             effectiveStartPlaying = startPlaying
                 && (pauseEpoch < 0 || pauseEpoch == Volatile.Read(ref _pauseEpoch) || _playIntent);
             _playIntent = effectiveStartPlaying;
+            CurrentTrack = track;
             SetManualLoading(true);
 
             // Keep existing audio alive only on cache recovery retries; re-clicking the active track resets it.
@@ -335,6 +336,7 @@ public sealed partial class AudioEngine
             {
                 EndPlaybackSessionLocked(TrackEndReason.Skipped);
 
+                StreamInfo = AudioStreamInfo.Empty;
                 Volatile.Write(ref _lastSwitchPositionTicks, seekPosition?.Ticks ?? 0);
                 _player.Stop();
             }

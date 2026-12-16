@@ -539,7 +539,7 @@ public sealed class PlaylistService
         if (playlist == null) return;
 
         foreach (var track in _registry.GetPinnedTracks())
-            track.InPlaylists.Remove(playlistId);
+            track.RemovePlaylistMembership(playlistId);
 
         lock (_indexLock)
         {
@@ -582,7 +582,7 @@ public sealed class PlaylistService
                 await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
                 await _tracks.SetLikedAsync(canonical.Id, CurrentOwnerId, true, ct: ct).ConfigureAwait(false);
                 canonical.SetLikedState(true);
-                canonical.InPlaylists.Add(LibraryService.LikedPlaylistId);
+                canonical.AddPlaylistMembership(LibraryService.LikedPlaylistId);
                 _registry.UpdatePinStatus(canonical);
 
                 _syncService.EnqueueLikeMutation(canonical.Id, targetLiked: true, baselineLiked: wasLiked);
@@ -603,7 +603,7 @@ public sealed class PlaylistService
             var canonical = _registry.RegisterOrUpdate(tracks[i]);
             await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
             trackIds.Add(canonical.Id);
-            canonical.InPlaylists.Add(playlistId);
+            canonical.AddPlaylistMembership(playlistId);
             _registry.UpdatePinStatus(canonical);
         }
 
@@ -660,7 +660,7 @@ public sealed class PlaylistService
 
                 await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
                 await _tracks.SetLikedAsync(canonical.Id, CurrentOwnerId, false, ct: ct).ConfigureAwait(false);
-                canonical.InPlaylists.Remove(LibraryService.LikedPlaylistId);
+                canonical.RemovePlaylistMembership(LibraryService.LikedPlaylistId);
                 _registry.UpdatePinStatus(canonical);
 
                 _syncService.EnqueueLikeMutation(canonical.Id, targetLiked: false, baselineLiked: wasLiked);
@@ -683,7 +683,7 @@ public sealed class PlaylistService
             trackIds.Add(id);
 
             var track = _registry.TryGet(id) ?? tracks[i];
-            track.InPlaylists.Remove(playlistId);
+            track.RemovePlaylistMembership(playlistId);
             _registry.UpdatePinStatus(track);
         }
 

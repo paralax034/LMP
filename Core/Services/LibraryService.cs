@@ -399,11 +399,12 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
             await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
             await _tracks.SetLikedAsync(canonical.Id, CurrentOwnerId, latestLiked, ct: ct).ConfigureAwait(false);
 
-            canonical.InPlaylists = await _playlists.GetPlaylistsForTrackAsync(canonical.Id, CurrentOwnerId, ct).ConfigureAwait(false);
+            var updatedPlaylists = await _playlists.GetPlaylistsForTrackAsync(canonical.Id, CurrentOwnerId, ct).ConfigureAwait(false);
             if (canonical.IsLiked)
-                canonical.InPlaylists.Add(LikedPlaylistId);
+                updatedPlaylists.Add(LikedPlaylistId);
             else
-                canonical.InPlaylists.Remove(LikedPlaylistId);
+                updatedPlaylists.Remove(LikedPlaylistId);
+            canonical.ReplacePlaylistMemberships(updatedPlaylists);
         }
         finally
         {

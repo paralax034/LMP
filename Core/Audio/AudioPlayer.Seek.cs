@@ -247,7 +247,7 @@ internal sealed partial class AudioPlayer
         catch (AudioDeviceException ex)
         {
             cmd.Completion?.TrySetException(ex);
-            HandleError(ex);
+            HandleError(ex, cmd.SessionId);
             _events.RaiseSeekCompleted(TimeSpan.FromMilliseconds(posMs));
         }
         catch (Exception ex)
@@ -258,7 +258,7 @@ internal sealed partial class AudioPlayer
             if (wasPlaying && CurrentPlaybackIntent == PlaybackIntent.Play)
             {
                 try { pipeline.Start(); }
-                catch (AudioDeviceException devEx) { HandleError(devEx); return; }
+                catch (AudioDeviceException devEx) { HandleError(devEx, cmd.SessionId); return; }
             }
 
             _events.RaiseSeekCompleted(TimeSpan.FromMilliseconds(posMs));
@@ -321,7 +321,7 @@ internal sealed partial class AudioPlayer
         CancellationTokenSource seekCts)
     {
         var seekCt = seekCts.Token;
-        var totalSw = System.Diagnostics.Stopwatch.StartNew();
+        var totalSw = Stopwatch.StartNew();
 
         try
         {
@@ -341,7 +341,7 @@ internal sealed partial class AudioPlayer
                 _seekIterationInterruptCts = iterInterruptCts;
                 var iterCt = iterInterruptCts.Token;
 
-                var phaseSw = System.Diagnostics.Stopwatch.StartNew();
+                var phaseSw = Stopwatch.StartNew();
 
                 try
                 {
@@ -530,7 +530,7 @@ internal sealed partial class AudioPlayer
         CancellationTokenSource deferredResumeCts)
     {
         var ct = deferredResumeCts.Token;
-        var waitLogSw = System.Diagnostics.Stopwatch.StartNew();
+        var waitLogSw = Stopwatch.StartNew();
         long nextProgressLogMs = DeferredSeekResumeTimeoutMs;
         bool escalationFired = false;
 
@@ -689,6 +689,7 @@ internal sealed partial class AudioPlayer
 
         ResumePlaybackSequence(
             cmd.Pipeline,
+            cmd.SessionId,
             startTimers: true,
             configurePipeline: false);
 

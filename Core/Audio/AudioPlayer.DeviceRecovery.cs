@@ -46,7 +46,7 @@ internal sealed partial class AudioPlayer
 
         Log.Warn("[AudioPlayer] Device lost — actor paused playback");
         SetState(PlayerState.Paused);
-        CompletePendingPlayResult(false);
+        CompletePendingPlayResult(false, cmd.SessionId);
         _events.RaiseDeviceLost();
 
         return Task.CompletedTask;
@@ -114,7 +114,7 @@ internal sealed partial class AudioPlayer
                 return;
             }
 
-            if (_activePipeline != pipeline || _lifetimeCts.Token.IsCancellationRequested)
+            if (_session.IsStale(cmd.SessionId) || _activePipeline != pipeline || _lifetimeCts.Token.IsCancellationRequested)
                 return;
 
             var warmupPlan = ComputePlaybackWarmupPlan(pipeline, isSeek: false);
@@ -126,7 +126,7 @@ internal sealed partial class AudioPlayer
 
             bool sourceReady = IsSourceReadyForResume(pipeline, warmupPlan.SourceAheadMs);
 
-            if (_activePipeline != pipeline || _lifetimeCts.Token.IsCancellationRequested)
+            if (_session.IsStale(cmd.SessionId) || _activePipeline != pipeline || _lifetimeCts.Token.IsCancellationRequested)
                 return;
 
             if (CurrentPlaybackIntent != PlaybackIntent.Play)

@@ -75,7 +75,9 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
     private int _playbackIntent = (int)PlaybackIntent.Stop;
     private int _seekGeneration;
 
+    private readonly Lock _dispatchStateLock = new();
     private TaskCompletionSource<bool>? _pendingPlayCompletion;
+    private int _pendingPlaySessionId;
     private CancellationTokenSource? _activePlayCts;
     private CancellationTokenSource? _activeWarmupPauseCts;
     private readonly Lock _warmupCtsLock = new();
@@ -173,21 +175,36 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        CompletePendingPlayCanceled();
-        if (completion != null)
-            Volatile.Write(ref _pendingPlayCompletion, completion);
+        int session;
+        TaskCompletionSource<bool>? previousCompletion;
 
-        SetPlaybackIntent(PlaybackIntent.Play);
+        lock (_dispatchStateLock)
+        {
+            session = _session.BeginNew();
+            previousCompletion = _pendingPlayCompletion;
+            _pendingPlayCompletion = completion;
+            _pendingPlaySessionId = completion != null ? session : 0;
+            SetPlaybackIntent(PlaybackIntent.Play);
+        }
+
+        previousCompletion?.TrySetCanceled();
         CancelActiveSeek();
         CancelActivePlayInit();
-
-        int session = _session.BeginNew();
 
         if (!_commandChannel.Writer.TryWrite(
             new PlayCommand(descriptor, session, seekPosition, ct, completion)))
         {
             if (completion != null)
-                Interlocked.CompareExchange(ref _pendingPlayCompletion, null, completion);
+            {
+                lock (_dispatchStateLock)
+                {
+                    if (ReferenceEquals(_pendingPlayCompletion, completion))
+                    {
+                        _pendingPlayCompletion = null;
+                        _pendingPlaySessionId = 0;
+                    }
+                }
+            }
             completion?.TrySetCanceled();
         }
     }
@@ -238,12 +255,22 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
     /// <summary>Stops playback.</summary>
     public void Stop()
     {
-        SetPlaybackIntent(PlaybackIntent.Stop);
+        int session;
+        TaskCompletionSource<bool>? previousCompletion;
+
+        lock (_dispatchStateLock)
+        {
+            session = _session.BeginNew();
+            previousCompletion = _pendingPlayCompletion;
+            _pendingPlayCompletion = null;
+            _pendingPlaySessionId = 0;
+            SetPlaybackIntent(PlaybackIntent.Stop);
+        }
+
         CancelActiveSeek();
         CancelActivePlayInit();
-        CompletePendingPlayCanceled();
+        previousCompletion?.TrySetCanceled();
 
-        int session = _session.BeginNew();
         if (_state is PlayerState.Idle or PlayerState.Disposed)
             return;
 
@@ -255,11 +282,19 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
     {
         if (_state is PlayerState.Idle or PlayerState.Disposed)
         {
-            SetPlaybackIntent(PlaybackIntent.Stop);
+            TaskCompletionSource<bool>? idlePrevious;
+            lock (_dispatchStateLock)
+            {
+                _session.BeginNew();
+                idlePrevious = _pendingPlayCompletion;
+                _pendingPlayCompletion = null;
+                _pendingPlaySessionId = 0;
+                SetPlaybackIntent(PlaybackIntent.Stop);
+            }
+
             CancelActiveSeek();
             CancelActivePlayInit();
-            CompletePendingPlayCanceled();
-            _session.BeginNew();
+            idlePrevious?.TrySetCanceled();
             return;
         }
 
@@ -276,12 +311,22 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
         _events.StateChanged += OnState;
         try
         {
-            SetPlaybackIntent(PlaybackIntent.Stop);
+            int session;
+            TaskCompletionSource<bool>? previousCompletion;
+
+            lock (_dispatchStateLock)
+            {
+                session = _session.BeginNew();
+                previousCompletion = _pendingPlayCompletion;
+                _pendingPlayCompletion = null;
+                _pendingPlaySessionId = 0;
+                SetPlaybackIntent(PlaybackIntent.Stop);
+            }
+
             CancelActiveSeek();
             CancelActivePlayInit();
-            CompletePendingPlayCanceled();
+            previousCompletion?.TrySetCanceled();
 
-            int session = _session.BeginNew();
             if (_state is PlayerState.Idle or PlayerState.Disposed)
                 return;
 
@@ -321,7 +366,7 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
                 break;
 
             case PlayCommand { Completion: { } playTcs }:
-                playTcs.TrySetCanceled();
+                CompletePlayCommandCanceled(playTcs);
                 break;
         }
     }
@@ -359,12 +404,12 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
                             await HandlePlayAsync(play).ConfigureAwait(false);
                             break;
 
-                        case StopCommand:
-                            await HandleStopAsync().ConfigureAwait(false);
+                        case StopCommand stop:
+                            await HandleStopAsync(stop.SessionId).ConfigureAwait(false);
                             break;
 
-                        case PauseCommand:
-                            await HandlePauseAsync().ConfigureAwait(false);
+                        case PauseCommand pause:
+                            await HandlePauseAsync(pause.SessionId).ConfigureAwait(false);
                             break;
 
                         case ResumeCommand resume:
@@ -419,7 +464,7 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
                         continue;
 
                     Log.Error($"[AudioPlayer] Command error: {ex.Message}", ex);
-                    HandleError(ex);
+                    HandleError(ex, command.SessionId);
                 }
             }
         }
@@ -442,9 +487,9 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
         }
     }
 
-    private Task HandlePauseAsync()
+    private Task HandlePauseAsync(int sessionId)
     {
-        if (CurrentPlaybackIntent != PlaybackIntent.Pause)
+        if (CurrentPlaybackIntent != PlaybackIntent.Pause || _session.IsStale(sessionId))
             return Task.CompletedTask;
 
         CancelActiveSeek();
@@ -456,7 +501,7 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
         if (_state is not (PlayerState.Idle or PlayerState.Disposed))
             SetState(PlayerState.Paused);
 
-        CompletePendingPlayResult(false);
+        CompletePendingPlayResult(false, sessionId);
         return Task.CompletedTask;
     }
 
@@ -553,15 +598,29 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
             return;
         }
 
-        ResumePlaybackSequence(pipeline, startTimers: true, configurePipeline: false);
+        ResumePlaybackSequence(pipeline, cmd.SessionId, startTimers: true, configurePipeline: false);
     }
 
-    private Task HandleStopAsync()
+    private Task HandleStopAsync(int sessionId, bool isDispose = false)
     {
-        SetPlaybackIntent(PlaybackIntent.Stop);
+        TaskCompletionSource<bool>? pendingToCancel = null;
+        lock (_dispatchStateLock)
+        {
+            if (!isDispose && _session.IsStale(sessionId))
+                return Task.CompletedTask;
+
+            SetPlaybackIntent(PlaybackIntent.Stop);
+            if (_pendingPlayCompletion != null && (isDispose || _pendingPlaySessionId <= sessionId))
+            {
+                pendingToCancel = _pendingPlayCompletion;
+                _pendingPlayCompletion = null;
+                _pendingPlaySessionId = 0;
+            }
+        }
+
         CancelActiveSeek();
         StopTimers();
-        CompletePendingPlayCanceled();
+        pendingToCancel?.TrySetCanceled();
 
         var pipeline = Interlocked.Exchange(ref _activePipeline, null);
         // Capture tail and flush backend BEFORE starting background disposal so AudioCallback never hits a disposed ring buffer.
@@ -582,8 +641,7 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
     /// </summary>
     private async Task HandleDisposeAsync()
     {
-        SetPlaybackIntent(PlaybackIntent.Stop);
-        await HandleStopAsync().ConfigureAwait(false);
+        await HandleStopAsync(int.MaxValue, isDispose: true).ConfigureAwait(false);
 
         var oldDisposeTask = Volatile.Read(ref _oldPipelineDisposeTask);
         if (oldDisposeTask != null && !oldDisposeTask.IsCompleted)
@@ -610,6 +668,7 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
     /// </summary>
     private void ResumePlaybackSequence(
         AudioPipeline pipeline,
+        int sessionId,
         bool startTimers,
         bool configurePipeline)
     {
@@ -624,7 +683,7 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
             StartTimers();
 
         SetState(PlayerState.Playing);
-        CompletePendingPlayResult(true);
+        CompletePendingPlayResult(true, sessionId);
     }
 
     /// <summary>
@@ -906,16 +965,16 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
                 Log.Debug($"[AudioPlayer] HandlePlayAsync cancelled: track={cmd.Descriptor.TrackId}, stale={_session.IsStale(cmd.SessionId)}, externalCancel={cmd.ExternalCancellationToken.IsCancellationRequested}");
             }
 
-            CompletePlayCommandCanceled(cmd.Completion);
             CleanupOrphanedPipelineOnCancel(createdPipeline);
             if (_state is PlayerState.Loading or PlayerState.Buffering)
                 SetState(PlayerState.Idle);
+            CompletePlayCommandCanceled(cmd.Completion);
         }
         catch (AudioDeviceException ex)
         {
-            CompletePlayCommandException(cmd.Completion, ex);
             CleanupOrphanedPipelineOnCancel(createdPipeline);
             SetState(PlayerState.Error);
+            CompletePlayCommandException(cmd.Completion, ex);
             _events.RaiseError(new AudioPlayerError(GetDeviceErrorMessage(), ex));
         }
         catch (Exception ex) when (
@@ -923,16 +982,16 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
             _session.IsStale(cmd.SessionId) ||
             CancellationHelper.IsUserCancellation(ex))
         {
-            CompletePlayCommandCanceled(cmd.Completion);
             CleanupOrphanedPipelineOnCancel(createdPipeline);
             if (_state is PlayerState.Loading or PlayerState.Buffering)
                 SetState(PlayerState.Idle);
+            CompletePlayCommandCanceled(cmd.Completion);
         }
         catch (Exception ex)
         {
-            CompletePlayCommandException(cmd.Completion, ex);
             CleanupOrphanedPipelineOnCancel(createdPipeline);
             SetState(PlayerState.Error);
+            CompletePlayCommandException(cmd.Completion, ex);
             _events.RaiseError(new AudioPlayerError(ex.Message, ex));
         }
         finally
@@ -1073,7 +1132,7 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
 
         if (pcmReady && sourceReady)
         {
-            ResumePlaybackSequence(pipeline, startTimers, configurePipeline);
+            ResumePlaybackSequence(pipeline, sessionId, startTimers, configurePipeline);
             return;
         }
 
@@ -1151,7 +1210,21 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
             }
         }
 
-        SetPlaybackIntent(PlaybackIntent.Stop);
+        TaskCompletionSource<bool>? pendingToComplete = null;
+        lock (_dispatchStateLock)
+        {
+            if (_session.IsStale(cmd.SessionId))
+                return;
+
+            SetPlaybackIntent(PlaybackIntent.Stop);
+            if (_pendingPlayCompletion != null && _pendingPlaySessionId <= cmd.SessionId)
+            {
+                pendingToComplete = _pendingPlayCompletion;
+                _pendingPlayCompletion = null;
+                _pendingPlaySessionId = 0;
+            }
+        }
+
         StopTimers();
         _sharedBackend.Flush();
 
@@ -1161,6 +1234,7 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
             TrackAndFirePipelineDispose(old);
 
         SetState(PlayerState.Idle);
+        pendingToComplete?.TrySetResult(false);
         _events.RaiseTrackEnded(endedTrackId);
     }
 
@@ -1335,15 +1409,15 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
         if (CancellationHelper.IsUserCancellation(cmd.Error))
             return Task.CompletedTask;
 
-        HandleError(cmd.Error);
+        HandleError(cmd.Error, cmd.SessionId);
         return Task.CompletedTask;
     }
 
-    private void HandleError(Exception ex)
+    private void HandleError(Exception ex, int? maxSessionId = null)
     {
         CancelActiveSeek();
-        CompletePendingPlayException(ex);
         SetState(PlayerState.Error);
+        CompletePendingPlayException(ex, maxSessionId);
 
         string message = ex switch
         {
@@ -1355,33 +1429,79 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
         _events.RaiseError(new AudioPlayerError(message, ex));
     }
 
-    private void CompletePendingPlayResult(bool started) =>
-        Interlocked.Exchange(ref _pendingPlayCompletion, null)?.TrySetResult(started);
+    private void CompletePendingPlayResult(bool started, int? maxSessionId = null)
+    {
+        TaskCompletionSource<bool>? pending = null;
+        lock (_dispatchStateLock)
+        {
+            if (_pendingPlayCompletion != null
+                && (!maxSessionId.HasValue || _pendingPlaySessionId <= maxSessionId.Value))
+            {
+                pending = _pendingPlayCompletion;
+                _pendingPlayCompletion = null;
+                _pendingPlaySessionId = 0;
+            }
+        }
 
-    private void CompletePendingPlayCanceled() =>
-        Interlocked.Exchange(ref _pendingPlayCompletion, null)?.TrySetCanceled();
+        pending?.TrySetResult(started);
+    }
 
-    private void CompletePendingPlayException(Exception ex) =>
-        Interlocked.Exchange(ref _pendingPlayCompletion, null)?.TrySetException(ex);
+    private void CompletePendingPlayException(Exception ex, int? maxSessionId = null)
+    {
+        TaskCompletionSource<bool>? pending = null;
+        lock (_dispatchStateLock)
+        {
+            if (_pendingPlayCompletion != null
+                && (!maxSessionId.HasValue || _pendingPlaySessionId <= maxSessionId.Value))
+            {
+                pending = _pendingPlayCompletion;
+                _pendingPlayCompletion = null;
+                _pendingPlaySessionId = 0;
+            }
+        }
+
+        pending?.TrySetException(ex);
+    }
 
     private void CompletePlayCommandResult(TaskCompletionSource<bool>? completion, bool started)
     {
         if (completion == null) return;
-        Interlocked.CompareExchange(ref _pendingPlayCompletion, null, completion);
+        lock (_dispatchStateLock)
+        {
+            if (ReferenceEquals(_pendingPlayCompletion, completion))
+            {
+                _pendingPlayCompletion = null;
+                _pendingPlaySessionId = 0;
+            }
+        }
         completion.TrySetResult(started);
     }
 
     private void CompletePlayCommandCanceled(TaskCompletionSource<bool>? completion)
     {
         if (completion == null) return;
-        Interlocked.CompareExchange(ref _pendingPlayCompletion, null, completion);
+        lock (_dispatchStateLock)
+        {
+            if (ReferenceEquals(_pendingPlayCompletion, completion))
+            {
+                _pendingPlayCompletion = null;
+                _pendingPlaySessionId = 0;
+            }
+        }
         completion.TrySetCanceled();
     }
 
     private void CompletePlayCommandException(TaskCompletionSource<bool>? completion, Exception ex)
     {
         if (completion == null) return;
-        Interlocked.CompareExchange(ref _pendingPlayCompletion, null, completion);
+        lock (_dispatchStateLock)
+        {
+            if (ReferenceEquals(_pendingPlayCompletion, completion))
+            {
+                _pendingPlayCompletion = null;
+                _pendingPlaySessionId = 0;
+            }
+        }
         completion.TrySetException(ex);
     }
 

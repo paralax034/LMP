@@ -1948,4 +1948,99 @@ public static class AudioLogicTests
 
         return Task.CompletedTask;
     }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HandleStopAsync")]
+    private static extern Task CallAudioPlayerHandleStopAsync(AudioPlayer player, int sessionId, bool isDispose);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_pendingPlayCompletion")]
+    private static extern ref TaskCompletionSource<bool>? AudioPlayerPendingPlayField(AudioPlayer player);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_pendingPlaySessionId")]
+    private static extern ref int AudioPlayerPendingPlaySessionIdField(AudioPlayer player);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_playbackIntent")]
+    private static extern ref int AudioPlayerPlaybackIntentField(AudioPlayer player);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_session")]
+    private static extern ref SessionGuard AudioPlayerSessionField(AudioPlayer player);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "CompletePendingPlayResult")]
+    private static extern void CallAudioPlayerCompletePendingPlayResult(AudioPlayer player, bool started, int? maxSessionId);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "CompletePendingPlayException")]
+    private static extern void CallAudioPlayerCompletePendingPlayException(AudioPlayer player, Exception ex, int? maxSessionId);
+
+    [TestMethod(TestCategory.Unit, "Stale HandleStopAsync Preserves Newer Play, WebM Cancel & TrackInfo InPlaylists COW", Group = TestGroups.Audio, Order = 53)]
+    public static async Task TestStopPlayRaceWebMCancelAndTrackInPlaylistsAsync()
+    {
+        // 1. Stale HandleStopAsync(session S) must NOT cancel _pendingPlayCompletion or overwrite PlaybackIntent of newer Play(session S+1)
+        await using (var player = new AudioPlayer(new AudioPlayerOptions { UseNullBackend = true }))
+        {
+            int staleStopSession = AudioPlayerSessionField(player).BeginNew();
+            int newerPlaySession = AudioPlayerSessionField(player).BeginNew();
+            var newerTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            AudioPlayerPendingPlayField(player) = newerTcs;
+            AudioPlayerPendingPlaySessionIdField(player) = newerPlaySession;
+            AudioPlayerPlaybackIntentField(player) = 2; // PlaybackIntent.Play
+
+            await CallAudioPlayerHandleStopAsync(player, staleStopSession, false).ConfigureAwait(false);
+
+            TestAssert.False(newerTcs.Task.IsCompleted, "Stale HandleStopAsync must never cancel newer Play's completion");
+            TestAssert.Equal(2, AudioPlayerPlaybackIntentField(player), "Stale HandleStopAsync must never overwrite PlaybackIntent.Play");
+            TestAssert.True(ReferenceEquals(newerTcs, AudioPlayerPendingPlayField(player)));
+
+            // Current-session HandleStopAsync must cancel the completion and switch intent to Stop
+            CallAudioPlayerCompletePendingPlayResult(player, true, staleStopSession);
+            CallAudioPlayerCompletePendingPlayException(player, new InvalidOperationException("stale"), staleStopSession);
+            TestAssert.False(newerTcs.Task.IsCompleted, "Stale session completion must never resolve or fault newer Play's TCS");
+
+            await CallAudioPlayerHandleStopAsync(player, newerPlaySession, false).ConfigureAwait(false);
+            TestAssert.True(newerTcs.Task.IsCanceled, "Matching-session HandleStopAsync must cancel pending play completion");
+            TestAssert.Equal(0, AudioPlayerPlaybackIntentField(player), "Matching-session HandleStopAsync must set PlaybackIntent.Stop");
+        }
+
+        // 2. WebMParser.ParseHeadersAsync must propagate cancellation instead of returning false
+        using (var ms = new MemoryStream([0x1A, 0x45, 0xDF, 0xA3, 0x80]))
+        using (var parser = new WebMParser(ms))
+        using (var cts = new CancellationTokenSource())
+        {
+            cts.Cancel();
+            bool threwCancel = false;
+            try
+            {
+                _ = await parser.ParseHeadersAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                threwCancel = true;
+            }
+            TestAssert.True(threwCancel, "WebMParser.ParseHeadersAsync must throw OperationCanceledException when canceled");
+        }
+
+        // 3. TrackInfo.InPlaylists copy-on-write snapshot isolation under concurrent updates
+        var track = new TrackInfo { Id = "yt_cow_test" };
+        TestAssert.True(track.AddPlaylistMembership("pl_1"));
+        var snapshotBefore = track.InPlaylists;
+        TestAssert.True(snapshotBefore.Contains("pl_1"));
+
+        TestAssert.True(track.AddPlaylistMembership("pl_2"));
+        TestAssert.False(snapshotBefore.Contains("pl_2"), "Previous InPlaylists snapshot must remain immutable after mutation");
+        TestAssert.True(track.InPlaylists.Contains("pl_1") && track.InPlaylists.Contains("pl_2"));
+
+        TestAssert.True(track.RemovePlaylistMembership("pl_1"));
+        TestAssert.False(track.InPlaylists.Contains("pl_1"));
+        TestAssert.True(snapshotBefore.Contains("pl_1"), "Removing from TrackInfo must not mutate previously read snapshot");
+
+        var incoming = new TrackInfo { Id = "yt_cow_test", InPlaylists = new HashSet<string>(["pl_3"], StringComparer.Ordinal) };
+        track.UpdateMetadata(incoming, includeUserState: true);
+        TestAssert.Equal(1, track.InPlaylists.Count);
+        TestAssert.True(track.InPlaylists.Contains("pl_3"));
+
+        byte[] serialized = MemoryPack.MemoryPackSerializer.Serialize(track);
+        var restored = MemoryPack.MemoryPackSerializer.Deserialize<TrackInfo>(serialized);
+        TestAssert.NotNull(restored);
+        TestAssert.Equal(1, restored!.InPlaylists.Count);
+        TestAssert.True(restored.InPlaylists.Contains("pl_3"));
+    }
 }

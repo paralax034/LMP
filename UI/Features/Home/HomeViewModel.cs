@@ -142,11 +142,9 @@ public sealed partial class HomeViewModel : TrackListBaseViewModel
         var category = SelectedCategory;
         if (category is null) return;
 
-        var oldCts = _categoryCts;
         var loadCts = new CancellationTokenSource();
-        _categoryCts = loadCts;
+        var oldCts = Interlocked.Exchange(ref _categoryCts, loadCts);
         oldCts?.Cancel();
-        oldCts?.Dispose();
 
         var ct = loadCts.Token;
 
@@ -294,9 +292,7 @@ public sealed partial class HomeViewModel : TrackListBaseViewModel
         {
             Log.Debug("[HomeVM] Disposing");
             LocalizationService.Instance.LanguageChanged -= _languageChangedHandler;
-            _categoryCts?.Cancel();
-            _categoryCts?.Dispose();
-            _categoryCts = null;
+            Interlocked.Exchange(ref _categoryCts, null)?.Cancel();
         }
 
         base.Dispose(disposing);

@@ -111,11 +111,16 @@ public sealed partial class SyncSelectionViewModel : ViewModelBase
             };
 
             _allItems.Add(item);
-            Items.Add(item);
 
             if (hasConflict) _conflictingItems.Add(item);
             else _nonConflictingItems.Add(item);
         }
+
+        // Populate Items already ordered (conflicts first) to avoid O(N^2) Moves on dialog open
+        for (int i = 0; i < _conflictingItems.Count; i++)
+            Items.Add(_conflictingItems[i]);
+        for (int i = 0; i < _nonConflictingItems.Count; i++)
+            Items.Add(_nonConflictingItems[i]);
 
         // Commands
         ConfirmCommand = new RelayCommand(() =>
@@ -131,7 +136,6 @@ public sealed partial class SyncSelectionViewModel : ViewModelBase
             OnResult?.Invoke([]);
         });
 
-        ApplyFilter();
         UpdateTotalSummary();
         UpdateSelectedSummary();
     }

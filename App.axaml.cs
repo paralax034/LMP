@@ -528,8 +528,7 @@ public partial class App : Application
                     if (!await compactionTimer.WaitForNextTickAsync(_appLifetimeCts.Token).ConfigureAwait(false))
                         return;
 
-                    GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
-                    GC.WaitForPendingFinalizers();
+                    GC.Collect(2, GCCollectionMode.Optimized, blocking: false, compacting: false);
                     Log.Info("[Memory] Post-startup GC compaction complete. Cold memory reclaimed.");
                 }
                 catch (OperationCanceledException)

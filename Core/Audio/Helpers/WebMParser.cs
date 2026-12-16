@@ -427,7 +427,13 @@ internal sealed class WebMParser : IDisposable
                         break;
                 }
             }
+
+            ct.ThrowIfCancellationRequested();
             return false;
+        }
+        catch (Exception ex) when (CancellationHelper.IsCancellationOrTokenCancelled(ex, ct))
+        {
+            throw;
         }
         catch
         {

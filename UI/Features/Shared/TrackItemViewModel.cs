@@ -292,28 +292,14 @@ public sealed partial class TrackItemViewModel : ViewModelBase
             items.Add(createItem);
             items.Add(PlaylistMenuItemViewModel.CreateSeparator());
 
-            bool isSingleTarget = targets.Count == 1;
-            var singleTargetTrack = isSingleTarget ? targets[0] : null;
-
             for (int i = 0; i < playlists.Count; i++)
             {
                 var p = playlists[i];
-                PlaylistMembershipState state;
+                var (state, includedCount, totalCount) = _playlistService.GetMembershipStatus(p.Id, targets);
                 string? countText = null;
-
-                if (isSingleTarget && singleTargetTrack != null)
+                if (targets.Count > 1 && state == PlaylistMembershipState.Indeterminate)
                 {
-                    bool inPlaylist = singleTargetTrack.InPlaylists.Contains(p.Id);
-                    state = inPlaylist ? PlaylistMembershipState.All : PlaylistMembershipState.None;
-                }
-                else
-                {
-                    var (membershipState, includedCount, totalCount) = _playlistService.GetMembershipStatus(p.Id, targets);
-                    state = membershipState;
-                    if (targets.Count > 1 && state == PlaylistMembershipState.Indeterminate)
-                    {
-                        countText = $"{includedCount}/{totalCount}";
-                    }
+                    countText = $"{includedCount}/{totalCount}";
                 }
 
                 var item = new PlaylistMenuItemViewModel(

@@ -27,19 +27,23 @@
     <Style Selector="Border.track-row.is-selected">
         <Setter Property="Background" Value="{DynamicResource AccentTransparentBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+        <Setter Property="Transitions" Value="{x:Null}" />
     </Style>
 
     <Style Selector="Border.track-row.is-selected:pointerover">
         <Setter Property="Background" Value="{DynamicResource AccentTransparentBrush}" />
         <Setter Property="BorderBrush" Value="{DynamicResource AccentHoverBrush}" />
+        <Setter Property="Transitions" Value="{x:Null}" />
     </Style>
 
     <Style Selector="Border.track-row.menu-open">
         <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+        <Setter Property="Transitions" Value="{x:Null}" />
     </Style>
 
     <Style Selector="Border.track-row.menu-open:pointerover">
         <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+        <Setter Property="Transitions" Value="{x:Null}" />
     </Style>
 
     <Style
@@ -50,7 +54,8 @@
                    Border.track-row.is-active.menu-open,
                    Border.track-row.is-active.menu-open:pointerover">
         <Setter Property="Background" Value="Transparent" />
-        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BgHighlightTransparentBrush}" />
+        <Setter Property="Transitions" Value="{x:Null}" />
     </Style>
 
     <Style
@@ -61,7 +66,8 @@
                    Border.track-row.is-active.is-selected.menu-open,
                    Border.track-row.is-active.is-selected.menu-open:pointerover">
         <Setter Property="Background" Value="{DynamicResource AccentTransparentBrush}" />
-        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BgHighlightTransparentBrush}" />
+        <Setter Property="Transitions" Value="{x:Null}" />
     </Style>
 
     <!-- TITLE FONT STYLING (Flat selectors without descendant combinators) -->
@@ -145,11 +151,6 @@
     <Style Selector="PathIcon.like-icon">
         <Setter Property="Data" Value="{StaticResource Icon.HeartOutline}" />
         <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
-        <Setter Property="Transitions">
-            <Transitions>
-                <BrushTransition Property="Foreground" Duration="0:0:0.15" />
-            </Transitions>
-        </Setter>
     </Style>
     <Style Selector="Button.like-btn:pointerover PathIcon.like-icon">
         <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
@@ -173,7 +174,6 @@
         <Setter Property="Transitions">
             <Transitions>
                 <DoubleTransition Property="Opacity" Duration="0:0:0.15" />
-                <BrushTransition Property="Foreground" Duration="0:0:0.15" />
             </Transitions>
         </Setter>
         <Setter Property="Template">

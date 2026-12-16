@@ -148,6 +148,7 @@ internal sealed class LocalFileSource : IAudioSource
 
             if (!await _parser.ParseHeadersAsync(ct).ConfigureAwait(false))
             {
+                ct.ThrowIfCancellationRequested();
                 Log.Error("[LocalFileSource] Failed to parse container headers");
                 return false;
             }
@@ -159,6 +160,10 @@ internal sealed class LocalFileSource : IAudioSource
             Log.Info($"[LocalFileSource] Initialized: duration={DurationMs}ms, " +
                      $"codec={Codec}, size={_fileStream.Length / BytesPerKilobyte}KB");
             return true;
+        }
+        catch (Exception ex) when (Helpers.CancellationHelper.IsCancellationOrTokenCancelled(ex, ct))
+        {
+            throw;
         }
         catch (Exception ex)
         {

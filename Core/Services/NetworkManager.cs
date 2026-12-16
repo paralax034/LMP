@@ -425,7 +425,6 @@ public sealed partial class NetworkManager : IDisposable
             return;
 
         Volatile.Write(ref _lastAddressEventTick, now);
-        Log.Debug("[NetworkManager] System NetworkAddressChanged event received (debouncing)");
 
         try
         {
@@ -463,11 +462,6 @@ public sealed partial class NetworkManager : IDisposable
 
             if (string.Equals(currentIp, previousIp, StringComparison.Ordinal) && previousVpn == isVpn)
             {
-                if (!fromWatchdog)
-                {
-                    Log.Debug(
-                        $"[NetworkManager] Address change ignored — outbound IP and VPN state unchanged ({currentIp})");
-                }
                 return;
             }
 

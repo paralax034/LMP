@@ -62,7 +62,10 @@ public sealed class PersistentPageHost : Panel
     }
 
     private readonly Dictionary<object, Control> _pageCache = new(8);
+    private readonly Queue<object> _prewarmQueue = new(8);
     private Control? _activeView;
+    private bool _prewarmScheduled;
+    private bool _detached;
 
     public static readonly StyledProperty<object?> CurrentPageProperty =
         AvaloniaProperty.Register<PersistentPageHost, object?>(nameof(CurrentPage));
@@ -80,6 +83,22 @@ public sealed class PersistentPageHost : Panel
     {
         get => GetValue(PrewarmPagesProperty);
         set => SetValue(PrewarmPagesProperty, value);
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        _detached = false;
+        if (_prewarmQueue.Count > 0)
+            ScheduleNextPrewarmStep();
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        _detached = true;
+        _prewarmQueue.Clear();
+        _prewarmScheduled = false;
+        base.OnDetachedFromVisualTree(e);
     }
 
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
@@ -106,21 +125,78 @@ public sealed class PersistentPageHost : Panel
             if (page is null || _pageCache.ContainsKey(page))
                 continue;
 
-            var view = CreatePageView(page);
-            bool isCurrent = ReferenceEquals(page, CurrentPage);
-
-            view.IsVisible = true;
-            view.Opacity = isCurrent ? 1.0 : 0.0;
-            view.IsHitTestVisible = isCurrent;
-            view.ZIndex = isCurrent ? 1 : 0;
-
-            _pageCache[page] = view;
-            Children.Add(view);
-
-            if (isCurrent)
+            if (ReferenceEquals(page, CurrentPage))
             {
-                _activeView = view;
+                MaterializePage(page, isCurrent: true);
             }
+            else
+            {
+                _prewarmQueue.Enqueue(page);
+            }
+        }
+
+        if (_prewarmQueue.Count > 0)
+            ScheduleNextPrewarmStep();
+    }
+
+    private void ScheduleNextPrewarmStep()
+    {
+        if (_prewarmScheduled || _detached || _prewarmQueue.Count == 0)
+            return;
+
+        _prewarmScheduled = true;
+        Avalonia.Threading.Dispatcher.UIThread.Post(
+            ProcessNextPrewarmStep,
+            Avalonia.Threading.DispatcherPriority.Background);
+    }
+
+    private void ProcessNextPrewarmStep()
+    {
+        _prewarmScheduled = false;
+        if (_detached)
+        {
+            _prewarmQueue.Clear();
+            return;
+        }
+
+        try
+        {
+            while (_prewarmQueue.Count > 0)
+            {
+                var nextPage = _prewarmQueue.Dequeue();
+                if (_pageCache.ContainsKey(nextPage))
+                    continue;
+
+                MaterializePage(nextPage, isCurrent: ReferenceEquals(nextPage, CurrentPage));
+                break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[PersistentPageHost] Background page prewarm failed: {ex.Message}");
+        }
+        finally
+        {
+            if (!_detached && _prewarmQueue.Count > 0)
+                ScheduleNextPrewarmStep();
+        }
+    }
+
+    private void MaterializePage(object page, bool isCurrent)
+    {
+        var view = CreatePageView(page);
+
+        view.IsVisible = true;
+        view.Opacity = isCurrent ? 1.0 : 0.0;
+        view.IsHitTestVisible = isCurrent;
+        view.ZIndex = isCurrent ? 1 : 0;
+
+        _pageCache[page] = view;
+        Children.Add(view);
+
+        if (isCurrent)
+        {
+            _activeView = view;
         }
     }
 

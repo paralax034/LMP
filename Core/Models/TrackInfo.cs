@@ -151,10 +151,85 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
 
     #region Playlists
 
+    [JsonIgnore]
+    [MemoryPackIgnore]
+    private readonly Lock _playlistsLock = new();
+
+    [JsonIgnore]
+    [MemoryPackIgnore]
+    private HashSet<string>? _inPlaylists;
+
     public HashSet<string> InPlaylists
     {
-        get => field ??= new HashSet<string>(StringComparer.Ordinal);
-        set;
+        get => Volatile.Read(ref _inPlaylists) ?? InitializeInPlaylists();
+        set
+        {
+            var next = value ?? new HashSet<string>(StringComparer.Ordinal);
+            lock (_playlistsLock)
+                Volatile.Write(ref _inPlaylists, next);
+        }
+    }
+
+    private HashSet<string> InitializeInPlaylists()
+    {
+        var empty = new HashSet<string>(StringComparer.Ordinal);
+        return Interlocked.CompareExchange(ref _inPlaylists, empty, null) ?? empty;
+    }
+
+    /// <summary>
+    /// Thread-safely adds a playlist membership using copy-on-write snapshot publication so concurrent readers never observe in-place mutation.
+    /// </summary>
+    public bool AddPlaylistMembership(string playlistId)
+    {
+        if (string.IsNullOrEmpty(playlistId)) return false;
+
+        lock (_playlistsLock)
+        {
+            var current = Volatile.Read(ref _inPlaylists);
+            if (current != null && current.Contains(playlistId))
+                return false;
+
+            var next = current != null
+                ? new HashSet<string>(current, StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+            next.Add(playlistId);
+            Volatile.Write(ref _inPlaylists, next);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Thread-safely removes a playlist membership using copy-on-write snapshot publication.
+    /// </summary>
+    public bool RemovePlaylistMembership(string playlistId)
+    {
+        if (string.IsNullOrEmpty(playlistId)) return false;
+
+        lock (_playlistsLock)
+        {
+            var current = Volatile.Read(ref _inPlaylists);
+            if (current == null || !current.Contains(playlistId))
+                return false;
+
+            var next = new HashSet<string>(current, StringComparer.Ordinal);
+            next.Remove(playlistId);
+            Volatile.Write(ref _inPlaylists, next);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Thread-safely replaces the playlist membership set with a fresh snapshot.
+    /// </summary>
+    public void ReplacePlaylistMemberships(IEnumerable<string> playlistIds)
+    {
+        ArgumentNullException.ThrowIfNull(playlistIds);
+
+        lock (_playlistsLock)
+        {
+            var next = new HashSet<string>(playlistIds, StringComparer.Ordinal);
+            Volatile.Write(ref _inPlaylists, next);
+        }
     }
 
     #endregion
@@ -312,11 +387,10 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
             if (!string.IsNullOrEmpty(fresh.LocalPath) && fresh.LocalPath != LocalPath)
                 LocalPath = fresh.LocalPath;
 
-            if (!InPlaylists.SetEquals(fresh.InPlaylists))
+            var freshPlaylists = fresh.InPlaylists;
+            if (!InPlaylists.SetEquals(freshPlaylists))
             {
-                InPlaylists.Clear();
-                foreach (var playlistId in fresh.InPlaylists)
-                    InPlaylists.Add(playlistId);
+                ReplacePlaylistMemberships(freshPlaylists);
             }
 
             if (fresh.IsCached && !IsCached)

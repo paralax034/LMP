@@ -3369,7 +3369,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             {
                 if (_registry.TryGet(localTrackIds[i]) is { } existingTrack)
                 {
-                    existingTrack.InPlaylists.Remove(playlist.Id);
+                    existingTrack.RemovePlaylistMembership(playlist.Id);
                     _registry.UpdatePinStatus(existingTrack);
                 }
             }
@@ -3384,7 +3384,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             var remote = fullData.Tracks[i];
             var track = CreateTrackInfo(remote);
             var canonical = _registry.RegisterOrUpdate(track);
-            canonical.InPlaylists.Add(playlist.Id);
+            canonical.AddPlaylistMembership(playlist.Id);
             _registry.UpdatePinStatus(canonical);
 
             canonicalTracks.Add(canonical);
@@ -3558,7 +3558,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             {
                 var track = CreateTrackInfo(remote);
                 var canonical = _registry.RegisterOrUpdate(track);
-                canonical.InPlaylists.Add(playlist.Id);
+                canonical.AddPlaylistMembership(playlist.Id);
                 _registry.UpdatePinStatus(canonical);
                 await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
                 await _playlists.AddTrackAsync(playlist.Id, canonical.Id, CurrentOwnerId, null, ct)
@@ -3630,7 +3630,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         {
             if (_registry.TryGet(trackId) is { } existingTrack)
             {
-                existingTrack.InPlaylists.Remove(playlist.Id);
+                existingTrack.RemovePlaylistMembership(playlist.Id);
                 _registry.UpdatePinStatus(existingTrack);
             }
         }
@@ -3936,7 +3936,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
 
                                     if (_registry.TryGet(trackId) is { } tracked)
                                     {
-                                        tracked.InPlaylists.Add(existing.Id);
+                                        tracked.AddPlaylistMembership(existing.Id);
                                         _registry.UpdatePinStatus(tracked);
                                     }
                                 }

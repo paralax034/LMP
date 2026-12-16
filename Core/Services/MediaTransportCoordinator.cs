@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Threading.Channels;
 
 namespace LMP.Core.Services;
 
@@ -12,12 +13,32 @@ public sealed class MediaTransportCoordinator : IDisposable
     private const long TimelineSyncIntervalMs = 5_000;
     private static readonly TimeSpan SeekStep = TimeSpan.FromSeconds(10);
 
+    private enum TransportWorkKind : byte
+    {
+        State,
+        Capabilities,
+        Timeline,
+        Metadata,
+        Clear
+    }
+
+    private readonly record struct TransportWorkItem(
+        TransportWorkKind Kind,
+        long Generation,
+        PlaybackState State = default,
+        MediaTransportCapabilities Capabilities = default,
+        MediaTransportTimeline Timeline = default,
+        MediaTransportMetadata Metadata = default,
+        string? CoverUrl = null,
+        string? CoverFilePath = null);
+
     private readonly ISystemMediaTransport _transport;
     private readonly PlayerControlService _playerControl;
     private readonly ImageCacheService _imageCache;
     private readonly Lock _coverLock = new();
     private readonly Lock _publishLock = new();
-    private readonly Lock _metadataLock = new();
+    private readonly Channel<TransportWorkItem> _workQueue;
+    private readonly Task _workLoopTask;
 
     private readonly LibraryService? _library;
 
@@ -33,6 +54,9 @@ public sealed class MediaTransportCoordinator : IDisposable
     private bool _hasLastTimeline;
     private MediaTransportTimeline _lastTimeline;
     private long _lastTimelineSyncTick;
+    private bool _hasLastMetadata;
+    private MediaTransportMetadata _lastPublishedMetadata;
+    private string? _lastPublishedCoverUrl;
     private int _disposed;
 
     public MediaTransportCoordinator(
@@ -49,6 +73,10 @@ public sealed class MediaTransportCoordinator : IDisposable
         _playerControl = playerControl;
         _imageCache = imageCache;
         _library = library;
+
+        _workQueue = Channel.CreateUnbounded<TransportWorkItem>(
+            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        _workLoopTask = Task.Run(ProcessTransportWorkAsync);
 
         if (_library != null)
         {
@@ -163,6 +191,9 @@ public sealed class MediaTransportCoordinator : IDisposable
         _hasLastCapabilities = false;
         _lastPublishedState = null;
         _hasLastTimeline = false;
+        _hasLastMetadata = false;
+        _lastPublishedMetadata = default;
+        _lastPublishedCoverUrl = null;
 
         _transport.CommandReceived -= HandleTransportCommand;
         _playerControl.CurrentTrackChanged -= HandleCurrentTrackChanged;
@@ -193,10 +224,22 @@ public sealed class MediaTransportCoordinator : IDisposable
             if (Volatile.Read(ref _disposed) != 0 || !_subscribed)
                 return;
 
-            _hasLastTimeline = false;
+            bool metadataAlreadyPublished = track != null
+                && _hasLastMetadata
+                && string.Equals(_lastPublishedMetadata.TrackId, track.Id, StringComparison.Ordinal)
+                && string.Equals(_lastPublishedMetadata.Title, track.Title ?? string.Empty, StringComparison.Ordinal)
+                && string.Equals(_lastPublishedMetadata.Artist, track.Author ?? string.Empty, StringComparison.Ordinal)
+                && string.Equals(_lastPublishedCoverUrl, track.ThumbnailUrl, StringComparison.Ordinal);
+
             AttachObservedTrackLocked(track);
+
+            if (!metadataAlreadyPublished)
+            {
+                _hasLastTimeline = false;
+                PublishTrackMetadataLocked(track);
+            }
+
             PublishCapabilitiesLocked(track);
-            PublishTrackMetadataLocked(track);
             if (track != null)
                 PublishTimelineIfChangedLocked(new MediaTransportTimeline(TimeSpan.Zero, track.Duration));
         }
@@ -212,7 +255,15 @@ public sealed class MediaTransportCoordinator : IDisposable
             if (Volatile.Read(ref _disposed) != 0 || !_subscribed)
                 return;
 
-            PublishCapabilitiesLocked(_playerControl.CurrentTrack);
+            var currentTrack = _playerControl.CurrentTrack;
+            if (!string.Equals(currentTrack?.Id, _observedTrack?.Id, StringComparison.Ordinal))
+            {
+                _hasLastTimeline = false;
+                AttachObservedTrackLocked(currentTrack);
+                PublishTrackMetadataLocked(currentTrack);
+            }
+
+            PublishCapabilitiesLocked(currentTrack);
             PublishStateAndTimelineLocked(state);
         }
     }
@@ -318,7 +369,12 @@ public sealed class MediaTransportCoordinator : IDisposable
 
         _lastCapabilities = caps;
         _hasLastCapabilities = true;
-        _transport.UpdateCapabilities(caps);
+        // Capabilities and State are deduplicated by _lastCapabilities/_lastPublishedState before enqueueing;
+        // never drop them on _trackGeneration bumps so SMTC never freezes on stale controls or playback status.
+        _workQueue.Writer.TryWrite(new TransportWorkItem(
+            TransportWorkKind.Capabilities,
+            Generation: -1,
+            Capabilities: caps));
     }
 
     private void PublishStateAndTimelineLocked(PlaybackState state)
@@ -327,7 +383,10 @@ public sealed class MediaTransportCoordinator : IDisposable
         if (stateChanged)
         {
             _lastPublishedState = state;
-            _transport.UpdateState(state);
+            _workQueue.Writer.TryWrite(new TransportWorkItem(
+                TransportWorkKind.State,
+                Generation: -1,
+                State: state));
         }
 
         if (_playerControl.CurrentTrack != null
@@ -355,15 +414,15 @@ public sealed class MediaTransportCoordinator : IDisposable
         _lastTimeline = timeline;
         _hasLastTimeline = true;
         Volatile.Write(ref _lastTimelineSyncTick, Environment.TickCount64);
-        _transport.UpdateTimeline(timeline);
+        _workQueue.Writer.TryWrite(new TransportWorkItem(
+            TransportWorkKind.Timeline,
+            Interlocked.Read(ref _trackGeneration),
+            Timeline: timeline));
     }
 
     private void ClearTransportLocked()
     {
-        lock (_metadataLock)
-        {
-            _transport.Clear();
-        }
+        _transport.Clear();
     }
 
     private void PublishTrackMetadataLocked(TrackInfo? track)
@@ -373,7 +432,10 @@ public sealed class MediaTransportCoordinator : IDisposable
 
         if (track == null)
         {
-            ClearTransportLocked();
+            _hasLastMetadata = false;
+            _lastPublishedMetadata = default;
+            _lastPublishedCoverUrl = null;
+            _workQueue.Writer.TryWrite(new TransportWorkItem(TransportWorkKind.Clear, -1));
             return;
         }
 
@@ -383,16 +445,24 @@ public sealed class MediaTransportCoordinator : IDisposable
             track.Author ?? string.Empty);
 
         string? url = track.ThumbnailUrl;
-        if (string.IsNullOrEmpty(url))
-        {
-            _ = Task.Run(() => PublishMetadataIfCurrent(metadata, null, generation, CancellationToken.None));
-            return;
-        }
+        _lastPublishedMetadata = metadata;
+        _lastPublishedCoverUrl = url;
+        _hasLastMetadata = true;
 
+        // Enqueue metadata FIFO ahead of Timeline/State; worker checks disk cache off-UI without blocking _comLock.
+        _workQueue.Writer.TryWrite(new TransportWorkItem(
+            TransportWorkKind.Metadata,
+            generation,
+            Metadata: metadata,
+            CoverUrl: url));
+    }
+
+    private void ScheduleDeferredCoverDownload(in MediaTransportMetadata metadata, string url, long generation)
+    {
         var cts = new CancellationTokenSource();
         lock (_coverLock)
         {
-            if (Volatile.Read(ref _disposed) != 0)
+            if (Volatile.Read(ref _disposed) != 0 || Interlocked.Read(ref _trackGeneration) != generation)
             {
                 cts.Dispose();
                 return;
@@ -400,7 +470,8 @@ public sealed class MediaTransportCoordinator : IDisposable
             _coverCts = cts;
         }
 
-        _ = Task.Run(() => ResolveCoverAndPublishAsync(metadata, url, generation, cts));
+        var capturedMetadata = metadata;
+        _ = Task.Run(() => ResolveCoverAndPublishAsync(capturedMetadata, url, generation, cts));
     }
 
     private async Task ResolveCoverAndPublishAsync(
@@ -415,15 +486,6 @@ public sealed class MediaTransportCoordinator : IDisposable
             if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested || Interlocked.Read(ref _trackGeneration) != generation)
                 return;
 
-            if (_imageCache.TryGetCachedDiskPath(url) is { } diskPath)
-            {
-                PublishMetadataIfCurrent(metadata, diskPath, generation, ct);
-                return;
-            }
-
-            // Clear stale cover immediately while debouncing/downloading the new one
-            PublishMetadataIfCurrent(metadata, null, generation, ct);
-
             if (!await ct.DelayNoThrowAsync(CoverDebounceMs, continueOnCapturedContext: false).ConfigureAwait(false))
                 return;
 
@@ -431,8 +493,14 @@ public sealed class MediaTransportCoordinator : IDisposable
                 return;
 
             string? coverPath = await _imageCache.EnsureCoverDiskPathAsync(url, ct).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(coverPath))
-                PublishMetadataIfCurrent(metadata, coverPath, generation, ct);
+            if (!string.IsNullOrEmpty(coverPath) && !ct.IsCancellationRequested && Interlocked.Read(ref _trackGeneration) == generation)
+            {
+                _workQueue.Writer.TryWrite(new TransportWorkItem(
+                    TransportWorkKind.Metadata,
+                    generation,
+                    Metadata: metadata,
+                    CoverFilePath: coverPath));
+            }
         }
         catch (OperationCanceledException)
         {
@@ -452,23 +520,51 @@ public sealed class MediaTransportCoordinator : IDisposable
         }
     }
 
-    private void PublishMetadataIfCurrent(
-        in MediaTransportMetadata metadata,
-        string? coverFilePath,
-        long expectedGeneration,
-        CancellationToken ct)
+    private async Task ProcessTransportWorkAsync()
     {
-        lock (_metadataLock)
+        await foreach (var item in _workQueue.Reader.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
         {
-            if (Volatile.Read(ref _disposed) != 0
-                || ct.IsCancellationRequested
-                || !_subscribed
-                || Interlocked.Read(ref _trackGeneration) != expectedGeneration)
-            {
-                return;
-            }
+            if (Volatile.Read(ref _disposed) != 0)
+                break;
 
-            _transport.UpdateMetadata(metadata, coverFilePath);
+            try
+            {
+                if (item.Kind != TransportWorkKind.Clear && !_subscribed)
+                    continue;
+
+                if (item.Generation >= 0 && Interlocked.Read(ref _trackGeneration) != item.Generation)
+                    continue;
+
+                switch (item.Kind)
+                {
+                    case TransportWorkKind.Capabilities:
+                        _transport.UpdateCapabilities(item.Capabilities);
+                        break;
+                    case TransportWorkKind.State:
+                        _transport.UpdateState(item.State);
+                        break;
+                    case TransportWorkKind.Timeline:
+                        _transport.UpdateTimeline(item.Timeline);
+                        break;
+                    case TransportWorkKind.Metadata:
+                        string? coverPath = item.CoverFilePath;
+                        if (string.IsNullOrEmpty(coverPath) && !string.IsNullOrEmpty(item.CoverUrl))
+                        {
+                            coverPath = _imageCache.TryGetCachedDiskPath(item.CoverUrl);
+                            if (string.IsNullOrEmpty(coverPath))
+                                ScheduleDeferredCoverDownload(item.Metadata, item.CoverUrl, item.Generation);
+                        }
+                        _transport.UpdateMetadata(item.Metadata, coverPath);
+                        break;
+                    case TransportWorkKind.Clear:
+                        _transport.Clear();
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Debug($"[MediaTransport] Transport work '{item.Kind}' skipped: {ex.Message}");
+            }
         }
     }
 
@@ -550,6 +646,9 @@ public sealed class MediaTransportCoordinator : IDisposable
             return;
 
         _library?.OnInitialized -= HandleLibraryInitialized;
+
+        _workQueue.Writer.TryComplete();
+        try { _workLoopTask.Wait(millisecondsTimeout: 200); } catch { }
 
         DetachWindow();
         _transport.Dispose();

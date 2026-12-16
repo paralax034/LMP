@@ -543,12 +543,21 @@ public sealed partial class LibraryViewModel : ViewModelBase
     {
         if (_isDisposed) return;
 
-        _loadCts?.Cancel();
-        _loadCts?.Dispose();
-        _loadCts = new CancellationTokenSource();
-        var ct = _loadCts.Token;
+        var loadCts = new CancellationTokenSource();
+        var oldCts = Interlocked.Exchange(ref _loadCts, loadCts);
+        oldCts?.Cancel();
 
-        await LoadPlaylistsCoreAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await LoadPlaylistsCoreAsync(loadCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (loadCts.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _loadCts, null, loadCts);
+        }
     }
 
     private async Task LoadPlaylistsCoreAsync(CancellationToken ct)
@@ -1014,9 +1023,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
             _dataChangedTimer?.Stop();
             _dataChangedTimer = null;
 
-            _loadCts?.Cancel();
-            _loadCts?.Dispose();
-            _loadCts = null;
+            Interlocked.Exchange(ref _loadCts, null)?.Cancel();
 
             _syncCts?.Cancel();
             _syncCts?.Dispose();

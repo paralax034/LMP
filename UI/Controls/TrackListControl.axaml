@@ -146,6 +146,7 @@
           <ir:ItemsRepeater x:Name="MainRepeater"
                               ItemsSource="{Binding #Root.Items}"
                               HorizontalCacheLength="0"
+                              VerticalCacheLength="0.3"
                               TextOptions.BaselinePixelAlignment="Unaligned"
                               TextOptions.TextHintingMode="None">
 

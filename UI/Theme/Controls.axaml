@@ -493,7 +493,7 @@
     <Style Selector="MenuItem">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
         <Setter Property="Background" Value="Transparent" />
-        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="{DynamicResource AccentTransparentBrush}" />
         <Setter Property="Padding" Value="10,8" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
@@ -568,7 +568,6 @@
         <Setter Property="Transitions">
             <Transitions>
                 <BrushTransition Property="BorderBrush" Duration="0:0:0.15" />
-                <BrushTransition Property="Background" Duration="0:0:0.15" />
             </Transitions>
         </Setter>
     </Style>
@@ -642,6 +641,7 @@
 
     <Style Selector="MenuItem.danger">
         <Setter Property="Foreground" Value="{DynamicResource SystemErrorBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource SystemErrorTransparentBrush}" />
     </Style>
     <Style Selector="MenuItem.danger > PathIcon">
         <Setter Property="Foreground" Value="{DynamicResource SystemErrorBrush}" />
