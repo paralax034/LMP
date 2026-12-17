@@ -15,7 +15,7 @@ namespace LMP;
 
 public partial class App : Application
 {
-    private static readonly TimeSpan ShutdownWatchdogTimeout = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan ShutdownWatchdogTimeout = TimeSpan.FromSeconds(10);
 
     private SplashWindow? _splash;
     private readonly CancellationTokenSource _appLifetimeCts = new();
@@ -24,6 +24,7 @@ public partial class App : Application
     private volatile bool _uiShown;
     private LibraryService? _library;
     private AudioEngine? _audioEngine;
+    private PlaybackSessionTracker? _playbackSessionTracker;
     private AudioCacheManager? _audioCacheManager;
     private MainWindowViewModel? _mainWindowVM;
 
@@ -168,6 +169,19 @@ public partial class App : Application
                     await audioEngineToDispose.DisposeAsync().ConfigureAwait(false);
                 }
 
+                // Drain listening analytics AFTER AudioEngine emits its final AppExit session and BEFORE LibraryService
+                // closes.
+                var trackerToDispose = Volatile.Read(ref _playbackSessionTracker);
+                if (trackerToDispose != null)
+                {
+                    await trackerToDispose.DisposeAsync().ConfigureAwait(false);
+                }
+
+                if (_uiShown)
+                {
+                    AppEntry.Services.GetService<ListeningAnalyticsService>()?.Dispose();
+                }
+
                 if (_uiShown)
                 {
                     AppEntry.Services.GetService<YoutubeProvider>()?.Dispose();
@@ -241,6 +255,7 @@ public partial class App : Application
 
             // Resolve AudioEngine after LibraryService initialization so saved volume and profile are applied
             Volatile.Write(ref _audioEngine, AppEntry.Services.GetRequiredService<AudioEngine>());
+            Volatile.Write(ref _playbackSessionTracker, AppEntry.Services.GetRequiredService<PlaybackSessionTracker>());
 
             // LANGUAGE SYNCHRONIZATION
             var savedLang = library.Settings.LanguageCode;

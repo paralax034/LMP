@@ -42,6 +42,7 @@ internal static class ServiceRegistration
         services.AddSingleton<IPlaylistRepository, PlaylistRepository>();
         services.AddSingleton<ISettingsRepository, SettingsRepository>();
         services.AddSingleton<INotificationRepository, NotificationRepository>();
+        services.AddSingleton<IPlayStatsRepository, PlayStatsRepository>();
 
         // 1. Centralized network manager (Singleton, automatically initializes SharedHttpClient on first resolution)
         services.AddSingleton(_ =>
@@ -126,6 +127,8 @@ internal static class ServiceRegistration
             return cache;
         });
         services.AddSingleton<AudioEngine>();
+        services.AddSingleton<PlaybackSessionTracker>();
+        services.AddSingleton<ListeningAnalyticsService>();
         services.AddSingleton<DownloadService>();
 
         services.AddSingleton<NotificationService>();

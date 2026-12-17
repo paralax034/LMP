@@ -23,8 +23,9 @@ public interface ISqliteConnectionFactory
     /// Creates, opens a connection, and applies SQLite session memory limits.
     /// </summary>
     /// <param name="ct">Cancellation token for the asynchronous operation.</param>
+    /// <param name="commandTimeoutSeconds">Optional timeout override for this connection.</param>
     /// <returns>An open <see cref="SqliteConnection"/> ready for command execution.</returns>
-    ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken ct = default);
+    ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken ct = default, int? commandTimeoutSeconds = null);
 
     /// <summary>
     /// Forces flushing native SQLite cache pages back to OS RAM.
@@ -77,14 +78,25 @@ public sealed class LowMemorySqliteConnectionFactory : ISqliteConnectionFactory
 
     /// <inheritdoc />
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public async ValueTask<SqliteConnection> OpenConnectionAsync(CancellationToken ct = default)
+    public async ValueTask<SqliteConnection> OpenConnectionAsync(
+        CancellationToken ct = default,
+        int? commandTimeoutSeconds = null)
     {
-        var connection = new SqliteConnection(_connectionString);
-        await connection.OpenAsync(ct).ConfigureAwait(false);
+        var connection = CreateConnection();
+        try
+        {
+            if (commandTimeoutSeconds is int timeout)
+                connection.DefaultTimeout = timeout;
 
-        await ApplySessionPragmasAsync(connection, ct).ConfigureAwait(false);
-
-        return connection;
+            await connection.OpenAsync(ct).ConfigureAwait(false);
+            await ApplySessionPragmasAsync(connection, ct).ConfigureAwait(false);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <inheritdoc />

@@ -392,34 +392,103 @@ internal sealed partial class TrackRepository : ITrackRepository
     }
 
     /// <inheritdoc />
-    public async Task SetLikedAsync(string id, string ownerId, bool liked, DateTime? likedAt = null, CancellationToken ct = default)
+    public async Task SetLikedAsync(
+        string id, string ownerId, bool liked, DateTime? likedAt = null, CancellationToken ct = default)
     {
+        var changedAt = likedAt ?? DateTime.UtcNow;
         await using var connection = await _factory.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var transaction = (SqliteTransaction)await connection
+            .BeginTransactionAsync(ct).ConfigureAwait(false);
 
         await using var cmd = connection.CreateCommand();
-
+        cmd.Transaction = transaction;
         if (liked)
         {
-            cmd.CommandText = """
-                INSERT OR REPLACE INTO LikedTracks (OwnerId, TrackId, LikedAt)
-                VALUES (@ownerId, @id, @likedAt);
-                """;
-            AddParameter(cmd, "@ownerId", ownerId ?? string.Empty);
-            AddParameter(cmd, "@id", id);
-            var timestamp = (likedAt ?? DateTime.UtcNow).ToString("o", CultureInfo.InvariantCulture);
-            AddParameter(cmd, "@likedAt", timestamp);
+            await AddLikeAsync(cmd, ownerId, id, changedAt, changedAt, refreshOrder: false, ct).ConfigureAwait(false);
         }
         else
         {
             cmd.CommandText = $"""
                 DELETE FROM LikedTracks
-                WHERE TrackId = @id
-                  AND {OwnerMatchUnqualifiedSql};
+                WHERE TrackId = @id AND {OwnerMatchUnqualifiedSql};
                 """;
             AddParameter(cmd, "@id", id);
             BindOwnerParameters(cmd, ownerId);
+            if (await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 0)
+                await WriteLikeStatsAsync(cmd, ownerId, id, liked: false, changedAt, ct).ConfigureAwait(false);
         }
 
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task AddLikeAsync(
+        SqliteCommand cmd,
+        string ownerId,
+        string id,
+        DateTime likedAt,
+        DateTime changedAt,
+        bool refreshOrder,
+        CancellationToken ct)
+    {
+        var timestamp = likedAt.ToString("o", CultureInfo.InvariantCulture);
+        string writeOwner = IsGuest(ownerId) ? string.Empty : ownerId;
+        cmd.Parameters.Clear();
+        cmd.CommandText = $"""
+            INSERT INTO LikedTracks (OwnerId, TrackId, LikedAt)
+            SELECT @writeOwner, @id, @likedAt
+            WHERE NOT EXISTS (
+                SELECT 1 FROM LikedTracks WHERE TrackId = @id AND {OwnerMatchUnqualifiedSql}
+            );
+            """;
+        AddParameter(cmd, "@writeOwner", writeOwner);
+        AddParameter(cmd, "@id", id);
+        AddParameter(cmd, "@likedAt", timestamp);
+        BindOwnerParameters(cmd, ownerId);
+        if (await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 0)
+        {
+            await WriteLikeStatsAsync(cmd, ownerId, id, liked: true, changedAt, ct).ConfigureAwait(false);
+        }
+        else if (refreshOrder)
+        {
+            cmd.Parameters.Clear();
+            cmd.CommandText = $"""
+                UPDATE LikedTracks SET LikedAt = @likedAt
+                WHERE TrackId = @id AND {OwnerMatchUnqualifiedSql};
+                """;
+            AddParameter(cmd, "@id", id);
+            AddParameter(cmd, "@likedAt", timestamp);
+            BindOwnerParameters(cmd, ownerId);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task WriteLikeStatsAsync(
+        SqliteCommand cmd,
+        string ownerId,
+        string id,
+        bool liked,
+        DateTime changedAt,
+        CancellationToken ct)
+    {
+        cmd.Parameters.Clear();
+        cmd.CommandText = liked
+            ? """
+                INSERT INTO TrackStats (OwnerId, TrackId, LastLikedUtcMs)
+                VALUES (@ownerId, @id, @utcMs)
+                ON CONFLICT(OwnerId, TrackId) DO UPDATE SET
+                    LastLikedUtcMs = excluded.LastLikedUtcMs,
+                    LastUnlikedUtcMs = NULL,
+                    ConsecutiveEarlySkips = 0;
+                """
+            : """
+                INSERT INTO TrackStats (OwnerId, TrackId, LastUnlikedUtcMs)
+                VALUES (@ownerId, @id, @utcMs)
+                ON CONFLICT(OwnerId, TrackId) DO UPDATE SET
+                    LastUnlikedUtcMs = excluded.LastUnlikedUtcMs;
+                """;
+        AddParameter(cmd, "@ownerId", IsGuest(ownerId) ? string.Empty : ownerId);
+        AddParameter(cmd, "@id", id);
+        AddParameter(cmd, "@utcMs", new DateTimeOffset(changedAt).ToUnixTimeMilliseconds());
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
@@ -439,36 +508,13 @@ internal sealed partial class TrackRepository : ITrackRepository
         {
             await using var cmd = connection.CreateCommand();
             cmd.Transaction = transaction;
-            cmd.CommandText = """
-                INSERT OR REPLACE INTO LikedTracks (OwnerId, TrackId, LikedAt)
-                VALUES (@ownerId, @id, @likedAt);
-                """;
-
-            var pOwner = cmd.CreateParameter();
-            pOwner.ParameterName = "@ownerId";
-            pOwner.Value = ownerId ?? string.Empty;
-            cmd.Parameters.Add(pOwner);
-
-            var pId = cmd.CreateParameter();
-            pId.ParameterName = "@id";
-            cmd.Parameters.Add(pId);
-
-            var pLikedAt = cmd.CreateParameter();
-            pLikedAt.ParameterName = "@likedAt";
-            cmd.Parameters.Add(pLikedAt);
 
             var baseTime = DateTime.UtcNow;
-
             for (int i = 0; i < trackIds.Count; i++)
             {
-                pId.Value = trackIds[i];
-
-                var timestamp = preserveOrder
-                    ? baseTime.AddSeconds(-i)
-                    : baseTime;
-
-                pLikedAt.Value = timestamp.ToString("o", CultureInfo.InvariantCulture);
-                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                var likedAt = preserveOrder ? baseTime.AddSeconds(-i) : baseTime;
+                await AddLikeAsync(cmd, ownerId, trackIds[i], likedAt, baseTime, refreshOrder: true, ct)
+                    .ConfigureAwait(false);
             }
 
             await transaction.CommitAsync(ct).ConfigureAwait(false);

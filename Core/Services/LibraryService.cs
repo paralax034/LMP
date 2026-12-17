@@ -41,6 +41,7 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
 
     public event Action? OnDataChanged;
     public event Action<TrackInfo>? OnTrackUpdated;
+    public event Action<string, bool>? OnLikeStateChanged;
     public event Action? OnAccountHydrated;
     public event Action? OnInitialized;
 
@@ -385,6 +386,7 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     /// <param name="ct">Cancellation token for the asynchronous operation.</param>
     public async Task SetLikeStateAsync(TrackInfo track, bool isLiked, CancellationToken ct = default)
     {
+        string ownerId = CurrentOwnerId;
         var canonical = _registry.RegisterOrUpdate(track, hasUserContext: true);
 
         // Optimistic L1 state is set before waiting for the gate: UI reflects the click instantly
@@ -397,9 +399,11 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
             bool latestLiked = canonical.IsLiked;
 
             await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
-            await _tracks.SetLikedAsync(canonical.Id, CurrentOwnerId, latestLiked, ct: ct).ConfigureAwait(false);
+            await _tracks.SetLikedAsync(canonical.Id, ownerId, latestLiked, ct: ct).ConfigureAwait(false);
 
-            var updatedPlaylists = await _playlists.GetPlaylistsForTrackAsync(canonical.Id, CurrentOwnerId, ct).ConfigureAwait(false);
+
+            var updatedPlaylists = await _playlists.GetPlaylistsForTrackAsync(canonical.Id, ownerId, ct)
+                .ConfigureAwait(false);
             if (canonical.IsLiked)
                 updatedPlaylists.Add(LikedPlaylistId);
             else
@@ -415,6 +419,7 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
 
         OnDataChanged?.Invoke();
         OnTrackUpdated?.Invoke(canonical);
+        OnLikeStateChanged?.Invoke(canonical.Id, canonical.IsLiked);
     }
 
     /// <summary>

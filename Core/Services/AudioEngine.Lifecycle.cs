@@ -96,7 +96,7 @@ public sealed partial class AudioEngine
 
         lock (_playerDispatchLock)
         {
-            EndPlaybackSessionLocked(TrackEndReason.Error);
+            EndPlaybackSessionLocked(TrackEndReason.Error, PlayEndReason.Error);
 
             _playIntent = false;
             Interlocked.Increment(ref _pauseEpoch);
@@ -331,7 +331,7 @@ public sealed partial class AudioEngine
 
         lock (_playerDispatchLock)
         {
-            EndPlaybackSessionLocked(TrackEndReason.Stopped);
+            EndPlaybackSessionLocked(TrackEndReason.Stopped, PlayEndReason.AppExit);
         }
 
         _lifecycleEvents.Writer.TryComplete();
@@ -435,7 +435,7 @@ public sealed partial class AudioEngine
 
         lock (_playerDispatchLock)
         {
-            EndPlaybackSessionLocked(TrackEndReason.Stopped);
+            EndPlaybackSessionLocked(TrackEndReason.Stopped, PlayEndReason.AppExit);
         }
 
         _lifecycleEvents.Writer.TryComplete();

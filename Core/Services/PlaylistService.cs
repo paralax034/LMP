@@ -21,6 +21,7 @@ public sealed class PlaylistService
 
     public event Action<Playlist>? OnPlaylistChanged;
     public event Action<string>? OnPlaylistRemoved;
+    public event Action<string, IReadOnlyList<string>>? OnTracksAddedToPlaylist;
 
     private string CurrentOwnerId => _auth.State.DisplayId;
 
@@ -575,18 +576,25 @@ public sealed class PlaylistService
 
         if (playlistId == LibraryService.LikedPlaylistId)
         {
+            string ownerId = CurrentOwnerId;
+            var likedTrackIds = new List<string>(tracks.Count);
+
             for (int i = 0; i < tracks.Count; i++)
             {
                 var canonical = _registry.RegisterOrUpdate(tracks[i]);
                 bool wasLiked = canonical.IsLiked;
                 await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
-                await _tracks.SetLikedAsync(canonical.Id, CurrentOwnerId, true, ct: ct).ConfigureAwait(false);
+                await _tracks.SetLikedAsync(canonical.Id, ownerId, true, ct: ct).ConfigureAwait(false);
+
                 canonical.SetLikedState(true);
                 canonical.AddPlaylistMembership(LibraryService.LikedPlaylistId);
                 _registry.UpdatePinStatus(canonical);
+                likedTrackIds.Add(canonical.Id);
 
                 _syncService.EnqueueLikeMutation(canonical.Id, targetLiked: true, baselineLiked: wasLiked);
             }
+
+            OnTracksAddedToPlaylist?.Invoke(playlistId, likedTrackIds);
 
             var likedPlaylist = await GetPlaylistAsync(LibraryService.LikedPlaylistId, ct).ConfigureAwait(false);
             if (likedPlaylist != null)
@@ -626,6 +634,7 @@ public sealed class PlaylistService
             _syncService.EnqueueAddTracks(playlist, trackIds);
         }
 
+        OnTracksAddedToPlaylist?.Invoke(playlistId, trackIds);
         OnPlaylistChanged?.Invoke(playlist);
     }
 
@@ -652,6 +661,7 @@ public sealed class PlaylistService
 
         if (playlistId == LibraryService.LikedPlaylistId)
         {
+            string ownerId = CurrentOwnerId;
             for (int i = 0; i < tracks.Count; i++)
             {
                 var canonical = _registry.RegisterOrUpdate(tracks[i]);
@@ -659,7 +669,7 @@ public sealed class PlaylistService
                 canonical.SetLikedState(false);
 
                 await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
-                await _tracks.SetLikedAsync(canonical.Id, CurrentOwnerId, false, ct: ct).ConfigureAwait(false);
+                await _tracks.SetLikedAsync(canonical.Id, ownerId, false, ct: ct).ConfigureAwait(false);
                 canonical.RemovePlaylistMembership(LibraryService.LikedPlaylistId);
                 _registry.UpdatePinStatus(canonical);
 

@@ -33,7 +33,12 @@ public sealed partial class AudioEngine
                             break;
 
                         case PlayCurrentIndexCommand pci:
-                            await PlayCurrentIndexAsync(pci.Session, startPlaying: pci.StartPlaying, pauseEpoch: pci.PauseEpoch).ConfigureAwait(false);
+                            await PlayCurrentIndexAsync(
+                                pci.Session,
+                                startPlaying: pci.StartPlaying,
+                                pauseEpoch: pci.PauseEpoch,
+                                startReason: pci.StartReason,
+                                previousEndReason: pci.PreviousEndReason).ConfigureAwait(false);
                             break;
 
                         case NavigateCommand nav:
@@ -102,6 +107,9 @@ public sealed partial class AudioEngine
             Volatile.Write(ref _cacheRetryCount, 0);
         }
 
+        PlaySource resolvedSource = cmd.Source;
+        string? resolvedSourceId = cmd.SourceId;
+
         lock (_queueLock)
         {
             int idx = FindTrackIndexById(_queue, cmd.Track.Id);
@@ -117,13 +125,28 @@ public sealed partial class AudioEngine
                 _currentIndex = 0;
             }
 
-            _queueSource = TransitionOnPlayTrack(_queueSource, ref _queueSourceGeneration, wasInQueue: idx >= 0);
+            _queueSource = TransitionOnPlayTrack(
+                _queueSource, ref _queueSourceGeneration,
+                wasInQueue: idx >= 0, analyticsSource: cmd.Source);
             RecalculateQueuePurityLocked();
             InvalidateQueueSnapshot();
+
+            if (resolvedSource == PlaySource.Unknown)
+                (resolvedSource, resolvedSourceId) = InferPlaySource(_queueSource, cmd.Track.Id, wasInQueue: idx >= 0);
         }
 
         RaiseOnUI(_raiseQueueChangedOnUIDelegate);
-        await PlayCurrentIndexAsync(cmd.Session, cmd.SeekPosition, startPlaying: true, isRetry: cmd.IsRetry, pauseEpoch: cmd.PauseEpoch, bypassLocalDownload: cmd.BypassLocalDownload).ConfigureAwait(false);
+        await PlayCurrentIndexAsync(
+            cmd.Session,
+            cmd.SeekPosition,
+            startPlaying: true,
+            isRetry: cmd.IsRetry,
+            pauseEpoch: cmd.PauseEpoch,
+            bypassLocalDownload: cmd.BypassLocalDownload,
+            startReason: cmd.StartReason,
+            previousEndReason: cmd.PreviousEndReason,
+            source: resolvedSource,
+            sourceId: resolvedSourceId).ConfigureAwait(false);
     }
 
     private async Task HandleStartQueueAsync(StartQueueCommand cmd)
@@ -131,6 +154,9 @@ public sealed partial class AudioEngine
         if (_session.IsStale(cmd.Session)) return;
 
         Volatile.Write(ref _cacheRetryCount, 0);
+
+        PlaySource resolvedSource = cmd.Source;
+        string? resolvedSourceId = cmd.SourceId;
 
         lock (_queueLock)
         {
@@ -143,7 +169,8 @@ public sealed partial class AudioEngine
                 ref _queueSourceGeneration,
                 _queue,
                 cmd.PlaylistId,
-                cmd.PlaylistName);
+                cmd.PlaylistName,
+                analyticsSource: cmd.Source);
 
             if (ShuffleEnabled && _queue.Count > 1)
             {
@@ -155,10 +182,20 @@ public sealed partial class AudioEngine
 
             RecalculateQueuePurityLocked();
             InvalidateQueueSnapshot();
+
+            if (resolvedSource == PlaySource.Unknown)
+                (resolvedSource, resolvedSourceId) =
+                    InferPlaySource(_queueSource, cmd.StartTrack.Id, wasInQueue: false);
         }
 
         RaiseOnUI(_raiseQueueChangedOnUIDelegate);
-        await PlayCurrentIndexAsync(cmd.Session, pauseEpoch: cmd.PauseEpoch).ConfigureAwait(false);
+        await PlayCurrentIndexAsync(
+            cmd.Session,
+            pauseEpoch: cmd.PauseEpoch,
+            startReason: PlayStartReason.ManualClick,
+            previousEndReason: PlayEndReason.UserSwitch,
+            source: resolvedSource,
+            sourceId: resolvedSourceId).ConfigureAwait(false);
     }
 
     private async Task HandleReorderQueueAndPlayAsync(ReorderQueueAndPlayCommand cmd)
@@ -241,15 +278,28 @@ public sealed partial class AudioEngine
                 session = BeginNewSession();
             }
 
+            PlayEndReason previousEndReason = cmd.Forward
+                ? (cmd.UserInitiated ? PlayEndReason.UserNext : PlayEndReason.NaturalEnd)
+                : PlayEndReason.UserPrev;
+
+            PlayStartReason nextStartReason = !cmd.Forward
+                ? PlayStartReason.Prev
+                : (!cmd.UserInitiated && RepeatMode == RepeatMode.One
+                    ? PlayStartReason.Repeat
+                    : PlayStartReason.AutoNext);
+
             await PlayCurrentIndexAsync(
                 session,
                 startPlaying: !canMove || cmd.StartPlaying,
-                pauseEpoch: cmd.PauseEpoch).ConfigureAwait(false);
+                pauseEpoch: cmd.PauseEpoch,
+                startReason: nextStartReason,
+                previousEndReason: previousEndReason).ConfigureAwait(false);
             return;
         }
 
         if (!cmd.Forward && _player.State != PlaybackState.Stopped)
         {
+            RecordSeekBackIfApplicable(_player.Position, TimeSpan.Zero);
             Volatile.Write(ref _lastSwitchPositionTicks, 0);
             await _player.SeekAsync(TimeSpan.Zero).ConfigureAwait(false);
         }
@@ -277,13 +327,19 @@ public sealed partial class AudioEngine
         bool startPlaying = true,
         bool isRetry = false,
         int pauseEpoch = -1,
-        bool bypassLocalDownload = false)
+        bool bypassLocalDownload = false,
+        PlayStartReason startReason = PlayStartReason.ManualClick,
+        PlayEndReason previousEndReason = PlayEndReason.UserSwitch,
+        PlaySource source = PlaySource.Unknown,
+        string? sourceId = null)
     {
         TrackInfo? track;
         lock (_queueLock)
         {
             if (_currentIndex < 0 || _currentIndex >= _queue.Count) return Task.CompletedTask;
             track = _queue[_currentIndex];
+            if (source == PlaySource.Unknown && _queueSource.AnalyticsSource != PlaySource.Unknown)
+                source = _queueSource.AnalyticsSource;
         }
 
         if (track == null || IsSealedFailedTrack(track.Id)) return Task.CompletedTask;
@@ -292,10 +348,59 @@ public sealed partial class AudioEngine
         // Do not block the actor thread waiting for the previous canceled task:
         // cancellation of the old session was already initiated via CancellationTokenSource in BeginNewSession().
         // The new task starts instantly, while the canceled one completes asynchronously on the ThreadPool.
-        var playTask = PlayTrackCoreAsync(track, session, GetSessionToken(), seekPosition, startPlaying, isRetry, pauseEpoch, bypassLocalDownload);
+        var playTask = PlayTrackCoreAsync(
+            track,
+            session,
+            GetSessionToken(),
+            seekPosition,
+            startPlaying,
+            isRetry,
+            pauseEpoch,
+            bypassLocalDownload,
+            startReason,
+            previousEndReason,
+            source,
+            sourceId);
         Volatile.Write(ref _activePlayTask, playTask);
 
         return Task.CompletedTask;
+    }
+
+    private static (PlaySource Source, string? SourceId) InferPlaySource(
+        QueueSource queueSource,
+        string trackId,
+        bool wasInQueue)
+    {
+        if (queueSource.Kind == QueueSourceKind.Playlist)
+        {
+            return string.Equals(queueSource.Id, LibraryService.LikedPlaylistId, StringComparison.Ordinal)
+                ? (PlaySource.Liked, LibraryService.LikedPlaylistId)
+                : (PlaySource.Playlist, queueSource.Id);
+        }
+
+        if (queueSource.AnalyticsSource != PlaySource.Unknown)
+            return (queueSource.AnalyticsSource, null);
+
+        if (trackId.StartsWith("local_", StringComparison.Ordinal))
+            return (PlaySource.Local, null);
+
+        return wasInQueue ? (PlaySource.Queue, null) : (PlaySource.Unknown, null);
+    }
+
+    private static PlaybackMedium ResolvePlaybackMedium(
+        TrackInfo track,
+        ResolvedStreamDescriptor descriptor,
+        bool bypassLocalDownload)
+    {
+        if (ShouldUseLocalDownload(track, bypassLocalDownload)
+            || track.Id.StartsWith("local_", StringComparison.Ordinal))
+        {
+            return PlaybackMedium.LocalFile;
+        }
+
+        return descriptor.Origin is StreamSource.DiskCacheFull or StreamSource.DiskCachePartial
+            ? PlaybackMedium.DiskCache
+            : PlaybackMedium.Network;
     }
 
     /// <summary>
@@ -309,7 +414,11 @@ public sealed partial class AudioEngine
        bool startPlaying = true,
        bool isRetry = false,
        int pauseEpoch = -1,
-       bool bypassLocalDownload = false)
+       bool bypassLocalDownload = false,
+       PlayStartReason startReason = PlayStartReason.ManualClick,
+       PlayEndReason previousEndReason = PlayEndReason.UserSwitch,
+       PlaySource source = PlaySource.Unknown,
+       string? sourceId = null)
     {
         if (_session.IsStaleOrCancelled(session, ct) || IsSealedFailedTrack(track.Id))
             return;
@@ -334,7 +443,7 @@ public sealed partial class AudioEngine
             // Keep existing audio alive only on cache recovery retries; re-clicking the active track resets it.
             if (!isRetry)
             {
-                EndPlaybackSessionLocked(TrackEndReason.Skipped);
+                EndPlaybackSessionLocked(TrackEndReason.Skipped, previousEndReason);
 
                 StreamInfo = AudioStreamInfo.Empty;
                 Volatile.Write(ref _lastSwitchPositionTicks, seekPosition?.Ticks ?? 0);
@@ -432,6 +541,13 @@ public sealed partial class AudioEngine
                     ct.ThrowIfCancellationRequested();
 
                     var descriptor = await ResolveStreamAsync(track, ct, seekPosition, bypassLocalDownload).ConfigureAwait(false);
+                    var playbackMedium = ResolvePlaybackMedium(track, descriptor, bypassLocalDownload);
+
+                    var effectiveSource = source;
+                    var effectiveSourceId = sourceId;
+                    if (effectiveSource == PlaySource.Unknown)
+                        (effectiveSource, effectiveSourceId) =
+                            InferPlaySource(QueueSource, track.Id, wasInQueue: false);
 
                     if (descriptor.HasPerceptualLufs)
                     {
@@ -454,7 +570,7 @@ public sealed partial class AudioEngine
                         if (!_playIntent)
                         {
                             if (isRetry)
-                                TrySyncActivePlaybackSessionLocked(track, session);
+                                TrySyncActivePlaybackSessionLocked(track, session, updatedMedium: playbackMedium);
 
                             Log.Debug($"[AudioEngine] PlayTrackCore paused before pipeline start: {track.Id}");
                             return;
@@ -469,10 +585,19 @@ public sealed partial class AudioEngine
                     lock (_playerDispatchLock)
                     {
                         if (!_session.IsStaleOrCancelled(session, ct)
-                            && !(isRetry && TrySyncActivePlaybackSessionLocked(track, session, resumeClockIfPlaying: true))
+                            && !(isRetry && TrySyncActivePlaybackSessionLocked(
+                                track, session, resumeClockIfPlaying: true, updatedMedium: playbackMedium))
                             && _playIntent)
                         {
-                            BeginPlaybackSessionLocked(track, session, isPlayingNow: _player.State == PlaybackState.Playing);
+                            BeginPlaybackSessionLocked(
+                                track,
+                                session,
+                                isPlayingNow: _player.State == PlaybackState.Playing,
+                                startReason: startReason,
+                                previousEndReason: previousEndReason,
+                                source: effectiveSource,
+                                sourceId: effectiveSourceId,
+                                medium: playbackMedium);
                         }
                     }
 
@@ -525,7 +650,7 @@ public sealed partial class AudioEngine
                 Log.Warn($"[AudioEngine] Playback startup aborted: {ex.Message}");
                 lock (_playerDispatchLock)
                 {
-                    EndPlaybackSessionLocked(TrackEndReason.Error);
+                    EndPlaybackSessionLocked(TrackEndReason.Error, PlayEndReason.Error);
                     _playIntent = false;
                     Interlocked.Increment(ref _pauseEpoch);
                     _player.Stop();
@@ -610,6 +735,8 @@ public sealed partial class AudioEngine
 
     private void HandlePlayerStateChanged(PlaybackState state)
     {
+        QueueSource? snapshotSource = state == PlaybackState.Playing ? QueueSource : null;
+
         // Ignore delayed Paused events from an evicted/stopped track while a new track is preparing.
         lock (_playerDispatchLock)
         {
@@ -619,18 +746,36 @@ public sealed partial class AudioEngine
                 if (_activePlaybackTrack is { } activeTrack)
                 {
                     CaptureBestTotalDurationLocked(activeTrack);
-                    if (_activePlaybackPlayingSinceTick == 0)
-                        _activePlaybackPlayingSinceTick = Environment.TickCount64;
+                    HandleResumeOrStartClockLocked();
                 }
                 else if (Volatile.Read(ref _manualLoadingFlag) == 0 && CurrentTrack is { } currentTrack)
                 {
-                    BeginPlaybackSessionLocked(currentTrack, _session.Current, isPlayingNow: true);
+                    var (inferredSource, inferredSourceId) = snapshotSource != null
+                        ? InferPlaySource(snapshotSource, currentTrack.Id, wasInQueue: false)
+                        : (PlaySource.Unknown, null);
+
+                    BeginPlaybackSessionLocked(
+                        currentTrack,
+                        _session.Current,
+                        isPlayingNow: true,
+                        startReason: PlayStartReason.Restored,
+                        previousEndReason: PlayEndReason.UserSwitch,
+                        source: inferredSource,
+                        sourceId: inferredSourceId);
                 }
             }
             else
             {
                 if (_activePlaybackTrack != null)
-                    AccumulatePlayingTimeLocked(Environment.TickCount64);
+                {
+                    AccumulatePlayingTimeLocked();
+                    if (state == PlaybackState.Paused
+                        && _activePlaybackStartedAtUnixMs > 0
+                        && _activePlaybackPausedSinceTick == 0)
+                    {
+                        _activePlaybackPausedSinceTick = Environment.TickCount64;
+                    }
+                }
 
                 if (state == PlaybackState.Paused
                     && Volatile.Read(ref _manualLoadingFlag) == 0
@@ -677,7 +822,7 @@ public sealed partial class AudioEngine
             replaceSeq = Volatile.Read(ref _queueReplaceSeq);
             pauseEpoch = Volatile.Read(ref _pauseEpoch);
 
-            EndPlaybackSessionLocked(TrackEndReason.Completed);
+            EndPlaybackSessionLocked(TrackEndReason.Completed, PlayEndReason.NaturalEnd);
         }
 
         EnqueueCommand(new NavigateCommand(
@@ -709,10 +854,24 @@ public sealed partial class AudioEngine
             if (_activePlaybackEngineSession != currentSession)
                 return;
 
-            EndPlaybackSessionLocked(TrackEndReason.Completed);
+            var prevSource = _activePlaybackSource;
+            var prevSourceId = _activePlaybackSourceId;
+            var prevMedium = _activePlaybackMedium;
+
+            EndPlaybackSessionLocked(TrackEndReason.Completed, PlayEndReason.NaturalEnd);
 
             if (restartedPlaying)
-                BeginPlaybackSessionLocked(activeTrack, currentSession, isPlayingNow: _player.State == PlaybackState.Playing);
+            {
+                BeginPlaybackSessionLocked(
+                    activeTrack,
+                    currentSession,
+                    isPlayingNow: _player.State == PlaybackState.Playing,
+                    startReason: PlayStartReason.Repeat,
+                    previousEndReason: PlayEndReason.NaturalEnd,
+                    source: prevSource,
+                    sourceId: prevSourceId,
+                    medium: prevMedium);
+            }
         }
     }
 

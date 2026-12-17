@@ -28,8 +28,9 @@ public sealed partial class AudioEngine
             clamped = Math.Clamp(
                 (int)Math.Round(value), 0,
                 Math.Max(_library.Settings.MaxVolumeLimit, 100));
-            _volumePercent = clamped;
+            Volatile.Write(ref _volumePercent, clamped);
         }
+        OnVolumeAudibilityChanged();
         ApplyGainToPipeline();
         if (clamped != Volatile.Read(ref _lastSavedVolume))
             NotifyPersistenceNeeded();
@@ -40,8 +41,10 @@ public sealed partial class AudioEngine
     {
         lock (_volumeLock)
         {
-            if (_volumePercent > newMaxVolume) _volumePercent = newMaxVolume;
+            if (_volumePercent > newMaxVolume)
+                Volatile.Write(ref _volumePercent, newMaxVolume);
         }
+        OnVolumeAudibilityChanged();
         ApplyGainToPipeline();
         RaiseOnUI(() => OnMaxVolumeChanged?.Invoke(newMaxVolume));
     }
@@ -82,11 +85,13 @@ public sealed partial class AudioEngine
         var settings = _library.Settings;
         lock (_volumeLock)
         {
-            _volumePercent = settings.Volume >= 0
+            int initial = settings.Volume >= 0
                 ? Math.Clamp(settings.Volume, 0, Math.Max(settings.MaxVolumeLimit, 100))
                 : 50;
-            _lastSavedVolume = _volumePercent;
+            Volatile.Write(ref _volumePercent, initial);
+            _lastSavedVolume = initial;
         }
+        OnVolumeAudibilityChanged();
         ApplyGainToPipeline();
     }
 

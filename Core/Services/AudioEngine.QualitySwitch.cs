@@ -164,15 +164,26 @@ public sealed partial class AudioEngine
                     }
 
                     await switchPlayTask.ConfigureAwait(false);
+                    var switchedMedium = ResolvePlaybackMedium(cmd.Track, d, bypassLocalDownload: false);
 
                     lock (_playerDispatchLock)
                     {
                         if (!_session.IsStaleOrCancelled(cmd.Session, ct)
-                            && !TrySyncActivePlaybackSessionLocked(cmd.Track, cmd.Session, resumeClockIfPlaying: true)
+                            && !TrySyncActivePlaybackSessionLocked(
+                                cmd.Track,
+                                cmd.Session,
+                                resumeClockIfPlaying: true,
+                                updatedMedium: switchedMedium)
                             && _playIntent
                             && _player.State == PlaybackState.Playing)
                         {
-                            BeginPlaybackSessionLocked(cmd.Track, cmd.Session, isPlayingNow: true);
+                            BeginPlaybackSessionLocked(
+                                cmd.Track,
+                                cmd.Session,
+                                isPlayingNow: true,
+                                startReason: PlayStartReason.Restored,
+                                previousEndReason: PlayEndReason.UserSwitch,
+                                medium: switchedMedium);
                         }
                     }
 

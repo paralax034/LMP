@@ -13,7 +13,7 @@ public static class DatabaseExtensions
     /// <summary>
     /// Current version of the database schema.
     /// </summary>
-    public const int CurrentDbVersion = 7;
+    public const int CurrentDbVersion = 8;
 
     private const int SqliteBusy = 5;
     private const int SqliteLocked = 6;
@@ -130,19 +130,22 @@ public static class DatabaseExtensions
             "RetryCount" INTEGER NOT NULL DEFAULT 0,
             CONSTRAINT "PK_CloudMutationOutbox" PRIMARY KEY ("TargetId", "OwnerId")
         );
+
         """;
 
     /// <summary>
     /// Idempotent DDL script for schema indexes; executes only after all indexed columns are present.
     /// </summary>
     private const string IndexesDdl = """
-        CREATE INDEX IF NOT EXISTS "IX_CloudMutationOutbox_OwnerId_UpdatedAtTicks" ON "CloudMutationOutbox" ("OwnerId", "UpdatedAtTicks");
+        CREATE INDEX IF NOT EXISTS "IX_CloudMutationOutbox_OwnerId_UpdatedAtTicks"
+                    ON "CloudMutationOutbox" ("OwnerId", "UpdatedAtTicks");
         CREATE INDEX IF NOT EXISTS "IX_LikedTracks_OwnerId" ON "LikedTracks" ("OwnerId");
         CREATE INDEX IF NOT EXISTS "IX_LikedTracks_TrackId" ON "LikedTracks" ("TrackId");
         CREATE INDEX IF NOT EXISTS "IX_Notifications_CreatedAt" ON "Notifications" ("CreatedAt");
         CREATE INDEX IF NOT EXISTS "IX_Notifications_IsRead" ON "Notifications" ("IsRead");
         CREATE INDEX IF NOT EXISTS "IX_Playlists_OwnerId" ON "Playlists" ("OwnerId");
-        CREATE INDEX IF NOT EXISTS "IX_PlaylistTracks_PlaylistId_Position" ON "PlaylistTracks" ("PlaylistId", "Position");
+        CREATE INDEX IF NOT EXISTS "IX_PlaylistTracks_PlaylistId_Position"
+            ON "PlaylistTracks" ("PlaylistId", "Position");
         CREATE INDEX IF NOT EXISTS "IX_PlaylistTracks_TrackId" ON "PlaylistTracks" ("TrackId");
         CREATE INDEX IF NOT EXISTS "IX_RecentlyPlayed_OwnerId" ON "RecentlyPlayed" ("OwnerId");
         CREATE INDEX IF NOT EXISTS "IX_RecentlyPlayed_PlayedAt" ON "RecentlyPlayed" ("PlayedAt");
@@ -152,6 +155,52 @@ public static class DatabaseExtensions
         CREATE INDEX IF NOT EXISTS "IX_Tracks_UpdatedAt" ON "Tracks" ("UpdatedAt");
         """;
 
+    private const string PlayStatsDdl = """
+        CREATE TABLE IF NOT EXISTS "PlaySessions" (
+            "Id" INTEGER NOT NULL CONSTRAINT "PK_PlaySessions" PRIMARY KEY AUTOINCREMENT,
+            "OwnerId" TEXT NOT NULL,
+            "TrackId" TEXT NOT NULL,
+            "StartedAtUnixMs" INTEGER NOT NULL,
+            "EndedAtUnixMs" INTEGER NOT NULL,
+            "LocalOffsetMinutes" INTEGER NOT NULL,
+            "PlayedMs" INTEGER NOT NULL,
+            "DurationMs" INTEGER NOT NULL,
+            "MaxPositionMs" INTEGER NOT NULL,
+            "SeekBackCount" INTEGER NOT NULL DEFAULT 0,
+            "StartReason" INTEGER NOT NULL,
+            "EndReason" INTEGER NOT NULL,
+            "Outcome" INTEGER NOT NULL,
+            "Source" INTEGER NOT NULL,
+            "SourceId" TEXT NULL,
+            "PlaybackMedium" INTEGER NOT NULL,
+            "Flags" INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS "TrackStats" (
+            "OwnerId" TEXT NOT NULL,
+            "TrackId" TEXT NOT NULL,
+            "TotalPlayedMs" INTEGER NOT NULL DEFAULT 0,
+            "ValidPlayCount" INTEGER NOT NULL DEFAULT 0,
+            "ManualPlayCount" INTEGER NOT NULL DEFAULT 0,
+            "AutoEarlySkipCount" INTEGER NOT NULL DEFAULT 0,
+            "ConsecutiveEarlySkips" INTEGER NOT NULL DEFAULT 0,
+            "TotalSeekBacks" INTEGER NOT NULL DEFAULT 0,
+            "FirstPlayedUtcMs" INTEGER NOT NULL DEFAULT 0,
+            "LastPlayedUtcMs" INTEGER NOT NULL DEFAULT 0,
+            "LastCompletedUtcMs" INTEGER NULL,
+            "LastSkippedUtcMs" INTEGER NULL,
+            "LastUnlikedUtcMs" INTEGER NULL,
+            "LastLikedUtcMs" INTEGER NULL,
+            "IsExcludedFromStats" INTEGER NOT NULL DEFAULT 0,
+            CONSTRAINT "PK_TrackStats" PRIMARY KEY ("OwnerId", "TrackId")
+        );
+
+        CREATE INDEX IF NOT EXISTS "IX_PlaySessions_OwnerId_StartedAtUnixMs"
+            ON "PlaySessions" ("OwnerId", "StartedAtUnixMs" DESC);
+        CREATE INDEX IF NOT EXISTS "IX_PlaySessions_OwnerId_TrackId_StartedAtUnixMs"
+            ON "PlaySessions" ("OwnerId", "TrackId", "StartedAtUnixMs" DESC);
+        """;
+
     public static async Task EnsureTablesCreatedAsync(this SqliteConnection context, CancellationToken ct = default)
     {
         bool closeOnExit = await EnsureConnectionOpenAsync(context, ct).ConfigureAwait(false);
@@ -159,6 +208,7 @@ public static class DatabaseExtensions
         {
             await ExecuteSqlAsync(context, TablesDdl, ct).ConfigureAwait(false);
             await ExecuteSqlAsync(context, IndexesDdl, ct).ConfigureAwait(false);
+            await ExecuteSqlAsync(context, PlayStatsDdl, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -320,9 +370,12 @@ public static class DatabaseExtensions
                     "RetryCount" INTEGER NOT NULL DEFAULT 0,
                     CONSTRAINT "PK_CloudMutationOutbox" PRIMARY KEY ("TargetId", "OwnerId")
                 );
-                CREATE INDEX IF NOT EXISTS "IX_CloudMutationOutbox_OwnerId_UpdatedAtTicks" ON "CloudMutationOutbox" ("OwnerId", "UpdatedAtTicks");
+                CREATE INDEX IF NOT EXISTS "IX_CloudMutationOutbox_OwnerId_UpdatedAtTicks"
+                    ON "CloudMutationOutbox" ("OwnerId", "UpdatedAtTicks");
+
                 """;
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await ExecuteSqlAsync(context, PlayStatsDdl, ct).ConfigureAwait(false);
         }
         finally
         {
@@ -601,25 +654,14 @@ public static class DatabaseExtensions
             return false;
         }
 
-        if (!fastMode)
-        {
-            try
-            {
-                var bakPath = dbPath + ".bak";
-                CreateConsistentBackup(dbPath, bakPath);
-                Log.Info($"[DB] Safety backup created: {bakPath}");
-            }
-            catch (Exception ex)
-            {
-                Log.Warn($"[DB] Failed to create safety database backup: {ex.Message}");
-            }
-        }
+        bool safetyBackupCreated = false;
+        var connectionFactory = services.GetRequiredService<ISqliteConnectionFactory>();
 
         for (int attempt = 1; ; attempt++)
         {
             try
             {
-                return MigrateExistingDatabase(services, fastMode);
+                return MigrateExistingDatabase(connectionFactory, dbPath, fastMode, ref safetyBackupCreated);
             }
             catch (SqliteException ex) when (ex.IsTransientLockError() && attempt < MigrationMaxAttempts)
             {
@@ -640,9 +682,13 @@ public static class DatabaseExtensions
         }
     }
 
-    private static bool MigrateExistingDatabase(IServiceProvider services, bool fastMode)
+    internal static bool MigrateExistingDatabase(
+        ISqliteConnectionFactory connectionFactory,
+        string dbPath,
+        bool fastMode,
+        ref bool safetyBackupCreated,
+        Action<string, string>? backupAction = null)
     {
-        var connectionFactory = services.GetRequiredService<ISqliteConnectionFactory>();
         using var connection = connectionFactory.CreateConnection();
         connection.Open();
 
@@ -650,6 +696,21 @@ public static class DatabaseExtensions
         int dbVersion = connection.GetDatabaseVersionAsync(CancellationToken.None).GetAwaiter().GetResult();
         if (dbVersion < CurrentDbVersion)
         {
+            if (!fastMode && !safetyBackupCreated)
+            {
+                try
+                {
+                    var bakPath = dbPath + ".bak";
+                    (backupAction ?? CreateConsistentBackup)(dbPath, bakPath);
+                    safetyBackupCreated = true;
+                    Log.Info($"[DB] Backup before v{dbVersion} -> v{CurrentDbVersion}: {bakPath}");
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"[DB] Failed to create safety database backup: {ex.Message}");
+                }
+            }
+
             Log.Info($"[DB] Upgrading schema: v{dbVersion} -> v{CurrentDbVersion}");
             connection.ApplySchemaMigrationAsync(CurrentDbVersion, CancellationToken.None)
                 .GetAwaiter().GetResult();

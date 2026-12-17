@@ -504,11 +504,11 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         var tracks = GetItemsSnapshot();
         if (tracks.Count > 0)
         {
-            _ = PlayerControl.PlayPlaylistAsync(string.Empty, tracks, startTrack: track);
+            _ = PlayerControl.PlayPlaylistAsync(string.Empty, tracks, startTrack: track, source: PlaySource.Search);
             return;
         }
 
-        _ = PlayerControl.PlayTrackAsync(track);
+        _ = PlayerControl.PlayTrackAsync(track, source: PlaySource.Search);
     }
 
     protected override async Task<List<TrackInfo>> FetchMoreFromNetworkAsync(CancellationToken ct)
@@ -771,7 +771,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         await InitializeItemsAsync(tracks, canFetchMore: false);
 
         if (track != null && LibService.Settings.AutoPlayOnUrlPaste)
-            _ = PlayerControl.PlayTrackAsync(track);
+            _ = PlayerControl.PlayTrackAsync(track, source: PlaySource.Search);
 
         HasResults = tracks.Count > 0;
         if (!HasResults) ErrorMessage = SL["Search_NoResults"];
@@ -798,7 +798,8 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
                     tracks,
                     tracks[0],
                     enableShuffle: false,
-                    playlistName: playlist?.Name);
+                    playlistName: playlist?.Name,
+                    source: PlaySource.Search);
             }
 
             HasResults = tracks.Count > 0;

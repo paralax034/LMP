@@ -46,6 +46,9 @@ public sealed class QueueSource
     /// <summary>Monotonically increasing generation counter incremented on every source transition.</summary>
     public int Generation { get; }
 
+    /// <summary>Listening analytics provenance of a manually built queue.</summary>
+    internal PlaySource AnalyticsSource { get; }
+
     /// <summary>Number of unique tracks in the source snapshot.</summary>
     public int SnapshotCount => _snapshotSet.Count;
 
@@ -55,7 +58,8 @@ public sealed class QueueSource
         string? name,
         IReadOnlyList<string> orderedIds,
         HashSet<string> snapshotSet,
-        int generation)
+        int generation,
+        PlaySource analyticsSource = PlaySource.Unknown)
     {
         Kind = kind;
         Id = id;
@@ -63,6 +67,7 @@ public sealed class QueueSource
         OrderedIds = orderedIds;
         _snapshotSet = snapshotSet;
         Generation = generation;
+        AnalyticsSource = analyticsSource;
     }
 
     /// <summary>
@@ -73,8 +78,9 @@ public sealed class QueueSource
     /// <summary>
     /// Creates a manual queue source with the specified generation.
     /// </summary>
-    public static QueueSource CreateManual(int generation) =>
-        new(QueueSourceKind.Manual, id: null, name: null, orderedIds: [], new HashSet<string>(StringComparer.Ordinal), generation);
+    public static QueueSource CreateManual(int generation, PlaySource analyticsSource = PlaySource.Unknown) =>
+        new(QueueSourceKind.Manual, id: null, name: null, orderedIds: [],
+            new HashSet<string>(StringComparer.Ordinal), generation, analyticsSource);
 
     /// <summary>
     /// Creates a playlist queue source with a deduplicated snapshot of track identifiers.
@@ -107,7 +113,7 @@ public sealed class QueueSource
     /// Returns a new <see cref="QueueSource"/> of the same generation and snapshot with an updated display name.
     /// </summary>
     internal QueueSource WithName(string? newName) =>
-        new(Kind, Id, newName, OrderedIds, _snapshotSet, Generation);
+        new(Kind, Id, newName, OrderedIds, _snapshotSet, Generation, AnalyticsSource);
 }
 
 /// <summary>
@@ -707,11 +713,12 @@ public sealed partial class AudioEngine
         ref int generationCounter,
         IReadOnlyList<TrackInfo> tracks,
         string? playlistId,
-        string? playlistName)
+        string? playlistName,
+        PlaySource analyticsSource = PlaySource.Unknown)
     {
         int gen = ++generationCounter;
         if (string.IsNullOrEmpty(playlistId))
-            return QueueSource.CreateManual(gen);
+            return QueueSource.CreateManual(gen, analyticsSource);
 
         var ids = new List<string>(tracks.Count);
         for (int i = 0; i < tracks.Count; i++)
@@ -727,11 +734,12 @@ public sealed partial class AudioEngine
     internal static QueueSource TransitionOnPlayTrack(
         QueueSource currentSource,
         ref int generationCounter,
-        bool wasInQueue)
+        bool wasInQueue,
+        PlaySource analyticsSource = PlaySource.Unknown)
     {
         return wasInQueue
             ? currentSource
-            : QueueSource.CreateManual(++generationCounter);
+            : QueueSource.CreateManual(++generationCounter, analyticsSource);
     }
 
     /// <summary>

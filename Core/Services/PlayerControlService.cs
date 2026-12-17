@@ -400,7 +400,7 @@ public sealed class PlayerControlService : IDisposable
     /// Coordinates single-track playback: cancels pending playlist live-sync, registers the track,
     /// records playback history, and starts playback with an error boundary.
     /// </summary>
-    public async Task PlayTrackAsync(TrackInfo track)
+    public async Task PlayTrackAsync(TrackInfo track, PlaySource source = PlaySource.Unknown)
     {
         if (_disposed || track is null) return;
 
@@ -413,7 +413,7 @@ public sealed class PlayerControlService : IDisposable
 
         try
         {
-            await _audio.PlayTrackAsync(canonical).ConfigureAwait(false);
+            await _audio.PlayTrackAsync(canonical, source).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -501,7 +501,8 @@ public sealed class PlayerControlService : IDisposable
         TrackInfo? startTrack = null,
         bool? enableShuffle = null,
         string? playlistName = null,
-        int preservePrefixCount = 0)
+        int preservePrefixCount = 0,
+        PlaySource source = PlaySource.Unknown)
     {
         if (_disposed || (tracks.Count == 0 && startTrack == null)) return;
 
@@ -539,7 +540,8 @@ public sealed class PlayerControlService : IDisposable
                     targetStartTrack,
                     normalizedPlaylistId,
                     playlistName,
-                    effectivePrefixCount)
+                    effectivePrefixCount,
+                    source: source)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)

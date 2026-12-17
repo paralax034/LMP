@@ -1522,6 +1522,17 @@ public static class AudioLogicTests
         TestAssert.Equal(4, source.Generation);
         TestAssert.False(AudioEngine.ComputeIsQueuePure(queue, source));
 
+        source = AudioEngine.TransitionOnStartQueue(
+            ref generation, queue, playlistId: null, playlistName: null, analyticsSource: PlaySource.Search);
+        TestAssert.Equal(QueueSourceKind.Manual, source.Kind);
+        TestAssert.Equal(PlaySource.Search, source.AnalyticsSource);
+
+        source = AudioEngine.TransitionOnPlayTrack(source, ref generation, wasInQueue: true);
+        TestAssert.Equal(PlaySource.Search, source.AnalyticsSource);
+
+        source = AudioEngine.TransitionOnPlayTrack(source, ref generation, wasInQueue: false);
+        TestAssert.Equal(PlaySource.Unknown, source.AnalyticsSource);
+
         return Task.CompletedTask;
     }
 

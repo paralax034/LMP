@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using LMP.Core.Audio.Helpers;
 using LMP.Core.Audio.Http;
@@ -33,7 +34,11 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         TimeSpan? SeekPosition = null,
         bool IsRetry = false,
         int PauseEpoch = -1,
-        bool BypassLocalDownload = false) : IEngineCommand;
+        bool BypassLocalDownload = false,
+        PlayStartReason StartReason = PlayStartReason.ManualClick,
+        PlayEndReason PreviousEndReason = PlayEndReason.UserSwitch,
+        PlaySource Source = PlaySource.Unknown,
+        string? SourceId = null) : IEngineCommand;
 
     /// <summary>Start the queue from the specified track.</summary>
     private sealed record StartQueueCommand(
@@ -43,7 +48,9 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         string? PlaylistId = null,
         string? PlaylistName = null,
         int PauseEpoch = -1,
-        int PreservePrefixCount = 0) : IEngineCommand;
+        int PreservePrefixCount = 0,
+        PlaySource Source = PlaySource.Unknown,
+        string? SourceId = null) : IEngineCommand;
 
     /// <summary>Reorders the active queue with filtered priority tracks first without resetting queue source.</summary>
     private sealed record ReorderQueueAndPlayCommand(
@@ -53,7 +60,12 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         int PauseEpoch = -1) : IEngineCommand;
 
     /// <summary>Play the current queue index; when StartPlaying = false, the track is loaded in a paused state.</summary>
-    private sealed record PlayCurrentIndexCommand(int Session, bool StartPlaying = true, int PauseEpoch = -1) : IEngineCommand;
+    private sealed record PlayCurrentIndexCommand(
+        int Session,
+        bool StartPlaying = true,
+        int PauseEpoch = -1,
+        PlayStartReason StartReason = PlayStartReason.Restored,
+        PlayEndReason PreviousEndReason = PlayEndReason.UserSwitch) : IEngineCommand;
 
     /// <summary>Navigate forward/backward.</summary>
     /// <param name="Forward">Navigation direction.</param>
@@ -114,13 +126,49 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         TimeSpan TotalDuration,
         TrackEndReason Reason);
 
+    /// <summary>Rich lifecycle payload emitted when a playback session starts.</summary>
+    public readonly record struct PlaybackSessionStartedInfo(
+        int SessionToken,
+        TrackInfo Track,
+        PlayStartReason StartReason,
+        PlaySource Source,
+        string? SourceId,
+        PlaybackMedium PlaybackMedium);
+
+    /// <summary>Rich lifecycle payload emitted when an active playback session ends.</summary>
+    public readonly record struct PlaybackSessionCompletedInfo(
+        int SessionToken,
+        string OwnerId,
+        TrackInfo Track,
+        long StartedAtUnixMs,
+        long EndedAtUnixMs,
+        int LocalOffsetMinutes,
+        long PlayedMs,
+        long DurationMs,
+        long MaxPositionMs,
+        int SeekBackCount,
+        PlayStartReason StartReason,
+        PlayEndReason EndReason,
+        PlaySource Source,
+        string? SourceId,
+        PlaybackMedium PlaybackMedium,
+        bool IsLiveStream);
+
     private readonly record struct PlaybackLifecycleEvent(
         bool IsStarted,
         TrackInfo? StartedTrack,
-        TrackPlaybackEndedInfo EndedInfo)
+        PlaybackSessionStartedInfo StartedSession,
+        TrackPlaybackEndedInfo EndedInfo,
+        PlaybackSessionCompletedInfo CompletedSession,
+        TaskCompletionSource? DrainSignal = null)
     {
-        public static PlaybackLifecycleEvent Started(TrackInfo track) => new(true, track, default);
-        public static PlaybackLifecycleEvent Ended(TrackPlaybackEndedInfo info) => new(false, null, info);
+        public static PlaybackLifecycleEvent Started(TrackInfo track, PlaybackSessionStartedInfo session) =>
+            new(true, track, session, default, default);
+
+        public static PlaybackLifecycleEvent Ended(
+            TrackPlaybackEndedInfo info,
+            PlaybackSessionCompletedInfo completed) =>
+            new(false, null, default, info, completed);
     }
 
     #endregion
@@ -169,6 +217,8 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
     /// Constrained to minimize first audio frame latency.
     /// </summary>
     private const int PreScanDurationStreamingMs = 45_000;
+    private const long LongPauseThresholdMs = 30L * 60L * 1000L;
+    private const long SeekBackMinDeltaMs = 3_000;
 
     #endregion
 
@@ -177,6 +227,7 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
     private readonly NetworkManager _networkManager;
     private readonly YoutubeProvider _youtube;
     private readonly LibraryService _library;
+    private readonly CookieAuthService _auth;
     private readonly AudioPlayer _player;
     private readonly TrackRegistry _trackRegistry;
 
@@ -272,9 +323,22 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
     private readonly Channel<PlaybackLifecycleEvent> _lifecycleEvents;
     private readonly Task? _lifecycleDispatcherTask;
     private TrackInfo? _activePlaybackTrack;
+    private int _activePlaybackSessionToken;
+    private string _activePlaybackOwnerId = string.Empty;
+    private int _playbackSessionTokenSeq;
     private int _activePlaybackEngineSession;
     private long _activePlaybackAccumulatedMs;
     private long _activePlaybackPlayingSinceTick;
+    private long _activePlaybackStartedAtUnixMs;
+    private int _activePlaybackLocalOffsetMinutes;
+    private long _activePlaybackLastActiveUnixMs;
+    private long _activePlaybackPausedSinceTick;
+    private long _activePlaybackMaxPositionMs;
+    private int _activePlaybackSeekBackCount;
+    private PlayStartReason _activePlaybackStartReason;
+    private PlaySource _activePlaybackSource;
+    private string? _activePlaybackSourceId;
+    private PlaybackMedium _activePlaybackMedium;
     private TimeSpan _activePlaybackTotalDuration;
 
     #endregion
@@ -401,6 +465,8 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
     public event Action<NTokenWarningInfo>? OnNTokenDecryptionWarning;
     public event Action<TrackInfo>? OnTrackPlaybackStarted;
     public event Action<TrackPlaybackEndedInfo>? OnTrackPlaybackEnded;
+    public event Action<PlaybackSessionStartedInfo>? OnPlaybackSessionStarted;
+    public event Action<PlaybackSessionCompletedInfo>? OnPlaybackSessionCompleted;
 
     private readonly Action _raiseQueueChangedOnUIDelegate;
     private readonly Action _raiseQueueSourceChangedOnUIDelegate;
@@ -441,11 +507,13 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         NetworkManager networkManager,
         YoutubeProvider youtube,
         LibraryService library,
-        TrackRegistry trackRegistry)
+        TrackRegistry trackRegistry,
+        CookieAuthService auth)
     {
         _networkManager = networkManager;
         _youtube = youtube;
         _library = library;
+        _auth = auth;
         _trackRegistry = trackRegistry;
 
         StreamInfo = AudioStreamInfo.Empty;
@@ -567,6 +635,7 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
     private void HandlePositionChangedInternal(TimeSpan pos)
     {
         Volatile.Write(ref _currentPositionTicks, pos.Ticks);
+        RecordActivePlaybackPositionMs((long)pos.TotalMilliseconds);
         RaiseOnUI(_raisePositionChangedOnUIDelegate);
     }
 
@@ -595,6 +664,12 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
 
     private void HandleDeviceLostInternal()
     {
+        lock (_playerDispatchLock)
+        {
+            if (_activePlaybackTrack != null)
+                AccumulatePlayingTimeLocked();
+        }
+
         RaiseOnUI(_raiseDeviceLostOnUIDelegate);
     }
 
@@ -710,7 +785,7 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
 
     #region Playback Control API
 
-    public Task PlayTrackAsync(TrackInfo track)
+    public Task PlayTrackAsync(TrackInfo track, PlaySource source = PlaySource.Unknown, string? sourceId = null)
     {
         if (track == null) return Task.CompletedTask;
         ResetSealedFailedTrack();
@@ -725,7 +800,15 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
             session = BeginNewSession();
         }
 
-        EnqueueCommand(new PlayTrackCommand(track, session, null, PauseEpoch: pauseEpoch));
+        EnqueueCommand(new PlayTrackCommand(
+            track,
+            session,
+            null,
+            PauseEpoch: pauseEpoch,
+            StartReason: PlayStartReason.ManualClick,
+            PreviousEndReason: PlayEndReason.UserSwitch,
+            Source: source,
+            SourceId: sourceId));
         return Task.CompletedTask;
     }
 
@@ -734,7 +817,9 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         TrackInfo startTrack,
         string? playlistId = null,
         string? playlistName = null,
-        int preservePrefixCount = 0)
+        int preservePrefixCount = 0,
+        PlaySource source = PlaySource.Unknown,
+        string? sourceId = null)
     {
         ResetSealedFailedTrack();
 
@@ -755,7 +840,9 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
             playlistId,
             playlistName,
             PauseEpoch: pauseEpoch,
-            PreservePrefixCount: preservePrefixCount));
+            PreservePrefixCount: preservePrefixCount,
+            Source: source,
+            SourceId: sourceId));
         return Task.CompletedTask;
     }
 
@@ -884,7 +971,7 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
     {
         lock (_playerDispatchLock)
         {
-            EndPlaybackSessionLocked(TrackEndReason.Stopped);
+            EndPlaybackSessionLocked(TrackEndReason.Stopped, PlayEndReason.UserStop);
 
             _playIntent = false;
             Interlocked.Increment(ref _pauseEpoch);
@@ -965,6 +1052,7 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
     /// </summary>
     public ValueTask SeekAsync(TimeSpan position)
     {
+        RecordSeekBackIfApplicable(_player.Position, position);
         Volatile.Write(ref _lastSwitchPositionTicks, position.Ticks);
         return _player.SeekAsync(position);
     }
@@ -999,16 +1087,200 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         RaiseOnUI(_raiseManualLoadingChangedOnUIDelegate);
     }
 
-    private void AccumulatePlayingTimeLocked(long nowTick)
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool QueryUnbiasedInterruptTime(out ulong unbiasedTime);
+
+    /// <summary>
+    /// Returns monotonic active system time in milliseconds that pauses while the OS sleeps/hibernates.
+    /// </summary>
+    internal static long GetMonotonicActiveTickMs()
+    {
+        if (OperatingSystem.IsWindows() && QueryUnbiasedInterruptTime(out ulong unbiased100Ns))
+            return (long)(unbiased100Ns / 10_000UL);
+
+        return Environment.TickCount64;
+    }
+
+    private bool IsPlaybackAudibleLocked() => Volatile.Read(ref _volumePercent) >= 1;
+
+    private void OnVolumeAudibilityChanged()
+    {
+        lock (_playerDispatchLock)
+        {
+            if (_activePlaybackTrack == null)
+                return;
+
+            if (!IsPlaybackAudibleLocked())
+            {
+                AccumulatePlayingTimeLocked();
+            }
+            else if (_player.State == PlaybackState.Playing)
+            {
+                HandleResumeOrStartClockLocked();
+            }
+        }
+    }
+
+    private void RecordActivePlaybackPositionMs(long posMs)
+    {
+        if (posMs <= 0)
+            return;
+
+        long current = Volatile.Read(ref _activePlaybackMaxPositionMs);
+        while (posMs > current)
+        {
+            long prev = Interlocked.CompareExchange(ref _activePlaybackMaxPositionMs, posMs, current);
+            if (prev == current)
+                break;
+            current = prev;
+        }
+    }
+
+    private void RecordSeekBackIfApplicable(TimeSpan previousPosition, TimeSpan targetPosition)
+    {
+        long prevMs = Math.Max(0L, (long)previousPosition.TotalMilliseconds);
+        long targetMs = Math.Max(0L, (long)targetPosition.TotalMilliseconds);
+        RecordActivePlaybackPositionMs(prevMs);
+
+        if (prevMs - targetMs < SeekBackMinDeltaMs)
+            return;
+
+        lock (_playerDispatchLock)
+        {
+            if (_activePlaybackTrack != null && _activePlaybackStartedAtUnixMs > 0)
+                Interlocked.Increment(ref _activePlaybackSeekBackCount);
+        }
+    }
+
+    private void AccumulatePlayingTimeLocked()
     {
         if (_activePlaybackPlayingSinceTick == 0)
             return;
 
-        long delta = nowTick - _activePlaybackPlayingSinceTick;
+        long nowActiveTick = GetMonotonicActiveTickMs();
+        long delta = nowActiveTick - _activePlaybackPlayingSinceTick;
         if (delta > 0)
             _activePlaybackAccumulatedMs += delta;
 
         _activePlaybackPlayingSinceTick = 0;
+        _activePlaybackLastActiveUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    }
+
+    private void StartPlaybackClockIfNeededLocked()
+    {
+        if (_activePlaybackTrack == null || !IsPlaybackAudibleLocked())
+            return;
+
+        if (_activePlaybackStartedAtUnixMs == 0)
+        {
+            var nowOffset = DateTimeOffset.Now;
+            _activePlaybackStartedAtUnixMs = nowOffset.ToUnixTimeMilliseconds();
+            _activePlaybackLocalOffsetMinutes = (int)nowOffset.Offset.TotalMinutes;
+            _activePlaybackLastActiveUnixMs = _activePlaybackStartedAtUnixMs;
+        }
+
+        _activePlaybackPausedSinceTick = 0;
+
+        if (_activePlaybackPlayingSinceTick == 0)
+            _activePlaybackPlayingSinceTick = GetMonotonicActiveTickMs();
+    }
+
+    private void HandleResumeOrStartClockLocked()
+    {
+        if (_activePlaybackTrack is not { } activeTrack)
+            return;
+
+        if (_activePlaybackPausedSinceTick > 0
+            && (Environment.TickCount64 - _activePlaybackPausedSinceTick) > LongPauseThresholdMs)
+        {
+            int engineSession = _activePlaybackEngineSession;
+            var source = _activePlaybackSource;
+            var sourceId = _activePlaybackSourceId;
+            var medium = _activePlaybackMedium;
+
+            EndPlaybackSessionLocked(TrackEndReason.Stopped, PlayEndReason.LongPause);
+            BeginPlaybackSessionLocked(
+                activeTrack,
+                engineSession,
+                isPlayingNow: true,
+                startReason: PlayStartReason.Restored,
+                previousEndReason: PlayEndReason.LongPause,
+                source: source,
+                sourceId: sourceId,
+                medium: medium);
+            return;
+        }
+
+        StartPlaybackClockIfNeededLocked();
+    }
+
+    /// <summary>
+    /// Closes an active session if it has remained paused longer than 30 minutes without requiring a background timer.
+    /// </summary>
+    public void FlushLongPausedSessionIfNeeded()
+    {
+        lock (_playerDispatchLock)
+        {
+            if (_activePlaybackTrack != null
+                && _activePlaybackPausedSinceTick > 0
+                && (Environment.TickCount64 - _activePlaybackPausedSinceTick) > LongPauseThresholdMs)
+            {
+                EndPlaybackSessionLocked(TrackEndReason.Stopped, PlayEndReason.LongPause);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Closes the active playback session under the current account before switching accounts
+    /// and immediately opens a continuation session if playback is still active.
+    /// </summary>
+    internal void SplitActivePlaybackSessionForAccountChange()
+    {
+        lock (_playerDispatchLock)
+        {
+            if (_activePlaybackTrack is not { } activeTrack
+                || string.Equals(_activePlaybackOwnerId, _auth.State.DisplayId, StringComparison.Ordinal))
+                return;
+
+            bool isStillPlaying = _player.State == PlaybackState.Playing;
+            int engineSession = _activePlaybackEngineSession;
+            var source = _activePlaybackSource;
+            var sourceId = _activePlaybackSourceId;
+            var medium = _activePlaybackMedium;
+
+            EndPlaybackSessionLocked(TrackEndReason.Stopped, PlayEndReason.UserStop);
+
+            if (isStillPlaying)
+            {
+                BeginPlaybackSessionLocked(
+                    activeTrack,
+                    engineSession,
+                    isPlayingNow: true,
+                    startReason: PlayStartReason.Restored,
+                    previousEndReason: PlayEndReason.UserStop,
+                    source: source,
+                    sourceId: sourceId,
+                    medium: medium);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Idempotently closes any active session with <see cref="PlayEndReason.AppExit"/> during shutdown.
+    /// </summary>
+    internal Task FlushActivePlaybackSessionForAppExitAsync()
+    {
+        lock (_playerDispatchLock)
+        {
+            EndPlaybackSessionLocked(TrackEndReason.Stopped, PlayEndReason.AppExit);
+
+            var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var barrier = new PlaybackLifecycleEvent(false, null, default, default, default, drained);
+            return _lifecycleEvents.Writer.TryWrite(barrier)
+                ? drained.Task
+                : _lifecycleDispatcherTask ?? Task.CompletedTask;
+        }
     }
 
     private void CaptureBestTotalDurationLocked(TrackInfo track)
@@ -1024,66 +1296,160 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         }
     }
 
-    private void BeginPlaybackSessionLocked(TrackInfo track, int session, bool isPlayingNow)
+    private void BeginPlaybackSessionLocked(
+        TrackInfo track,
+        int session,
+        bool isPlayingNow,
+        PlayStartReason startReason = PlayStartReason.ManualClick,
+        PlayEndReason previousEndReason = PlayEndReason.UserSwitch,
+        PlaySource source = PlaySource.Unknown,
+        string? sourceId = null,
+        PlaybackMedium medium = PlaybackMedium.Network)
     {
         if (_activePlaybackTrack != null)
-            EndPlaybackSessionLocked(TrackEndReason.Skipped);
+            EndPlaybackSessionLocked(TrackEndReason.Skipped, previousEndReason);
+
+        int token = Interlocked.Increment(ref _playbackSessionTokenSeq);
 
         _activePlaybackTrack = track;
+        _activePlaybackSessionToken = token;
+        _activePlaybackOwnerId = _auth.State.DisplayId;
         _activePlaybackEngineSession = session;
         _activePlaybackAccumulatedMs = 0;
-        _activePlaybackPlayingSinceTick = isPlayingNow ? Environment.TickCount64 : 0;
+        _activePlaybackPlayingSinceTick = 0;
+        _activePlaybackStartedAtUnixMs = 0;
+        _activePlaybackLocalOffsetMinutes = 0;
+        _activePlaybackLastActiveUnixMs = 0;
+        _activePlaybackPausedSinceTick = 0;
+        Volatile.Write(ref _activePlaybackMaxPositionMs, 0);
+        Volatile.Write(ref _activePlaybackSeekBackCount, 0);
+        _activePlaybackStartReason = startReason;
+        _activePlaybackSource = source;
+        _activePlaybackSourceId = sourceId;
+        _activePlaybackMedium = medium;
         _activePlaybackTotalDuration = TotalDuration > TimeSpan.Zero ? TotalDuration : track.Duration;
 
-        _lifecycleEvents.Writer.TryWrite(PlaybackLifecycleEvent.Started(track));
+        if (isPlayingNow)
+            StartPlaybackClockIfNeededLocked();
+
+        var startedSession = new PlaybackSessionStartedInfo(token, track, startReason, source, sourceId, medium);
+        _lifecycleEvents.Writer.TryWrite(PlaybackLifecycleEvent.Started(track, startedSession));
     }
 
-    private bool TrySyncActivePlaybackSessionLocked(TrackInfo track, int session, bool resumeClockIfPlaying = false)
+    private bool TrySyncActivePlaybackSessionLocked(
+        TrackInfo track,
+        int session,
+        bool resumeClockIfPlaying = false,
+        PlaybackMedium? updatedMedium = null)
     {
         if (!string.Equals(_activePlaybackTrack?.Id, track.Id, StringComparison.Ordinal))
             return false;
 
         _activePlaybackEngineSession = session;
+        if (updatedMedium.HasValue)
+            _activePlaybackMedium = updatedMedium.Value;
+
         CaptureBestTotalDurationLocked(track);
-        if (resumeClockIfPlaying && _player.State == PlaybackState.Playing && _activePlaybackPlayingSinceTick == 0)
-            _activePlaybackPlayingSinceTick = Environment.TickCount64;
+        if (resumeClockIfPlaying && _player.State == PlaybackState.Playing)
+            HandleResumeOrStartClockLocked();
 
         return true;
     }
 
-    private void EndPlaybackSessionLocked(TrackEndReason reason)
+    private void EndPlaybackSessionLocked(
+        TrackEndReason legacyReason,
+        PlayEndReason detailedReason = PlayEndReason.UserSwitch)
     {
         if (_activePlaybackTrack is not { } activeTrack)
             return;
 
-        AccumulatePlayingTimeLocked(Environment.TickCount64);
+        AccumulatePlayingTimeLocked();
         CaptureBestTotalDurationLocked(activeTrack);
 
-        var playedDuration = TimeSpan.FromMilliseconds(_activePlaybackAccumulatedMs);
+        long currentPosMs = Math.Max(0L, (long)_player.Position.TotalMilliseconds);
+        long maxPositionMs = Math.Max(Volatile.Read(ref _activePlaybackMaxPositionMs), currentPosMs);
+        int seekBackCount = Volatile.Read(ref _activePlaybackSeekBackCount);
+
+        var effectiveEndReason = detailedReason;
+        if (effectiveEndReason is not (PlayEndReason.AppExit or PlayEndReason.Error or PlayEndReason.NaturalEnd)
+            && _activePlaybackPausedSinceTick > 0
+            && (Environment.TickCount64 - _activePlaybackPausedSinceTick) > LongPauseThresholdMs)
+        {
+            effectiveEndReason = PlayEndReason.LongPause;
+        }
+
+        long startedAtUnixMs = _activePlaybackStartedAtUnixMs;
+        long endedAtUnixMs = 0;
+        if (startedAtUnixMs > 0)
+        {
+            long candidateEnd = effectiveEndReason == PlayEndReason.LongPause && _activePlaybackLastActiveUnixMs > 0
+                ? _activePlaybackLastActiveUnixMs
+                : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            endedAtUnixMs = Math.Max(startedAtUnixMs, candidateEnd);
+        }
+
+        long playedMs = _activePlaybackAccumulatedMs;
+        var playedDuration = TimeSpan.FromMilliseconds(playedMs);
         var totalDuration = _activePlaybackTotalDuration;
+        long durationMs = totalDuration > TimeSpan.Zero ? (long)totalDuration.TotalMilliseconds : 0L;
+
+        var completedSession = new PlaybackSessionCompletedInfo(
+            SessionToken: _activePlaybackSessionToken,
+            OwnerId: _activePlaybackOwnerId,
+            Track: activeTrack,
+            StartedAtUnixMs: startedAtUnixMs,
+            EndedAtUnixMs: endedAtUnixMs,
+            LocalOffsetMinutes: _activePlaybackLocalOffsetMinutes,
+            PlayedMs: playedMs,
+            DurationMs: durationMs,
+            MaxPositionMs: maxPositionMs,
+            SeekBackCount: seekBackCount,
+            StartReason: _activePlaybackStartReason,
+            EndReason: effectiveEndReason,
+            Source: _activePlaybackSource,
+            SourceId: _activePlaybackSourceId,
+            PlaybackMedium: _activePlaybackMedium,
+            IsLiveStream: durationMs == 0);
 
         _activePlaybackTrack = null;
+        _activePlaybackSessionToken = 0;
+        _activePlaybackOwnerId = string.Empty;
         _activePlaybackEngineSession = 0;
         _activePlaybackAccumulatedMs = 0;
         _activePlaybackPlayingSinceTick = 0;
+        _activePlaybackStartedAtUnixMs = 0;
+        _activePlaybackLocalOffsetMinutes = 0;
+        _activePlaybackLastActiveUnixMs = 0;
+        _activePlaybackPausedSinceTick = 0;
+        Volatile.Write(ref _activePlaybackMaxPositionMs, 0);
+        Volatile.Write(ref _activePlaybackSeekBackCount, 0);
         _activePlaybackTotalDuration = TimeSpan.Zero;
 
         _lifecycleEvents.Writer.TryWrite(PlaybackLifecycleEvent.Ended(
-            new TrackPlaybackEndedInfo(activeTrack, playedDuration, totalDuration, reason)));
+            new TrackPlaybackEndedInfo(activeTrack, playedDuration, totalDuration, legacyReason),
+            completedSession));
     }
 
     private async Task ProcessLifecycleEventsAsync()
     {
         await foreach (var evt in _lifecycleEvents.Reader.ReadAllAsync(CancellationToken.None).ConfigureAwait(false))
         {
-            if (evt.IsStarted)
+            if (evt.DrainSignal is { } drained)
+            {
+                drained.TrySetResult();
+            }
+            else if (evt.IsStarted)
             {
                 if (evt.StartedTrack is { } started)
+                {
                     RaiseTrackPlaybackStartedSafe(started);
+                    RaisePlaybackSessionStartedSafe(evt.StartedSession);
+                }
             }
             else
             {
                 RaiseTrackPlaybackEndedSafe(evt.EndedInfo);
+                RaisePlaybackSessionCompletedSafe(evt.CompletedSession);
             }
         }
     }
@@ -1100,6 +1466,36 @@ public sealed partial class AudioEngine : ObservableObject, ISuspendable, IDispo
         catch (Exception ex)
         {
             Log.Warn($"[AudioEngine] OnTrackPlaybackStarted subscriber error: {ex.Message}");
+        }
+    }
+
+    private void RaisePlaybackSessionStartedSafe(PlaybackSessionStartedInfo info)
+    {
+        var handler = OnPlaybackSessionStarted;
+        if (handler is null) return;
+
+        try
+        {
+            handler(info);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[AudioEngine] OnPlaybackSessionStarted subscriber error: {ex.Message}");
+        }
+    }
+
+    private void RaisePlaybackSessionCompletedSafe(PlaybackSessionCompletedInfo info)
+    {
+        var handler = OnPlaybackSessionCompleted;
+        if (handler is null) return;
+
+        try
+        {
+            handler(info);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[AudioEngine] OnPlaybackSessionCompleted subscriber error: {ex.Message}");
         }
     }
 
