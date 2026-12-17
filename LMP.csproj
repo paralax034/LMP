@@ -16,15 +16,13 @@
 
         <RootNamespace>LMP</RootNamespace>
         <AssemblyName>LMP</AssemblyName>
+        <EnableGitVersionInfo Condition="'$(EnableGitVersionInfo)' == ''">true</EnableGitVersionInfo>
 
-        <!-- Exclude subproject folders from the root project at the .NET file system level -->
-        <DefaultItemExcludes>$(DefaultItemExcludes);Core/**;SharpJaad.AAC/**;Tools/**</DefaultItemExcludes>
+        <!-- Exclude subproject and local publish folders from the root project at the .NET file system level -->
+        <DefaultItemExcludes>$(DefaultItemExcludes);Core/**;SharpJaad.AAC/**;Tools/**;publish-*/**</DefaultItemExcludes>
 
         <ApplicationManifest>app.manifest</ApplicationManifest>
         <ApplicationIcon>Assets/app.ico</ApplicationIcon>
-
-        <!-- Compiled bindings by default: faster + compile-time type checking -->
-        <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     </PropertyGroup>
 
     <!--   DEBUG CONFIGURATION      -->
@@ -49,9 +47,6 @@
         <PublishAot>true</PublishAot>
         <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
         <TrimmerRootDescriptor>trimming.xml</TrimmerRootDescriptor>
-
-        <!-- Strictly disable reflection fallback for System.Text.Json -->
-        <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
 
         <!-- ILC compiler optimizations for Native AOT -->
         <IlcOptimizationPreference>Speed</IlcOptimizationPreference>
@@ -89,6 +84,9 @@
         <PackageReference Include="Avalonia.Desktop" />
         <PackageReference Include="Avalonia.Themes.Fluent" />
         <PackageReference Include="Avalonia.Fonts.Inter" />
+    </ItemGroup>
+
+    <ItemGroup Label="Audio Native">
         <PackageReference Include="Concentus.Native" />
     </ItemGroup>
 

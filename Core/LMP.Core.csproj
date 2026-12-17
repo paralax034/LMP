@@ -1,19 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <!--
-      net11.0 — preview (GA expected November 2026).
-      Deliberate choice: synchronized with the root project.
-    -->
+    <!-- net11.0 (GA), synchronized with the root project. -->
     <TargetFramework>net11.0</TargetFramework>
     <ProduceReferenceAssembly>true</ProduceReferenceAssembly>
     <AssemblyName>LMP.Core</AssemblyName>
     <RootNamespace>LMP.Core</RootNamespace>
-  </PropertyGroup>
-
-  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
-    <!-- Disable JSON reflection in Release for Native AOT -->
-    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <EnableGitVersionInfo Condition="'$(EnableGitVersionInfo)' == ''">true</EnableGitVersionInfo>
   </PropertyGroup>
 
   <ItemGroup Label="UI Core Dependencies">

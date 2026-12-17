@@ -1,9 +1,18 @@
 <Project>
-  <!-- Target for assembling Git metadata. 
-       Executes for both Debug and Release, but only during a REAL build (not background build in an editor) -->
+  <!-- Evaluated after each project file so $(TargetFramework) is already defined -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <!-- Opt-in to .NET 11 Runtime Async only for net11.0 assemblies (never netstandard2.0 analyzers) -->
+    <Features>$(Features);runtime-async=on</Features>
+    <!-- Strictly disable reflection fallback for System.Text.Json in Release (Native AOT) -->
+    <JsonSerializerIsReflectionEnabledByDefault Condition="'$(Configuration)' == 'Release'">false</JsonSerializerIsReflectionEnabledByDefault>
+  </PropertyGroup>
+
+  <!-- Target for assembling Git metadata.
+       Executes only for opt-in projects (EnableGitVersionInfo=true) during a REAL build
+       so third-party libs and Roslyn analyzers do not spawn git or recompile on every commit. -->
   <Target Name="SetGitVersionInfo"
     BeforeTargets="PrepareForBuild;GetAssemblyVersion;GenerateAssemblyInfo"
-    Condition="Exists('$(MSBuildThisFileDirectory).git') And '$(DesignTimeBuild)' != 'true'">
+    Condition="'$(EnableGitVersionInfo)' == 'true' And Exists('$(MSBuildThisFileDirectory).git') And '$(DesignTimeBuild)' != 'true'">
 
     <!-- Get the commit count (build number) -->
     <Exec Command="git rev-list --count HEAD"
@@ -56,7 +65,7 @@
   <!-- Fallback target: triggered if there is no Git repository or a background (Design-Time) build is running in the editor. -->
   <Target Name="SetFallbackVersion"
     BeforeTargets="PrepareForBuild;GetAssemblyVersion;GenerateAssemblyInfo"
-    Condition="!Exists('$(MSBuildThisFileDirectory).git') Or '$(DesignTimeBuild)' == 'true'">
+    Condition="'$(EnableGitVersionInfo)' != 'true' Or !Exists('$(MSBuildThisFileDirectory).git') Or '$(DesignTimeBuild)' == 'true'">
     <PropertyGroup>
       <Version>$(VersionMajor).$(VersionMinor).0</Version>
       <Version Condition="'$(VersionSuffix)' != ''">$(Version)-$(VersionSuffix)</Version>
