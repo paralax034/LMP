@@ -1,2 +1,5 @@
 # chore(repo): add .gitattributes and normalize line endings
 83bc0e3e48b999c4d02fca1fcdffc2b2346001f2
+
+# refactor(core): organize Core by domain and rename playback facades
+c90a4814bb9da90f6833dcf069ed9d49c6c6042d
