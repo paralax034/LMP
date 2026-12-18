@@ -16,7 +16,7 @@ public sealed partial class AudioSettingsViewModel : ViewModelBase
     }
 
     private readonly LibraryService _library;
-    private readonly AudioEngine _audio;
+    private readonly PlaybackEngine _audio;
     private readonly DialogService _dialog;
     private readonly YoutubeProvider _youtube;
     private readonly EventHandler<string> _languageChangedHandler;
@@ -51,7 +51,7 @@ public sealed partial class AudioSettingsViewModel : ViewModelBase
 
     public AudioSettingsViewModel(
         LibraryService library,
-        AudioEngine audio,
+        PlaybackEngine audio,
         DialogService dialog,
         YoutubeProvider youtube)
     {

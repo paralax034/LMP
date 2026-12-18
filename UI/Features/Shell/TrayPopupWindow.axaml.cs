@@ -15,7 +15,7 @@ public partial class TrayPopupWindow : Window
 {
     #region Fields
 
-    private PlayerControlService? _playerControl;
+    private PlaybackController? _playerControl;
     private Action? _onShowWindow;
     private Action? _onExit;
     private Action? _onOpenQueue;
@@ -94,7 +94,7 @@ public partial class TrayPopupWindow : Window
     /// <param name="onCleanMemory">Clean memory</param>
     /// <param name="onVolumeChanged">Callback on volume change via scroll</param>
     public void Initialize(
-        PlayerControlService playerControl,
+        PlaybackController playerControl,
         Action? onShowWindow,
         Action? onExit,
         Action? onOpenQueue,

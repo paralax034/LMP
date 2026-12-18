@@ -1,7 +1,5 @@
-using LMP.Core.Audio.Http;
 using System.Globalization;
 using System.Runtime.CompilerServices;
-
 namespace LMP.Core.Youtube.Utils;
 
 /// <summary>

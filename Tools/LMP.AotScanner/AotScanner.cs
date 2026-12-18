@@ -1082,7 +1082,7 @@ public static partial class AotScanner
                 }
             }
 
-            if (checkAudioEngine && CountOccurrences(src.CodeOnlyContent, "AudioEngine") > 0)
+            if (checkAudioEngine && CountOccurrences(src.CodeOnlyContent, "PlaybackEngine") > 0)
             {
                 for (int l = 0; l < src.Lines.Length; l++)
                 {
@@ -1090,16 +1090,16 @@ public static partial class AotScanner
                     if (line.TrimStart().StartsWith("//", StringComparison.Ordinal))
                         continue;
 
-                    if (CountOccurrences(line, "AudioEngine") > 0)
+                    if (CountOccurrences(line, "PlaybackEngine") > 0)
                     {
                         deadEntries.Add(new DeadCodeEntry(
                             src.FilePath,
                             l + 1,
                             line.Trim(),
                             MemberKind.LayerViolation,
-                            "AudioEngine",
+                            "PlaybackEngine",
                             "UI",
-                            "UI feature/list ViewModels must use PlayerControlService instead of AudioEngine directly"));
+                            "UI feature/list ViewModels must use PlaybackController instead of PlaybackEngine directly"));
                         break;
                     }
                 }

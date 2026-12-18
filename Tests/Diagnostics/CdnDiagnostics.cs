@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Sockets;
-using LMP.Core.Audio.Http;
 using LMP.Core.Youtube.Videos;
 using LMP.Tests.Framework;
 using Microsoft.Extensions.DependencyInjection;

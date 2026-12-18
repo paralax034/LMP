@@ -118,7 +118,7 @@ public sealed partial class NetworkSettingsViewModel : ViewModelBase
         if (_isLoading || value is null) return;
         _library.UpdateSettings(s => s.InternetProfile = value.Value);
         Log.Info($"[Settings] InternetProfile -> {value.Value}");
-        _ = AudioEngine.ReinitializeWithProfileAsync(value.Value);
+        _ = PlaybackEngine.ReinitializeWithProfileAsync(value.Value);
     }
 
     partial void OnSelectedCloudBatchIntervalChanged(LocalizedItem<CloudSyncBatchInterval>? value)

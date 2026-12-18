@@ -1,4 +1,3 @@
-using LMP.Core.Audio.Http;
 using LMP.Core.Youtube.Bridge.Common;
 using LMP.Tests.Framework;
 

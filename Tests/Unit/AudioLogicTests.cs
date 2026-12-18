@@ -6,6 +6,7 @@ using LMP.Core.Audio.Decoders;
 using LMP.Core.Audio.Helpers;
 using LMP.Core.Audio.Interfaces;
 using LMP.Core.Audio.Normalization;
+using LMP.Core.Audio.Parsers;
 using LMP.Tests.Framework;
 
 namespace LMP.Tests.Unit;
@@ -55,11 +56,11 @@ public static class AudioLogicTests
         TestAssert.Equal(PlaybackRecoveryMode.Stop, ignoreStop.RecoveryMode);
 
         // 4. Low-buffer yield threshold (percent scale)
-        TestAssert.True(PlayerControlService.ShouldYieldToAudioBuffering(false, true, false, 5.0));
-        TestAssert.True(PlayerControlService.ShouldYieldToAudioBuffering(false, true, false, 14.9));
-        TestAssert.False(PlayerControlService.ShouldYieldToAudioBuffering(false, true, false, 15.0));
-        TestAssert.False(PlayerControlService.ShouldYieldToAudioBuffering(false, true, true, 5.0));
-        TestAssert.True(PlayerControlService.ShouldYieldToAudioBuffering(true, false, false, 100.0));
+        TestAssert.True(PlaybackController.ShouldYieldToAudioBuffering(false, true, false, 5.0));
+        TestAssert.True(PlaybackController.ShouldYieldToAudioBuffering(false, true, false, 14.9));
+        TestAssert.False(PlaybackController.ShouldYieldToAudioBuffering(false, true, false, 15.0));
+        TestAssert.False(PlaybackController.ShouldYieldToAudioBuffering(false, true, true, 5.0));
+        TestAssert.True(PlaybackController.ShouldYieldToAudioBuffering(true, false, false, 100.0));
 
         // 5. AudioPlayer _bufferTimer lifecycle across Buffering -> Suspend -> Resume -> StartPositionTimerDelayed
         await using var player = new AudioPlayer(new AudioPlayerOptions
@@ -726,14 +727,14 @@ public static class AudioLogicTests
         // 2. WebMContainerParser & Mp4ContainerParser RequireResync / Reset flag contract
         using (var ms = new MemoryStream())
         {
-            using var webm = new Core.Audio.Parsers.WebMContainerParser(ms);
+            using var webm = new WebMContainerParser(ms);
             TestAssert.False(webm.ResyncOccurred);
             webm.RequireResync();
             TestAssert.True(webm.ResyncOccurred);
             webm.Reset();
             TestAssert.False(webm.ResyncOccurred);
 
-            using var mp4 = new Core.Audio.Parsers.Mp4ContainerParser(ms);
+            using var mp4 = new Mp4ContainerParser(ms);
             TestAssert.False(mp4.ResyncOccurred);
             mp4.RequireResync();
             TestAssert.True(mp4.ResyncOccurred);
@@ -1106,9 +1107,9 @@ public static class AudioLogicTests
         // Deletion in the engine: index shift, and for the current track — a step "forward" like "Next" (userInitiated: true)
         static int RemoveAndResolve(int removedIndex, int currentIndex, int countBefore, bool repeatAll)
         {
-            int index = AudioEngine.ComputeIndexAfterRemove(removedIndex, currentIndex);
+            int index = PlaybackEngine.ComputeIndexAfterRemove(removedIndex, currentIndex);
             return removedIndex == currentIndex
-                ? AudioEngine.ComputeNextIndex(index, countBefore - 1, repeatAll, userInitiated: true)
+                ? PlaybackEngine.ComputeNextIndex(index, countBefore - 1, repeatAll, userInitiated: true)
                 : index;
         }
 
@@ -1134,15 +1135,15 @@ public static class AudioLogicTests
         TestAssert.Equal(0, RemoveAndResolve(0, afterFirst, 2, repeatAll: false), "Second quick removal must start C");
 
         // 7. Navigation regression: normal step, end of queue, wrap-around, and single track on auto-transition
-        TestAssert.Equal(1, AudioEngine.ComputeNextIndex(0, 3, repeatAll: false, userInitiated: false));
-        TestAssert.Equal(-1, AudioEngine.ComputeNextIndex(2, 3, repeatAll: false, userInitiated: false));
-        TestAssert.Equal(0, AudioEngine.ComputeNextIndex(2, 3, repeatAll: true, userInitiated: false));
-        TestAssert.Equal(-1, AudioEngine.ComputeNextIndex(0, 1, repeatAll: true, userInitiated: false), "Auto-advance on single track with RepeatAll must stop");
+        TestAssert.Equal(1, PlaybackEngine.ComputeNextIndex(0, 3, repeatAll: false, userInitiated: false));
+        TestAssert.Equal(-1, PlaybackEngine.ComputeNextIndex(2, 3, repeatAll: false, userInitiated: false));
+        TestAssert.Equal(0, PlaybackEngine.ComputeNextIndex(2, 3, repeatAll: true, userInitiated: false));
+        TestAssert.Equal(-1, PlaybackEngine.ComputeNextIndex(0, 1, repeatAll: true, userInitiated: false), "Auto-advance on single track with RepeatAll must stop");
 
         // 8. Auto-transition on the end of deleted A is obsolete: queue is already at B
-        TestAssert.True(AudioEngine.IsStaleTrackEnd("A", "B"), "Track-end of removed A must be dropped");
-        TestAssert.False(AudioEngine.IsStaleTrackEnd("A", "A"), "Natural track-end must advance");
-        TestAssert.False(AudioEngine.IsStaleTrackEnd(null, "B"), "User navigation is never stale");
+        TestAssert.True(PlaybackEngine.IsStaleTrackEnd("A", "B"), "Track-end of removed A must be dropped");
+        TestAssert.False(PlaybackEngine.IsStaleTrackEnd("A", "A"), "Natural track-end must advance");
+        TestAssert.False(PlaybackEngine.IsStaleTrackEnd(null, "B"), "User navigation is never stale");
 
         return Task.CompletedTask;
     }
@@ -1176,9 +1177,9 @@ public static class AudioLogicTests
             var initial = new List<TrackInfo> { Track("yt_A"), Track("yt_B") };
             var queue = new List<TrackInfo>(initial);
             int currentIndex = 0;
-            var source = AudioEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
+            var source = PlaybackEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
 
-            var outcome = AudioEngine.ApplyPlaylistDiffCore(
+            var outcome = PlaybackEngine.ApplyPlaylistDiffCore(
                 queue,
                 ref currentIndex,
                 ref source,
@@ -1205,10 +1206,10 @@ public static class AudioLogicTests
             var initial = new List<TrackInfo> { Track("yt_A"), Track("yt_B"), Track("yt_C"), Track("yt_D") };
             var queue = new List<TrackInfo>(initial);
             int currentIndex = 1; // Playing "yt_B"
-            var source = AudioEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
+            var source = PlaybackEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
             var rng = new Random(42);
 
-            var outcome = AudioEngine.ApplyPlaylistDiffCore(
+            var outcome = PlaybackEngine.ApplyPlaylistDiffCore(
                 queue,
                 ref currentIndex,
                 ref source,
@@ -1220,7 +1221,7 @@ public static class AudioLogicTests
                 repeatAll: false,
                 random: rng);
 
-            int insertedPos = AudioEngine.FindTrackIndexById(queue, "yt_E");
+            int insertedPos = PlaybackEngine.FindTrackIndexById(queue, "yt_E");
             TestAssert.True(outcome.Applied && outcome.QueueMutated);
             TestAssert.Equal(1, currentIndex, "Current index must not change when inserting after current");
             TestAssert.True(insertedPos > currentIndex, $"Shuffled insert index ({insertedPos}) must be strictly after currentIndex ({currentIndex})");
@@ -1234,9 +1235,9 @@ public static class AudioLogicTests
             var initial = new List<TrackInfo> { Track("yt_A"), Track("yt_B") };
             var queue = new List<TrackInfo> { Track("yt_A"), Track("yt_B"), Track("yt_X") }; // "yt_X" was manually enqueued
             int currentIndex = 0;
-            var source = AudioEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
+            var source = PlaybackEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
 
-            var outcome = AudioEngine.ApplyPlaylistDiffCore(
+            var outcome = PlaybackEngine.ApplyPlaylistDiffCore(
                 queue,
                 ref currentIndex,
                 ref source,
@@ -1261,9 +1262,9 @@ public static class AudioLogicTests
             var initial = new List<TrackInfo> { Track("yt_A"), Track("yt_B"), Track("yt_C"), Track("yt_D") };
             var queue = new List<TrackInfo>(initial);
             int currentIndex = 2; // Playing "yt_C"
-            var source = AudioEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
+            var source = PlaybackEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
 
-            var outcome = AudioEngine.ApplyPlaylistDiffCore(
+            var outcome = PlaybackEngine.ApplyPlaylistDiffCore(
                 queue,
                 ref currentIndex,
                 ref source,
@@ -1289,9 +1290,9 @@ public static class AudioLogicTests
             var initial = new List<TrackInfo> { Track("yt_A"), Track("yt_B"), Track("yt_C") };
             var queue = new List<TrackInfo>(initial);
             int currentIndex = 0; // Playing "yt_A"
-            var source = AudioEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
+            var source = PlaybackEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
 
-            var outcome = AudioEngine.ApplyPlaylistDiffCore(
+            var outcome = PlaybackEngine.ApplyPlaylistDiffCore(
                 queue,
                 ref currentIndex,
                 ref source,
@@ -1317,9 +1318,9 @@ public static class AudioLogicTests
             var initial = new List<TrackInfo> { Track("yt_A"), Track("yt_B"), Track("yt_C") };
             var queue = new List<TrackInfo>(initial);
             int currentIndex = 1;
-            var source = AudioEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
+            var source = PlaybackEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
 
-            var outcome = AudioEngine.ApplyPlaylistDiffCore(
+            var outcome = PlaybackEngine.ApplyPlaylistDiffCore(
                 queue,
                 ref currentIndex,
                 ref source,
@@ -1344,13 +1345,13 @@ public static class AudioLogicTests
         {
             int gen = 0;
             var initial = new List<TrackInfo> { Track("yt_A"), Track("yt_B"), Track("yt_C") };
-            var source = AudioEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
+            var source = PlaybackEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
 
             // User manually removed "yt_B" and manually added foreign track "yt_FOREIGN"
             var queue = new List<TrackInfo> { Track("yt_A"), Track("yt_C"), Track("yt_FOREIGN") };
             int currentIndex = 0;
 
-            var outcome = AudioEngine.ApplyPlaylistDiffCore(
+            var outcome = PlaybackEngine.ApplyPlaylistDiffCore(
                 queue,
                 ref currentIndex,
                 ref source,
@@ -1364,8 +1365,8 @@ public static class AudioLogicTests
             TestAssert.True(outcome.Applied && outcome.QueueMutated);
             TestAssert.Equal(0, currentIndex);
             TestAssert.Equal(4, source.SnapshotCount);
-            TestAssert.Equal(-1, AudioEngine.FindTrackIndexById(queue, "yt_B"), "Manually removed track 'yt_B' must not be re-added");
-            TestAssert.True(AudioEngine.FindTrackIndexById(queue, "yt_FOREIGN") >= 0, "Foreign track added manually must remain untouched");
+            TestAssert.Equal(-1, PlaybackEngine.FindTrackIndexById(queue, "yt_B"), "Manually removed track 'yt_B' must not be re-added");
+            TestAssert.True(PlaybackEngine.FindTrackIndexById(queue, "yt_FOREIGN") >= 0, "Foreign track added manually must remain untouched");
             TestAssert.Equal("yt_D", queue[^1].Id, "Newly added playlist track 'yt_D' must be appended");
             TestAssert.False(outcome.IsQueuePure, "Queue with manual edits is not pure");
         }
@@ -1376,9 +1377,9 @@ public static class AudioLogicTests
             var initial = new List<TrackInfo> { Track("yt_A"), Track("yt_B") };
             var queue = new List<TrackInfo>(initial);
             int currentIndex = 0;
-            var source = AudioEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "Old Name");
+            var source = PlaybackEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "Old Name");
 
-            var outcome = AudioEngine.ApplyPlaylistDiffCore(
+            var outcome = PlaybackEngine.ApplyPlaylistDiffCore(
                 queue,
                 ref currentIndex,
                 ref source,
@@ -1404,13 +1405,13 @@ public static class AudioLogicTests
             var initial = new List<TrackInfo> { Track("yt_A"), Track("yt_B") };
             var queue = new List<TrackInfo>(initial);
             int currentIndex = 0;
-            var source = AudioEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
+            var source = PlaybackEngine.TransitionOnStartQueue(ref gen, initial, "pl_1", "My Playlist");
             int staleGen = gen;
 
             // Advance generation by replacing source
-            source = AudioEngine.TransitionOnPlayTrack(source, ref gen, wasInQueue: false);
+            source = PlaybackEngine.TransitionOnPlayTrack(source, ref gen, wasInQueue: false);
 
-            var outcome = AudioEngine.ApplyPlaylistDiffCore(
+            var outcome = PlaybackEngine.ApplyPlaylistDiffCore(
                 queue,
                 ref currentIndex,
                 ref source,
@@ -1433,7 +1434,7 @@ public static class AudioLogicTests
         {
             int gen = 0;
             var likedInitial = new List<TrackInfo> { Track("yt_A", isLiked: true), Track("yt_B", isLiked: true) };
-            var likedSource = AudioEngine.TransitionOnStartQueue(ref gen, likedInitial, LibraryService.LikedPlaylistId, "Liked");
+            var likedSource = PlaybackEngine.TransitionOnStartQueue(ref gen, likedInitial, LibraryService.LikedPlaylistId, "Liked");
             TestAssert.Equal(1, gen);
 
             var playingLikedTrack = Track("yt_A", isLiked: true);
@@ -1442,22 +1443,22 @@ public static class AudioLogicTests
             var newlyLikedFromPlayer = Track("yt_Z", isLiked: true);
 
             TestAssert.False(
-                AudioEngine.ShouldSyncLikedOnTrackUpdated(likedSource, playingLikedTrack),
+                PlaybackEngine.ShouldSyncLikedOnTrackUpdated(likedSource, playingLikedTrack),
                 "History/EQ update where IsLiked=true matches snapshot must not trigger sync");
             TestAssert.False(
-                AudioEngine.ShouldSyncLikedOnTrackUpdated(likedSource, unrelatedUnlikedTrack),
+                PlaybackEngine.ShouldSyncLikedOnTrackUpdated(likedSource, unrelatedUnlikedTrack),
                 "Update of unliked track not in snapshot must not trigger sync");
             TestAssert.True(
-                AudioEngine.ShouldSyncLikedOnTrackUpdated(likedSource, unlikedFromPlayer),
+                PlaybackEngine.ShouldSyncLikedOnTrackUpdated(likedSource, unlikedFromPlayer),
                 "Unliking a track present in Liked snapshot must trigger sync");
             TestAssert.True(
-                AudioEngine.ShouldSyncLikedOnTrackUpdated(likedSource, newlyLikedFromPlayer),
+                PlaybackEngine.ShouldSyncLikedOnTrackUpdated(likedSource, newlyLikedFromPlayer),
                 "Liking a track absent from Liked snapshot must trigger sync");
 
             TestAssert.ZeroAlloc(() =>
             {
-                _ = AudioEngine.ShouldSyncLikedOnTrackUpdated(likedSource, playingLikedTrack);
-                _ = AudioEngine.ShouldSyncLikedOnTrackUpdated(likedSource, unlikedFromPlayer);
+                _ = PlaybackEngine.ShouldSyncLikedOnTrackUpdated(likedSource, playingLikedTrack);
+                _ = PlaybackEngine.ShouldSyncLikedOnTrackUpdated(likedSource, unlikedFromPlayer);
             }, warmup: 5, iterations: 1000, context: "ShouldSyncLikedOnTrackUpdated O(1) Filter");
         }
 
@@ -1478,59 +1479,59 @@ public static class AudioLogicTests
         var queue = new List<TrackInfo>(tracksA);
 
         // 1. StartQueue with playlist A -> source A, generation +1
-        var source = AudioEngine.TransitionOnStartQueue(ref generation, queue, "playlist_A", "Playlist A");
+        var source = PlaybackEngine.TransitionOnStartQueue(ref generation, queue, "playlist_A", "Playlist A");
         TestAssert.Equal(QueueSourceKind.Playlist, source.Kind);
         TestAssert.Equal("playlist_A", source.Id);
         TestAssert.Equal("Playlist A", source.Name);
         TestAssert.Equal(1, source.Generation);
-        TestAssert.True(AudioEngine.ComputeIsQueuePure(queue, source));
+        TestAssert.True(PlaybackEngine.ComputeIsQueuePure(queue, source));
 
         // 2. PlayTrack for a track already in the queue -> source and generation unchanged
-        source = AudioEngine.TransitionOnPlayTrack(source, ref generation, wasInQueue: true);
+        source = PlaybackEngine.TransitionOnPlayTrack(source, ref generation, wasInQueue: true);
         TestAssert.Equal(QueueSourceKind.Playlist, source.Kind);
         TestAssert.Equal("playlist_A", source.Id);
         TestAssert.Equal(1, source.Generation);
-        TestAssert.True(AudioEngine.ComputeIsQueuePure(queue, source));
+        TestAssert.True(PlaybackEngine.ComputeIsQueuePure(queue, source));
 
         // 3. ShuffleQueue -> source unchanged, queue remains pure regardless of track order
         queue.Reverse();
         TestAssert.Equal(QueueSourceKind.Playlist, source.Kind);
         TestAssert.Equal("playlist_A", source.Id);
         TestAssert.Equal(1, source.Generation);
-        TestAssert.True(AudioEngine.ComputeIsQueuePure(queue, source), "Shuffling queue must preserve purity");
+        TestAssert.True(PlaybackEngine.ComputeIsQueuePure(queue, source), "Shuffling queue must preserve purity");
 
         // 4. PlayTrack for a track NOT in the queue (replacement branch) -> Manual, generation +1
         queue.Clear();
         queue.Add(Track("SEARCH_1"));
-        source = AudioEngine.TransitionOnPlayTrack(source, ref generation, wasInQueue: false);
+        source = PlaybackEngine.TransitionOnPlayTrack(source, ref generation, wasInQueue: false);
         TestAssert.Equal(QueueSourceKind.Manual, source.Kind);
         TestAssert.True(source.Id is null);
         TestAssert.Equal(2, source.Generation);
-        TestAssert.False(AudioEngine.ComputeIsQueuePure(queue, source));
+        TestAssert.False(PlaybackEngine.ComputeIsQueuePure(queue, source));
 
         // 5. StartQueue with playlist A again -> generation +1, then ClearQueue -> Manual, generation +1
         queue.Clear();
         queue.AddRange(tracksA);
-        source = AudioEngine.TransitionOnStartQueue(ref generation, queue, "playlist_A", "Playlist A");
+        source = PlaybackEngine.TransitionOnStartQueue(ref generation, queue, "playlist_A", "Playlist A");
         TestAssert.Equal(3, source.Generation);
-        TestAssert.True(AudioEngine.ComputeIsQueuePure(queue, source));
+        TestAssert.True(PlaybackEngine.ComputeIsQueuePure(queue, source));
 
-        source = AudioEngine.TransitionOnClearQueue(ref generation);
+        source = PlaybackEngine.TransitionOnClearQueue(ref generation);
         TestAssert.Equal(QueueSourceKind.Manual, source.Kind);
         TestAssert.True(source.Id is null);
         TestAssert.Equal(4, generation);
         TestAssert.Equal(4, source.Generation);
-        TestAssert.False(AudioEngine.ComputeIsQueuePure(queue, source));
+        TestAssert.False(PlaybackEngine.ComputeIsQueuePure(queue, source));
 
-        source = AudioEngine.TransitionOnStartQueue(
+        source = PlaybackEngine.TransitionOnStartQueue(
             ref generation, queue, playlistId: null, playlistName: null, analyticsSource: PlaySource.Search);
         TestAssert.Equal(QueueSourceKind.Manual, source.Kind);
         TestAssert.Equal(PlaySource.Search, source.AnalyticsSource);
 
-        source = AudioEngine.TransitionOnPlayTrack(source, ref generation, wasInQueue: true);
+        source = PlaybackEngine.TransitionOnPlayTrack(source, ref generation, wasInQueue: true);
         TestAssert.Equal(PlaySource.Search, source.AnalyticsSource);
 
-        source = AudioEngine.TransitionOnPlayTrack(source, ref generation, wasInQueue: false);
+        source = PlaybackEngine.TransitionOnPlayTrack(source, ref generation, wasInQueue: false);
         TestAssert.Equal(PlaySource.Unknown, source.AnalyticsSource);
 
         return Task.CompletedTask;
@@ -1652,7 +1653,7 @@ public static class AudioLogicTests
             Track("yt_6", "Zeta")
         };
         var visible = new List<TrackInfo> { all[1], all[3] };
-        var built = AudioEngine.BuildFilteredPriorityQueue(visible, all, out int prefixCount);
+        var built = PlaybackEngine.BuildFilteredPriorityQueue(visible, all, out int prefixCount);
         TestAssert.Equal(2, prefixCount);
         TestAssert.Equal(6, built.Count);
         TestAssert.Equal("yt_2", built[0].Id);
@@ -1664,7 +1665,7 @@ public static class AudioLogicTests
 
         // 2. ShuffleTailInPlace preserves [0..prefixCount-1] and currentIndex inside prefix while shuffling tail
         int currentIdx = 1; // yt_4 inside prefix
-        bool shuffled = AudioEngine.ShuffleTailInPlace(built, ref currentIdx, prefixCount, new Random(42));
+        bool shuffled = PlaybackEngine.ShuffleTailInPlace(built, ref currentIdx, prefixCount, new Random(42));
         TestAssert.True(shuffled);
         TestAssert.Equal(1, currentIdx);
         TestAssert.Equal("yt_2", built[0].Id);
@@ -1677,28 +1678,28 @@ public static class AudioLogicTests
         var tailCurQueue = new List<TrackInfo>(built);
         string tailAnchorId = tailCurQueue[4].Id;
         int tailCurIdx = 4;
-        TestAssert.True(AudioEngine.ShuffleTailInPlace(tailCurQueue, ref tailCurIdx, prefixCount, new Random(7)));
+        TestAssert.True(PlaybackEngine.ShuffleTailInPlace(tailCurQueue, ref tailCurIdx, prefixCount, new Random(7)));
         TestAssert.Equal(prefixCount, tailCurIdx);
         TestAssert.Equal(tailAnchorId, tailCurQueue[prefixCount].Id);
-        TestAssert.False(AudioEngine.ShuffleTailInPlace(tailCurQueue, ref tailCurIdx, tailCurQueue.Count - 1, new Random(7)));
+        TestAssert.False(PlaybackEngine.ShuffleTailInPlace(tailCurQueue, ref tailCurIdx, tailCurQueue.Count - 1, new Random(7)));
 
         // 3. ReorderWithPriorityPrefix moves filtered prefix to front without resetting QueueSource purity
         int gen = 0;
         var queue = new List<TrackInfo>(all);
-        var source = AudioEngine.TransitionOnStartQueue(ref gen, queue, "pl_1", "Playlist");
+        var source = PlaybackEngine.TransitionOnStartQueue(ref gen, queue, "pl_1", "Playlist");
         int queueIndex = 1; // yt_2 already playing
-        int reorderedPrefix = AudioEngine.ReorderWithPriorityPrefix(queue, ref queueIndex, visible, all[1]);
+        int reorderedPrefix = PlaybackEngine.ReorderWithPriorityPrefix(queue, ref queueIndex, visible, all[1]);
         TestAssert.Equal(2, reorderedPrefix);
         TestAssert.Equal(0, queueIndex, "Already-playing filtered track yt_2 must now sit at index 0");
         TestAssert.Equal("yt_2", queue[0].Id);
         TestAssert.Equal("yt_4", queue[1].Id);
         TestAssert.Equal(6, queue.Count);
-        TestAssert.True(AudioEngine.ComputeIsQueuePure(queue, source), "Reordering active queue must preserve purity");
+        TestAssert.True(PlaybackEngine.ComputeIsQueuePure(queue, source), "Reordering active queue must preserve purity");
 
         // 3b. ReorderWithPriorityPrefix inserts startTrack at index 0 if concurrently removed from queue
         var missingStartQueue = new List<TrackInfo> { all[0], all[2] };
         int missingIdx = 0;
-        int missingPrefix = AudioEngine.ReorderWithPriorityPrefix(missingStartQueue, ref missingIdx, [all[2]], all[3]);
+        int missingPrefix = PlaybackEngine.ReorderWithPriorityPrefix(missingStartQueue, ref missingIdx, [all[2]], all[3]);
         TestAssert.Equal(2, missingPrefix);
         TestAssert.Equal(0, missingIdx);
         TestAssert.Equal("yt_4", missingStartQueue[0].Id);
@@ -1758,19 +1759,19 @@ public static class AudioLogicTests
         // 1. RemoveRangeFromQueueCore: removing current + next lands next step on first surviving track (D)
         var queue = new List<TrackInfo>(tracks);
         int currentIndex = 1; // B
-        var (removed, removedCurrent) = AudioEngine.RemoveRangeFromQueueCore(queue, ref currentIndex, [tracks[1], tracks[2]]);
+        var (removed, removedCurrent) = PlaybackEngine.RemoveRangeFromQueueCore(queue, ref currentIndex, [tracks[1], tracks[2]]);
         TestAssert.Equal(2, removed);
         TestAssert.True(removedCurrent);
         TestAssert.Equal(3, queue.Count);
         TestAssert.Equal(0, currentIndex);
-        int nextIdx = AudioEngine.ComputeNextIndex(currentIndex, queue.Count, repeatAll: false, userInitiated: true);
+        int nextIdx = PlaybackEngine.ComputeNextIndex(currentIndex, queue.Count, repeatAll: false, userInitiated: true);
         TestAssert.Equal(1, nextIdx);
         TestAssert.Equal("yt_D", queue[nextIdx].Id);
 
         // 2. RemoveRangeFromQueueCore: removing tracks strictly before current shifts index without removing current
         var queueBefore = new List<TrackInfo>(tracks);
         int beforeCurrent = 3; // D
-        var (removedBefore, removedBeforeCurrent) = AudioEngine.RemoveRangeFromQueueCore(queueBefore, ref beforeCurrent, [tracks[0], tracks[1]]);
+        var (removedBefore, removedBeforeCurrent) = PlaybackEngine.RemoveRangeFromQueueCore(queueBefore, ref beforeCurrent, [tracks[0], tracks[1]]);
         TestAssert.Equal(2, removedBefore);
         TestAssert.False(removedBeforeCurrent);
         TestAssert.Equal(1, beforeCurrent);
@@ -1779,20 +1780,20 @@ public static class AudioLogicTests
         // 3. RemoveRangeFromQueueCore: removing current + tail with RepeatMode.None yields no next (-1), and removing all empties queue
         var queueTail = new List<TrackInfo> { tracks[0], tracks[1], tracks[2] };
         int tailCurrent = 1; // B
-        var (removedTail, removedTailCurrent) = AudioEngine.RemoveRangeFromQueueCore(queueTail, ref tailCurrent, [tracks[1], tracks[2]]);
+        var (removedTail, removedTailCurrent) = PlaybackEngine.RemoveRangeFromQueueCore(queueTail, ref tailCurrent, [tracks[1], tracks[2]]);
         TestAssert.Equal(2, removedTail);
         TestAssert.True(removedTailCurrent);
         TestAssert.Equal(1, queueTail.Count);
-        TestAssert.Equal(-1, AudioEngine.ComputeNextIndex(tailCurrent, queueTail.Count, repeatAll: false, userInitiated: true));
-        TestAssert.Equal(0, AudioEngine.ComputeNextIndex(tailCurrent, queueTail.Count, repeatAll: true, userInitiated: true));
+        TestAssert.Equal(-1, PlaybackEngine.ComputeNextIndex(tailCurrent, queueTail.Count, repeatAll: false, userInitiated: true));
+        TestAssert.Equal(0, PlaybackEngine.ComputeNextIndex(tailCurrent, queueTail.Count, repeatAll: true, userInitiated: true));
 
         var queueAll = new List<TrackInfo> { tracks[0], tracks[1] };
         int allCurrent = 0;
-        var (removedAll, removedAllCurrent) = AudioEngine.RemoveRangeFromQueueCore(queueAll, ref allCurrent, [tracks[0], tracks[1]]);
+        var (removedAll, removedAllCurrent) = PlaybackEngine.RemoveRangeFromQueueCore(queueAll, ref allCurrent, [tracks[0], tracks[1]]);
         TestAssert.Equal(2, removedAll);
         TestAssert.True(removedAllCurrent);
         TestAssert.Equal(0, queueAll.Count);
-        TestAssert.Equal(-1, AudioEngine.ComputeNextIndex(allCurrent, queueAll.Count, repeatAll: true, userInitiated: true));
+        TestAssert.Equal(-1, PlaybackEngine.ComputeNextIndex(allCurrent, queueAll.Count, repeatAll: true, userInitiated: true));
 
         // 4. VirtualTrackList.ApplyFilter / SetTracks prune hidden selections & RemoveTracks removes batch with duration and VM remap in one reset
         tracks[1].Duration = TimeSpan.FromSeconds(120);

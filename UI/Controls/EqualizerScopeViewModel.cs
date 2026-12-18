@@ -1,6 +1,5 @@
 using System.Collections.ObjectModel;
 using Avalonia.Threading;
-using LMP.Core.Audio.Helpers;
 
 namespace LMP.UI.Controls;
 
@@ -10,7 +9,7 @@ namespace LMP.UI.Controls;
 /// </summary>
 public sealed partial class EqualizerScopeViewModel : ViewModelBase
 {
-    private readonly AudioEngine _audio;
+    private readonly PlaybackEngine _audio;
     private readonly LibraryService _library;
     private readonly EventHandler<string> _languageChangedHandler;
 
@@ -63,7 +62,7 @@ public sealed partial class EqualizerScopeViewModel : ViewModelBase
     /// <summary>
     /// Initializes a new instance of the <see cref="EqualizerScopeViewModel"/> class.
     /// </summary>
-    public EqualizerScopeViewModel(AudioEngine audio, LibraryService library)
+    public EqualizerScopeViewModel(PlaybackEngine audio, LibraryService library)
     {
         _audio = audio;
         _library = library;

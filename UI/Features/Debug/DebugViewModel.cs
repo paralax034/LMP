@@ -1,5 +1,4 @@
 using System.Text.RegularExpressions;
-using Microsoft.Extensions.DependencyInjection;
 using LMP.Core.Audio.Backends;
 using LMP.Core.Audio.Cache;
 using LMP.Core.Audio.Decoders;
@@ -8,6 +7,7 @@ using LMP.Core.Audio.Interfaces;
 using LMP.Core.Audio.Sources;
 using LMP.Core.Diagnostics;
 using LMP.Core.Youtube.Search;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace LMP.UI.Features.Debug;
 

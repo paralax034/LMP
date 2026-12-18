@@ -1,15 +1,14 @@
-﻿using Avalonia;
+using System.Diagnostics;
+using AsyncImageLoader;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Platform;
 using Avalonia.Threading;
-using Microsoft.Extensions.DependencyInjection;
-using LMP.UI.Features.Shell;
-using AsyncImageLoader;
 using LMP.Core.Audio.Cache;
-using System.Diagnostics;
-using LMP.Core.Audio.Http;
+using LMP.UI.Features.Shell;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace LMP;
 
@@ -23,7 +22,7 @@ public partial class App : Application
     private volatile bool _statsLoaded;
     private volatile bool _uiShown;
     private LibraryService? _library;
-    private AudioEngine? _audioEngine;
+    private PlaybackEngine? _audioEngine;
     private PlaybackSessionTracker? _playbackSessionTracker;
     private AudioCacheManager? _audioCacheManager;
     private MainWindowViewModel? _mainWindowVM;
@@ -154,7 +153,7 @@ public partial class App : Application
                         await discordRpcToDispose.DisposeAsync().ConfigureAwait(false);
                     }
                     AppEntry.Services.GetService<MediaTransportCoordinator>()?.Dispose();
-                    AppEntry.Services.GetService<PlayerControlService>()?.Dispose();
+                    AppEntry.Services.GetService<PlaybackController>()?.Dispose();
                     var playlistSyncToDispose = AppEntry.Services.GetService<PlaylistSyncService>();
                     if (playlistSyncToDispose is not null)
                     {
@@ -169,7 +168,7 @@ public partial class App : Application
                     await audioEngineToDispose.DisposeAsync().ConfigureAwait(false);
                 }
 
-                // Drain listening analytics AFTER AudioEngine emits its final AppExit session and BEFORE LibraryService
+                // Drain listening analytics AFTER PlaybackEngine emits its final AppExit session and BEFORE LibraryService
                 // closes.
                 var trackerToDispose = Volatile.Read(ref _playbackSessionTracker);
                 if (trackerToDispose != null)
@@ -253,8 +252,8 @@ public partial class App : Application
             if (Volatile.Read(ref _shutdownInitiated) != 0) return;
             _splash?.SetProgress(30);
 
-            // Resolve AudioEngine after LibraryService initialization so saved volume and profile are applied
-            Volatile.Write(ref _audioEngine, AppEntry.Services.GetRequiredService<AudioEngine>());
+            // Resolve PlaybackEngine after LibraryService initialization so saved volume and profile are applied
+            Volatile.Write(ref _audioEngine, AppEntry.Services.GetRequiredService<PlaybackEngine>());
             Volatile.Write(ref _playbackSessionTracker, AppEntry.Services.GetRequiredService<PlaybackSessionTracker>());
 
             // LANGUAGE SYNCHRONIZATION

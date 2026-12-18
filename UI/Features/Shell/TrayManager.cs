@@ -30,7 +30,7 @@ namespace LMP.UI.Features.Shell;
 /// uninstall after 2s of inactivity OR on main window activation.</para>
 /// 
 /// <para><b>Volume:</b> On mouse wheel scroll, a single method
-/// <see cref="PlayerControlService.AdjustVolume"/> is called, while persistence to disk
+/// <see cref="PlaybackController.AdjustVolume"/> is called, while persistence to disk
 /// is automatically debounced by the library service without blocking the hook thread.</para>
 /// 
 /// <para><b>Toggle debounce:</b> NIN_SELECT and WM_LBUTTONDBLCLK can both be fired
@@ -347,7 +347,7 @@ internal sealed partial class TrayManager : IDisposable
 
     #region Fields
 
-    private readonly PlayerControlService _playerControl;
+    private readonly PlaybackController _playerControl;
     private readonly Action? _onToggleWindow;
     private readonly Action? _onExit;
     private readonly Action? _onOpenQueue;
@@ -464,7 +464,7 @@ internal sealed partial class TrayManager : IDisposable
     /// Invoked every time the popup opens to get the current Show/Hide button state.
     /// </param>
     public TrayManager(
-        PlayerControlService playerControl,
+        PlaybackController playerControl,
         Action? onToggleWindow = null,
         Action? onExit = null,
         Action? onOpenQueue = null,

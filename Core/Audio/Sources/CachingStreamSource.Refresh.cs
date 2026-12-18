@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Net.Http.Headers;
-using LMP.Core.Audio.Http;
 using LMP.Core.Exceptions;
 using LMP.Core.Youtube.Utils;
 

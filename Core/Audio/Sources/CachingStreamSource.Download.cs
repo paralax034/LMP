@@ -825,7 +825,7 @@ internal sealed partial class CachingStreamSource
                 ResetForbiddenRefreshBudget();
 
             // After first successful response, remember CDN node for speculative pre-warm.
-            Http.CdnConnectionPreWarmer.RecordHost(requestBaseUrl);
+            CdnConnectionPreWarmer.RecordHost(requestBaseUrl);
 
             if (response.Content.Headers.ContentType?.MediaType?.Contains("yt-ump") == true)
             {
@@ -874,7 +874,7 @@ internal sealed partial class CachingStreamSource
                 catch (Exception ex) when (
                                     ct.IsCancellationRequested || _disposed || (_lifetimeCts?.IsCancellationRequested == true)
                                     || ex is IOException
-                                    || ex is System.Net.Sockets.SocketException)
+                                    || ex is SocketException)
                 {
                     _lastDownloadException = ex;
                     ArrayPool<byte>.Shared.Return(rentedBuffer);

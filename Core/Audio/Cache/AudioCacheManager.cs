@@ -3,11 +3,11 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Microsoft.Win32.SafeHandles;
 using LMP.Core.Audio.Interfaces;
-using static LMP.Core.Audio.AudioConstants;
 using LMP.Core.Audio.Normalization;
 using MemoryPack;
+using Microsoft.Win32.SafeHandles;
+using static LMP.Core.Audio.AudioConstants;
 
 namespace LMP.Core.Audio.Cache;
 

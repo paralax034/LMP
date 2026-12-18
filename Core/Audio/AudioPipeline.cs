@@ -664,9 +664,9 @@ internal sealed class AudioPipeline : IAsyncDisposable
                 catch (OperationCanceledException ex)
                 {
                     Log.Error($"[AudioPipeline] Read failed after {retryCount} transient retries: {ex.Message}");
-                    onError?.Invoke(new LMP.Core.Youtube.Exceptions.YoutubeNetworkException(
+                    onError?.Invoke(new Youtube.Exceptions.YoutubeNetworkException(
                         $"Read failed after {retryCount} transient retries: {ex.Message}",
-                        LMP.Core.Youtube.Exceptions.NetworkErrorType.Timeout,
+                        Youtube.Exceptions.NetworkErrorType.Timeout,
                         ex));
                     break;
                 }

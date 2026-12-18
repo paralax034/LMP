@@ -30,7 +30,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
     private readonly DialogService _dialog;
     private readonly MainWindowViewModel _mainWindow;
     private readonly PlaylistEditService _editService;
-    private readonly PlayerControlService _playerControl;
+    private readonly PlaybackController _playerControl;
 
     #endregion
 
@@ -112,7 +112,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
         MainWindowViewModel mainWindow,
         DialogService dialog,
         PlaylistEditService editService,
-        PlayerControlService playerControl)
+        PlaybackController playerControl)
     {
         _library = library;
         _playlistService = playlistService;

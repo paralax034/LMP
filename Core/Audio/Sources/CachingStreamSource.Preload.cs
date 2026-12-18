@@ -345,7 +345,7 @@ internal sealed partial class CachingStreamSource
     /// </param>
     /// <returns>Number of merged segments.</returns>
     internal static int MergeBufferedRanges(
-        ReadOnlySpan<LMP.Core.Audio.Cache.CacheByteRange> diskRanges,
+        ReadOnlySpan<Cache.CacheByteRange> diskRanges,
         ReadOnlySpan<RamRangeBlock> ramBlocks,
         long contentLength,
         Span<(double Start, double End)> destination)

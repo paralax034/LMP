@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Net.Http.Headers;
-using LMP.Core.Audio.Http;
 using LMP.Core.Audio.Interfaces;
 
 namespace LMP.Core.Audio.Cache;

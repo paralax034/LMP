@@ -105,6 +105,41 @@
             "command": "python Tools\\update_dependencies.py",
             "group": "build",
             "problemMatcher": []
+        },
+        {
+            "label": "tool: strip-namespaces",
+            "type": "shell",
+            "command": "python Tools\\strip_namespaces.py --check",
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "tool: fix-namespaces",
+            "type": "shell",
+            "command": "python Tools\\strip_namespaces.py --fix",
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "tool: format-code",
+            "type": "shell",
+            "command": "dotnet format LMP.sln",
+            "group": "build",
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "test: aot-unit",
+            "type": "shell",
+            "command": "python build.py aot-test --category=Unit run nopause",
+            "group": "test",
+            "problemMatcher": "$msCompile"
+        },
+        {
+            "label": "test: pre-commit",
+            "type": "shell",
+            "command": "python build.py pre-commit nopause",
+            "group": "test",
+            "problemMatcher": "$msCompile"
         }
     ]
 }

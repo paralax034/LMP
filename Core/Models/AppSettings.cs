@@ -443,17 +443,17 @@ public sealed class AudioSettings
     /// <summary>
     /// Identifier of the active global equalizer preset.
     /// </summary>
-    public string GlobalEqualizerPresetId { get; set; } = Audio.Helpers.EqualizerPresets.FlatId;
+    public string GlobalEqualizerPresetId { get; set; } = EqualizerPresets.FlatId;
 
     /// <summary>
     /// Values of the 10 ISO bands for <c>custom</c> user mode (in dB).
     /// </summary>
-    public float[] CustomEqualizerBands { get; set; } = new float[Audio.Helpers.EqualizerProcessor.BandCount];
+    public float[] CustomEqualizerBands { get; set; } = new float[EqualizerProcessor.BandCount];
 
     /// <summary>
     /// List of user-saved custom equalizer presets.
     /// </summary>
-    public List<LMP.Core.Audio.Helpers.EqualizerPreset> UserEqualizerPresets { get; set; } = [];
+    public List<EqualizerPreset> UserEqualizerPresets { get; set; } = [];
 }
 
 /// <summary>
@@ -538,7 +538,7 @@ public sealed class DiscordRpcSettings
 {
     /// <summary>
     /// Optional custom Discord Application ID (17–22 digit snowflake).
-    /// When empty, <see cref="Services.DiscordRpcService.DefaultClientId"/> is used.
+    /// When empty, <see cref="DiscordRpcService.DefaultClientId"/> is used.
     /// </summary>
     public string CustomClientId { get; set; } = string.Empty;
 

@@ -1,8 +1,8 @@
 using System.Buffers;
 using System.Net.Http.Headers;
 using System.Text.Json;
-using LMP.Core.Youtube.Utils;
 using LMP.Core.Youtube.Exceptions;
+using LMP.Core.Youtube.Utils;
 
 namespace LMP.Core.Youtube.Music;
 

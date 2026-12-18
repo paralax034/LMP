@@ -176,7 +176,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         MainWindowViewModel mainWindow,
         PlaylistService playlistService,
         PlaylistEditService editService,
-        PlayerControlService playerControl,
+        PlaybackController playerControl,
         CookieAuthService auth,
         DiscordRpcService discordRpc)
         : base(downloads, vmFactory, playerControl)

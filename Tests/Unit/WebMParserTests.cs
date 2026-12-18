@@ -1,3 +1,5 @@
+using LMP.Core.Audio.Parsers;
+using LMP.Core.Exceptions;
 using LMP.Tests.Framework;
 
 namespace LMP.Tests.Unit;
@@ -15,7 +17,7 @@ public static class WebMParserTests
 
         // 0. Sanity check: unmodified synthetic WebM parses both clusters and seeks cleanly
         using (var ms = new MemoryStream(validWebm))
-        using (var containerParser = new Core.Audio.Parsers.WebMContainerParser(ms))
+        using (var containerParser = new WebMContainerParser(ms))
         {
             TestAssert.True(await containerParser.ParseHeadersAsync().ConfigureAwait(false), "Valid WebM headers must parse");
             TestAssert.Equal(1000L, containerParser.DurationMs);
@@ -47,7 +49,7 @@ public static class WebMParserTests
 
         // 1a. Sequential read across the seam must throw ParserCorruptionException
         using (var ms = new MemoryStream(shiftedWebm))
-        using (var containerParser = new Core.Audio.Parsers.WebMContainerParser(ms))
+        using (var containerParser = new WebMContainerParser(ms))
         {
             TestAssert.True(await containerParser.ParseHeadersAsync().ConfigureAwait(false));
             var firstFrame = await containerParser.ReadNextFrameAsync().ConfigureAwait(false);
@@ -58,7 +60,7 @@ public static class WebMParserTests
             {
                 _ = await containerParser.ReadNextFrameAsync().ConfigureAwait(false);
             }
-            catch (Core.Exceptions.ParserCorruptionException)
+            catch (ParserCorruptionException)
             {
                 threwCorruption = true;
             }
@@ -67,7 +69,7 @@ public static class WebMParserTests
 
         // 1b. Seek to CuePoint #2 on shifted file must throw ParserCorruptionException
         using (var ms = new MemoryStream(shiftedWebm))
-        using (var containerParser = new Core.Audio.Parsers.WebMContainerParser(ms))
+        using (var containerParser = new WebMContainerParser(ms))
         {
             TestAssert.True(await containerParser.ParseHeadersAsync().ConfigureAwait(false));
             var seekPos = containerParser.FindSeekPosition(200);
@@ -81,7 +83,7 @@ public static class WebMParserTests
             {
                 _ = await containerParser.ReadNextFrameAsync().ConfigureAwait(false);
             }
-            catch (Core.Exceptions.ParserCorruptionException)
+            catch (ParserCorruptionException)
             {
                 threwCorruption = true;
             }
@@ -92,7 +94,7 @@ public static class WebMParserTests
         byte[] syncCorruptWebm = (byte[])validWebm.Clone();
         syncCorruptWebm[cluster2AbsolutePos] = 0x08;
         using (var ms = new MemoryStream(syncCorruptWebm))
-        using (var parser = new Core.Audio.Helpers.WebMParser(ms))
+        using (var parser = new WebMParser(ms))
         {
             TestAssert.True(await parser.ParseHeadersAsync().ConfigureAwait(false));
             var b1 = await parser.ReadNextBlockAsync().ConfigureAwait(false);
@@ -104,7 +106,7 @@ public static class WebMParserTests
             {
                 _ = await parser.ReadNextBlockAsync().ConfigureAwait(false);
             }
-            catch (Core.Exceptions.ParserCorruptionException)
+            catch (ParserCorruptionException)
             {
                 threwCorruption = true;
             }
@@ -116,7 +118,7 @@ public static class WebMParserTests
         Buffer.BlockCopy(validWebm, 0, zeroHoleWebm, 0, (int)cluster2AbsolutePos);
         Buffer.BlockCopy(validWebm, (int)cluster2AbsolutePos, zeroHoleWebm, (int)cluster2AbsolutePos + 24, validWebm.Length - (int)cluster2AbsolutePos);
         using (var ms = new MemoryStream(zeroHoleWebm))
-        using (var parser = new Core.Audio.Helpers.WebMParser(ms))
+        using (var parser = new WebMParser(ms))
         {
             TestAssert.True(await parser.ParseHeadersAsync().ConfigureAwait(false));
             var b1 = await parser.ReadNextBlockAsync().ConfigureAwait(false);
@@ -128,7 +130,7 @@ public static class WebMParserTests
             {
                 _ = await parser.ReadNextBlockAsync().ConfigureAwait(false);
             }
-            catch (Core.Exceptions.ParserCorruptionException)
+            catch (ParserCorruptionException)
             {
                 threwCorruption = true;
             }

@@ -4,7 +4,6 @@ using System.IO.Compression;
 using System.Text.Json;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Threading;
-using LMP.Core.Audio.Http;
 using LMP.UI.Features.Shell;
 
 namespace LMP.UI.Dialogs;

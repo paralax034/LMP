@@ -153,7 +153,7 @@ public static class MemoryCleanupHelper
                 var lib = AppEntry.Services.GetRequiredService<LibraryService>();
                 pressureThreshold = lib.Settings.Memory.PressureThresholdMb;
 
-                var pc = AppEntry.Services.GetRequiredService<PlayerControlService>();
+                var pc = AppEntry.Services.GetRequiredService<PlaybackController>();
                 isPlaying = pc.IsPlaying || pc.IsLoading;
             }
             catch { }

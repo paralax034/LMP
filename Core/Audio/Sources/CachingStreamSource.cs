@@ -147,7 +147,7 @@ internal sealed partial class CachingStreamSource : IAudioSource
     /// Capturing the reference in the constructor would lead to using a disposed client.
     /// An explicitly injected client (for deterministic tests) takes precedence.
     /// </summary>
-    private HttpClient CurrentHttpClient => _httpClientOverride ?? Audio.Http.SharedHttpClient.Instance;
+    private HttpClient CurrentHttpClient => _httpClientOverride ?? SharedHttpClient.Instance;
 
     /// <summary>
     /// Injected HTTP client; <c>null</c> means the application shared client is used.

@@ -57,7 +57,7 @@ public sealed partial class HomeViewModel : TrackListBaseViewModel
         ImageCacheService imageCache,
         DownloadService downloads,
         TrackViewModelFactory vmFactory,
-        PlayerControlService playerControl)
+        PlaybackController playerControl)
         : base(downloads, vmFactory, playerControl)
     {
         _youtube = youtube;

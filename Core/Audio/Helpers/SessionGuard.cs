@@ -5,7 +5,7 @@ namespace LMP.Core.Audio.Helpers;
 /// <summary>
 /// Unified session validity check mechanism.
 /// Eliminates pattern duplication of <c>Interlocked.CompareExchange(ref _session, 0, 0)</c>
-/// and comparison operator discrepancies (<c>&lt;</c> vs <c>!=</c>) between AudioEngine and AudioPlayer.
+/// and comparison operator discrepancies (<c>&lt;</c> vs <c>!=</c>) between PlaybackEngine and AudioPlayer.
 /// </summary>
 /// <remarks>
 /// <para><b>Semantics:</b> A session is considered "stale" if its ID is strictly less than the current one.

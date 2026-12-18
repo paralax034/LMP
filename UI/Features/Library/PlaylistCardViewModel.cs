@@ -10,7 +10,7 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
     #region Fields
 
     private readonly CookieAuthService _auth;
-    private readonly PlayerControlService _playerControl;
+    private readonly PlaybackController _playerControl;
 
     private readonly Func<string, Task>? _onDelete;
     private readonly Func<Core.Models.Playlist, Task>? _onEdit;
@@ -256,7 +256,7 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
 
     public PlaylistCardViewModel(
         CookieAuthService auth,
-        PlayerControlService playerControl,
+        PlaybackController playerControl,
         Core.Models.Playlist playlist,
         int trackCount,
         Action<string> onOpen,

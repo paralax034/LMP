@@ -170,7 +170,7 @@ public static class StreamRefreshResilienceTests
 
         // 2. Per-track CDN 403 client tracker clears on egress IP change and expires by TTL
         long nowMs = 1_000;
-        var tracker = new AudioEngine.CdnForbiddenClientTracker(ttlMs: 10_000, clockMs: () => nowMs);
+        var tracker = new PlaybackEngine.CdnForbiddenClientTracker(ttlMs: 10_000, clockMs: () => nowMs);
         var excluded = tracker.Register("yt_2Eqqlyr9CZg", "WEB_REMIX");
         TestAssert.Equal(1, excluded.Length);
         tracker.Clear("yt_2Eqqlyr9CZg");
@@ -206,9 +206,9 @@ public static class StreamRefreshResilienceTests
         TestAssert.True(YoutubeProvider.MatchesStrictFormat(mp4Desc, AudioFormat.WebM, requireExactFormat: false));
 
         var webm142 = new StreamSelectionHint(AudioFormat.WebM, 142);
-        TestAssert.True(AudioEngine.IsSameCacheBucket(webm142, AudioFormat.WebM, 145));
-        TestAssert.False(AudioEngine.IsSameCacheBucket(webm142, AudioFormat.WebM, 50));
-        TestAssert.False(AudioEngine.IsSameCacheBucket(webm142, AudioFormat.Mp4, 142));
+        TestAssert.True(PlaybackEngine.IsSameCacheBucket(webm142, AudioFormat.WebM, 145));
+        TestAssert.False(PlaybackEngine.IsSameCacheBucket(webm142, AudioFormat.WebM, 50));
+        TestAssert.False(PlaybackEngine.IsSameCacheBucket(webm142, AudioFormat.Mp4, 142));
 
         // 4. Corruption recovery bypasses local download even before SQLite flush
         string tempFile = Path.Combine(Path.GetTempPath(), "LMP_LocalDlBypass_" + Guid.NewGuid().ToString("N") + ".webm");
@@ -216,8 +216,8 @@ public static class StreamRefreshResilienceTests
         try
         {
             var track = new TrackInfo { Id = "yt_DiDUIfMk7go", IsDownloaded = true, LocalPath = tempFile };
-            TestAssert.True(AudioEngine.ShouldUseLocalDownload(track, bypassLocalDownload: false));
-            TestAssert.False(AudioEngine.ShouldUseLocalDownload(track, bypassLocalDownload: true));
+            TestAssert.True(PlaybackEngine.ShouldUseLocalDownload(track, bypassLocalDownload: false));
+            TestAssert.False(PlaybackEngine.ShouldUseLocalDownload(track, bypassLocalDownload: true));
         }
         finally
         {
@@ -273,7 +273,7 @@ public static class StreamRefreshResilienceTests
         const long Mp4Length = 2_785_782;
         const long WebmLength = 2_711_112;
 
-        var variants = new List<Core.Audio.Http.VariantEntry>
+        var variants = new List<VariantEntry>
         {
             new() { Itag = 140, Url = BuildVariantUrl(140), Container = "mp4", Bitrate = 128_000, Clen = Mp4Length },
             new() { Itag = 249, Url = BuildVariantUrl(249), Container = "webm", Bitrate = 50_000, Clen = 1_050_000 },
@@ -282,15 +282,15 @@ public static class StreamRefreshResilienceTests
         };
 
         var webmHint = new StreamSelectionHint(AudioFormat.WebM, 129);
-        var exact = AudioEngine.SelectContinuationVariantFromEntry(variants, webmHint, WebmLength);
+        var exact = PlaybackEngine.SelectContinuationVariantFromEntry(variants, webmHint, WebmLength);
         TestAssert.Equal(251, exact?.Itag ?? 0,
             "Partial WebM cache must continue with the variant whose clen matches, not the first WebM variant");
 
-        TestAssert.Null(AudioEngine.SelectContinuationVariantFromEntry(variants, webmHint, 1_234_567));
-        TestAssert.Null(AudioEngine.SelectContinuationVariantFromEntry(
+        TestAssert.Null(PlaybackEngine.SelectContinuationVariantFromEntry(variants, webmHint, 1_234_567));
+        TestAssert.Null(PlaybackEngine.SelectContinuationVariantFromEntry(
             variants, new StreamSelectionHint(AudioFormat.Mp4, 128), WebmLength));
         TestAssert.Equal(AudioFormat.WebM,
-            AudioEngine.SelectContinuationVariantFromEntry(variants, webmHint, 0)?.Format ?? AudioFormat.Unknown);
+            PlaybackEngine.SelectContinuationVariantFromEntry(variants, webmHint, 0)?.Format ?? AudioFormat.Unknown);
 
         var entry = new AudioCacheEntry
         {
@@ -300,8 +300,8 @@ public static class StreamRefreshResilienceTests
             Bitrate = 142,
             TotalSize = 6_511_915
         };
-        TestAssert.False(AudioEngine.IsContinuationVariantCompatible(entry, AudioFormat.WebM, 142, 6_511_918));
-        TestAssert.True(AudioEngine.IsContinuationVariantCompatible(entry, AudioFormat.WebM, 142, 6_511_915));
+        TestAssert.False(PlaybackEngine.IsContinuationVariantCompatible(entry, AudioFormat.WebM, 142, 6_511_918));
+        TestAssert.True(PlaybackEngine.IsContinuationVariantCompatible(entry, AudioFormat.WebM, 142, 6_511_915));
 
         return Task.CompletedTask;
     }

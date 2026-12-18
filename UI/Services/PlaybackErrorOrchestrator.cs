@@ -93,7 +93,7 @@ internal static class PlaybackErrorMappingHelper
 public sealed class PlaybackErrorOrchestrator : IDisposable
 {
     private readonly YoutubeProvider _youtube;
-    private readonly AudioEngine _audioEngine;
+    private readonly PlaybackEngine _audioEngine;
     private readonly NotificationService _notificationService;
     private readonly LibraryService _libraryService;
 
@@ -110,7 +110,7 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
 
     public PlaybackErrorOrchestrator(
          YoutubeProvider youtube,
-         AudioEngine audioEngine,
+         PlaybackEngine audioEngine,
          NotificationService notificationService,
          LibraryService libraryService)
     {
@@ -195,7 +195,7 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
         _ = ShowDeviceRestoredToastAsync();
     }
 
-    private void HandleNTokenDecryptionWarning(AudioEngine.NTokenWarningInfo warning)
+    private void HandleNTokenDecryptionWarning(PlaybackEngine.NTokenWarningInfo warning)
     {
         if (_disposed)
             return;
@@ -218,7 +218,7 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
     }
 
     private async Task PublishNTokenWarningAsync(
-        AudioEngine.NTokenWarningInfo warning,
+        PlaybackEngine.NTokenWarningInfo warning,
         bool showToast)
     {
         try

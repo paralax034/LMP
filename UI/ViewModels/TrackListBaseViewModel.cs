@@ -13,7 +13,7 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
 {
     protected readonly LibraryService LibService;
     protected readonly DownloadService Downloads;
-    protected readonly PlayerControlService PlayerControl;
+    protected readonly PlaybackController PlayerControl;
     protected readonly TrackViewModelFactory VmFactory;
 
     protected readonly VirtualTrackList _items;
@@ -88,11 +88,11 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
     protected TrackListBaseViewModel(
         DownloadService downloads,
         TrackViewModelFactory vmFactory,
-        PlayerControlService? playerControl = null)
+        PlaybackController? playerControl = null)
     {
         Downloads = downloads;
         VmFactory = vmFactory;
-        PlayerControl = playerControl ?? AppEntry.Services.GetRequiredService<PlayerControlService>();
+        PlayerControl = playerControl ?? AppEntry.Services.GetRequiredService<PlaybackController>();
         LibService = AppEntry.Services.GetRequiredService<LibraryService>();
 
         _items = new VirtualTrackList(vmFactory, OnPlay);
@@ -379,10 +379,10 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
             return (allTracks, 0);
 
         var visibleTracks = GetFilteredItemsSnapshot();
-        if (visibleTracks.Count == 0 || AudioEngine.FindTrackIndexById(visibleTracks, clickedTrack.Id) < 0)
+        if (visibleTracks.Count == 0 || PlaybackEngine.FindTrackIndexById(visibleTracks, clickedTrack.Id) < 0)
             return (allTracks, 0);
 
-        var prioritized = AudioEngine.BuildFilteredPriorityQueue(visibleTracks, allTracks, out int prefixCount);
+        var prioritized = PlaybackEngine.BuildFilteredPriorityQueue(visibleTracks, allTracks, out int prefixCount);
         return (prioritized, prefixCount);
     }
 

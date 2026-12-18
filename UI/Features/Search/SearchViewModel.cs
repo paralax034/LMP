@@ -360,7 +360,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         YoutubeProvider youtube,
         SearchCacheService searchCache,
         ImageCacheService imageCache,
-        PlayerControlService playerControl)
+        PlaybackController playerControl)
         : base(downloads, vmFactory, playerControl)
     {
         _youtube = youtube;

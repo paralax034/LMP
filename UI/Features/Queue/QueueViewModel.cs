@@ -5,7 +5,7 @@ namespace LMP.UI.Features.Queue;
 
 /// <summary>
 /// ViewModel for the current playback queue screen.
-/// Synchronizes queue items, live playback telemetry, and source playlist navigation with <see cref="PlayerControlService"/>.
+/// Synchronizes queue items, live playback telemetry, and source playlist navigation with <see cref="PlaybackController"/>.
 /// </summary>
 public sealed partial class QueueViewModel : TrackListBaseViewModel
 {
@@ -92,7 +92,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         PlaylistEditService editService,
         TrackViewModelFactory vmFactory,
         DownloadService downloads,
-        PlayerControlService? playerControl = null)
+        PlaybackController? playerControl = null)
         : base(downloads, vmFactory, playerControl)
     {
         _playlistService = playlistService;
@@ -230,7 +230,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         if (!string.IsNullOrWhiteSpace(FilterQuery))
         {
             var visible = GetFilteredItemsSnapshot();
-            if (visible.Count > 0 && AudioEngine.FindTrackIndexById(visible, track.Id) >= 0)
+            if (visible.Count > 0 && PlaybackEngine.FindTrackIndexById(visible, track.Id) >= 0)
             {
                 _ = PlayerControl.ReorderQueueAndPlayAsync(visible, track);
                 return;
@@ -572,7 +572,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
             }
             else
             {
-                currentIndex = AudioEngine.FindTrackIndexById(rawQueue, currentId);
+                currentIndex = PlaybackEngine.FindTrackIndexById(rawQueue, currentId);
             }
         }
 

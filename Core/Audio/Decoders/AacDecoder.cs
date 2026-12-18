@@ -1,7 +1,7 @@
 using System.Runtime.InteropServices;
-using SharpJaad.AAC;
 using LMP.Core.Audio.Interfaces;
 using LMP.Core.Exceptions;
+using SharpJaad.AAC;
 
 namespace LMP.Core.Audio.Decoders;
 

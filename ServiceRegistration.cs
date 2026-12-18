@@ -1,5 +1,4 @@
 using LMP.Core.Audio.Cache;
-using LMP.Core.Audio.Http;
 using LMP.Core.Data;
 using LMP.Core.Data.Repositories;
 using LMP.Core.Youtube.Bridge.Common;
@@ -126,7 +125,7 @@ internal static class ServiceRegistration
             _ = cache.EnforceLimitsAsync();
             return cache;
         });
-        services.AddSingleton<AudioEngine>();
+        services.AddSingleton<PlaybackEngine>();
         services.AddSingleton<PlaybackSessionTracker>();
         services.AddSingleton<ListeningAnalyticsService>();
         services.AddSingleton<DownloadService>();
@@ -140,8 +139,8 @@ internal static class ServiceRegistration
 
         services.AddSingleton<UpdateService>();
         services.AddSingleton<DominantColorService>();
-        services.AddSingleton(sp => new PlayerControlService(
-            sp.GetRequiredService<AudioEngine>(),
+        services.AddSingleton(sp => new PlaybackController(
+            sp.GetRequiredService<PlaybackEngine>(),
             sp.GetRequiredService<LibraryService>(),
             sp.GetService<YoutubeProvider>(),
             sp.GetService<CookieAuthService>(),

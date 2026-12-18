@@ -5,7 +5,7 @@ namespace LMP.Core.Exceptions;
 /// </summary>
 /// <remarks>
 /// <para><b>Recoverable vs Fatal:</b></para>
-/// <para>If <see cref="IsRecoverable"/> = true, <c>AudioEngine</c> performs an
+/// <para>If <see cref="IsRecoverable"/> = true, <c>PlaybackEngine</c> performs an
 /// automatic retry (up to <c>MaxAutoRetries</c>) while preserving the position.
 /// If <c>IsRecoverable</c> = false or retries are exhausted, the error is bubbled up to the UI.</para>
 /// </remarks>
@@ -28,7 +28,7 @@ public sealed class CacheInvalidatedException : Exception
 
     /// <summary>
     /// Number of auto-retry attempts already performed for this track.
-    /// Incremented in <c>AudioEngine</c> before each re-run.
+    /// Incremented in <c>PlaybackEngine</c> before each re-run.
     /// </summary>
     public int RetryCount { get; init; }
 

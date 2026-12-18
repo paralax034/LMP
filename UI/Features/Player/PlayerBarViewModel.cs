@@ -44,10 +44,10 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
 
     #region Fields
 
-    private readonly AudioEngine _audio = null!;
+    private readonly PlaybackEngine _audio = null!;
     private readonly LibraryService _library = null!;
     private readonly YoutubeProvider _youtube = null!;
-    private readonly PlayerControlService _playerControl = null!;
+    private readonly PlaybackController _playerControl = null!;
     private readonly NotificationService _notificationService = null!;
 
     /// <summary>
@@ -275,10 +275,10 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
     #region Constructor
 
     public PlayerBarViewModel(
-        AudioEngine audio,
+        PlaybackEngine audio,
         LibraryService library,
         YoutubeProvider youtube,
-        PlayerControlService playerControl,
+        PlaybackController playerControl,
         NotificationService notificationService)
     {
         _audio = audio;

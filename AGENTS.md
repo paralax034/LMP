@@ -29,7 +29,7 @@ Verify and enforce only what touches the active execution path:
     - Generic APIs forwarding `T` to `MemoryPackSerializer` MUST propagate `[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]` across interfaces, overrides, and callers. Guard Windows-only interop with `OperatingSystem.IsWindows()` (`CA1416`). Check `Core/GlobalUsings.cs` and `UI/GlobalUsings.cs` to avoid `CS8019` under `TreatWarningsAsErrors=true`.
     - `Directory.Build.props` suppresses trim analysis warnings during standard builds (`SuppressTrimAnalysisWarnings=true`, `ILLinkTreatWarningsAsErrors=false`); `python build.py aot-test --category=Unit run nopause` (`Debug` + `PublishAot=true`) is the real Native AOT verification gate. Never silence new `IL2xxx`/`IL3xxx` issues with `NoWarn` or `[UnconditionalSuppressMessage]`.
 2. **Real-Time Audio & Hot-Path Memory Discipline:**
-    - Pipeline: `AudioEngine` -> `AudioPlayer` (`Channel<IAudioCommand>` actor) -> `AudioPipeline` (`IAudioSource` -> `OpusDecoder`/`AacDecoder` -> `LockFreeRingBuffer<float>` -> `EqualizerProcessor` 10-band Cytomic SVF -> `EbuR128Analyzer` -> `TruePeakLimiter` -> `AudioSpectrumAnalyzer` -> `WinAudioBackend` WASAPI 48kHz / `NullAudioBackend`).
+    - Pipeline: `PlaybackEngine` -> `AudioPlayer` (`Channel<IAudioCommand>` actor) -> `AudioPipeline` (`IAudioSource` -> `OpusDecoder`/`AacDecoder` -> `LockFreeRingBuffer<float>` -> `EqualizerProcessor` 10-band Cytomic SVF -> `EbuR128Analyzer` -> `TruePeakLimiter` -> `AudioSpectrumAnalyzer` -> `WinAudioBackend` WASAPI 48kHz / `NullAudioBackend`).
     - Zero heap allocations in `WASAPI-ProAudio` callbacks, DSP, decoders, `LockFreeRingBuffer<float>`, `RenderClock`, UI `Render`/`MeasureOverride`, and virtualized scrolling.
     - No LOH (`>=85KB`), no LINQ/boxing/capturing closures on hot paths. Use `ArrayPool<T>.Shared` (return deterministically only _after_ active decoder/native ops have exited), `Span<T>`, `stackalloc` (`<=512B` with length guards), `[InlineArray]`, `System.Threading.Lock` (never `lock (object)`), `ValueTask`, and `FrozenDictionary`.
 3. **Zero-Freeze UI, Async & Concurrency:**
@@ -44,6 +44,35 @@ Verify and enforce only what touches the active execution path:
 5. **In-Tree Test Framework (`Tests/`):**
     - LMP does **NOT** use xUnit/NUnit/MSTest (NEVER run `dotnet test`). Tests are `public static` methods returning `Task` in `LMP.Tests*` namespaces, discovered at compile time by `Tools/LMP.Tests.Generator` via `[TestMethod(TestCategory.*, ...)]` and using `TestAssert.*`.
     - Folder layout follows POLA by category: `Tests/Framework/`, `Tests/Unit/` (100% offline, hermetic, isolated temp dirs/DBs in `Path.GetTempPath()`), `Tests/Integration/` (live network/services; DB-mutating tests must call `DataSmokeTests.RequireIsolatedDatabase()`), `Tests/Benchmarks/`, `Tests/Diagnostics/`, `Tests/Actions/`.
+
+# PROJECT LAYOUT (where things live)
+
+Rule: **namespace = folder**; new Core namespaces go into both `Core/GlobalUsings.cs` and `UI/GlobalUsings.cs` (unless unused in one project under `IDE0005`).
+
+- **Playback layers:** `AudioPlayer` (`Core/Audio/`, low-level command actor) -> `PlaybackEngine` (`Core/Playback/`, queue, stream resolution, DSP, no library knowledge) -> `PlaybackController` (`Core/Playback/`, app scenarios: likes, playlist-queue live sync).
+- **`Core/`:**
+  - `Core/Audio/` — low-level audio engine (`AudioPlayer`, `AudioPipeline`, backends, decoders, `Parsers/` incl. `WebMParser`, `Dsp/`, `Normalization/`, cache, streaming sources)
+  - `Core/Playback/` — `PlaybackEngine.*`, `PlaybackController`, `StreamingProfiles`, `PlaybackSessionTracker`, `PlaySessionClassifier`
+  - `Core/Library/` — `LibraryService`, `PlaylistService`, `TrackRegistry`, `DownloadService`, `SearchCacheService`, `LegacyMigrationService`, `ListeningAnalyticsService`
+  - `Core/Library/Sync/` — `PlaylistSyncService`, `CloudOutboxCoalescer`, `CloudOutboxPersistence`
+  - `Core/Data/` — SQLite connection factory, schema/migrations, repositories
+  - `Core/Youtube/` — `YoutubeProvider`, `YoutubeClient`, `YoutubeHttpHandler`, `SessionCacheStore`, InnerTube clients, JS decryption/PoToken bridges
+  - `Core/Youtube/Account/` — `CookieAuthService`, `LocalAuthServer`, `YoutubeUserDataService`
+  - `Core/Integrations/Discord/` — `DiscordRpcService`, `DiscordIpcClient`, `DiscordRpcModels`
+  - `Core/Integrations/MediaTransport/` — `ISystemMediaTransport`, `MediaTransportCoordinator`, `WindowsSystemMediaTransport`
+  - `Core/Integrations/Updates/` — `UpdateService`, `GitHubReleaseDto`
+  - `Core/Networking/` — `NetworkManager`, `SharedHttpClient`, `DohResolver`, `CdnBlacklist`, `CdnConnectionPreWarmer`, `CdnHostStatsStore`, `MediaPathProbe`, `ProxyHelper`, `NetworkErrorHelper`
+  - `Core/Imaging/` — `ImageCacheService`, `CachedImageLoader`, `DominantColorService`, `RefCountedBitmap`
+  - `Core/Platform/` — `SingleInstanceGuard`, `OsNotificationHelper`, `OsSoundPlayer`, `MemoryHelpers`
+  - `Core/Localization/` — `LocalizationService`
+  - `Core/Notifications/` — `NotificationService`
+  - `Core/Diagnostics/` — `AvaloniaCustomLogSink`, `ProcessFlightRecorder`
+  - `Core/Logger/` — `Log`, `AsyncLogProcessor`, `LogLevel`, `LogMessage`
+  - `Core/Models/` — shared domain models (`TrackInfo`, `Playlist`, `AppSettings`, `AppJsonContext`, etc.)
+  - `Core/Helpers/` — generic utilities (`AtomicFile`, `Json`, `UrlEx`, `Extensions/`)
+  - `Core/ViewModels/` — `ViewModelBase`, `LifecycleInterfaces`, `LifecycleRegistry`
+  - `Core/Exceptions/` — domain audio/cache/parser exceptions
+- **`UI/`:** `Features/` (vertical UI slices), `Controls/`, `Dialogs/`, `Services/`, `ViewModels/`, `Theme/`
 
 # WORKFLOW
 
@@ -104,7 +133,7 @@ If all reported issues/tasks in the prompt are disproved by the code or unnecess
 - Start strictly with:
     - **Проверка гипотезы и причина:** 1–2 понятных предложения по-русски (подтверди проблему или укажи, какие пункты запроса отклонены как ложные/лишние с отсылкой к `File.cs:line`).
     - **Каскад правок:** `EditedFile -> DependentContract -> Callers`.
-- Emit patches grouped by file in topological order (`Interfaces/Models -> Audio/Core/Services -> ViewModels/Views -> Tests`).
+- Emit patches grouped by file in topological order (`Interfaces/Models -> Audio/Playback/Library/Youtube/Integrations -> ViewModels/Views -> Tests`).
 - End with 1 PowerShell verification line:
     - Default: `dotnet build -c Release; if ($LASTEXITCODE -eq 0) { dotnet run -c Debug -- --test-category=Unit }`
     - If touching JSON/MemoryPack serialization, DI wiring, generics, or `trimming.xml`, include `python build.py aot-test --category=Unit run nopause`.

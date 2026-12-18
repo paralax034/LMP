@@ -36,7 +36,7 @@ public partial class MainWindow : Window
 
     #region Fields — Services
 
-    private PlayerControlService? _playerControl;
+    private PlaybackController? _playerControl;
     private MediaTransportCoordinator? _mediaTransport;
     private readonly LibraryService? _library;
     private readonly Grid? _rootGrid;

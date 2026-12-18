@@ -271,7 +271,7 @@ public static class CipherTests
         private readonly PlayerContext _context;
 
         public FixedPlayerContextManager(PlayerContext context)
-            : base(static () => Core.Audio.Http.SharedHttpClient.Instance) =>
+            : base(static () => SharedHttpClient.Instance) =>
             _context = context;
 
         public override Task<PlayerContext> GetOrLoadAsync(CancellationToken ct = default) =>

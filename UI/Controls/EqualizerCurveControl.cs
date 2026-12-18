@@ -7,7 +7,6 @@ using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Media.Immutable;
 using Avalonia.Skia;
-using LMP.Core.Audio.Helpers;
 using SkiaSharp;
 
 namespace LMP.UI.Controls;

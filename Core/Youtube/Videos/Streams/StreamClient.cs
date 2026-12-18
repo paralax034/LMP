@@ -3,12 +3,11 @@ using System.Runtime.CompilerServices;
 using LMP.Core.Youtube.Bridge;
 using LMP.Core.Youtube.Bridge.Common;
 using LMP.Core.Youtube.Bridge.NToken;
+using LMP.Core.Youtube.Bridge.PoToken;
 using LMP.Core.Youtube.Bridge.SigCipher;
 using LMP.Core.Youtube.Exceptions;
-using LMP.Core.Youtube.Videos.ClosedCaptions;
-using LMP.Core.Youtube.Bridge.PoToken;
-using LMP.Core.Audio.Http;
 using LMP.Core.Youtube.Utils;
+using LMP.Core.Youtube.Videos.ClosedCaptions;
 
 namespace LMP.Core.Youtube.Videos.Streams;
 

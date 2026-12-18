@@ -29,7 +29,7 @@ public partial class MainWindow
     {
         try
         {
-            _playerControl = AppEntry.Services.GetRequiredService<PlayerControlService>();
+            _playerControl = AppEntry.Services.GetRequiredService<PlaybackController>();
 
             if (OperatingSystem.IsWindows())
             {

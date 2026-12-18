@@ -16,7 +16,7 @@ internal sealed class AudioPlayerOptions
 
     /// <summary>
     /// Called when starvation is detected (200+ consecutive underruns).
-    /// Used by AudioEngine to force a rebuild of HTTP clients.
+    /// Used by PlaybackEngine to force a rebuild of HTTP clients.
     /// </summary>
     public Action? OnStarvationDetected { get; init; }
 

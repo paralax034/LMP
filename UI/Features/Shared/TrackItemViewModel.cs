@@ -70,7 +70,7 @@ public sealed partial class TrackItemViewModel : ViewModelBase
 
     #endregion
 
-    private readonly PlayerControlService _playerControl;
+    private readonly PlaybackController _playerControl;
     private readonly PlaylistService _playlistService;
     private readonly DownloadService _downloads;
     private readonly DialogService _dialog;
@@ -165,7 +165,7 @@ public sealed partial class TrackItemViewModel : ViewModelBase
 
     public TrackItemViewModel(
         TrackInfo track,
-        PlayerControlService playerControl,
+        PlaybackController playerControl,
         PlaylistService playlistService,
         DownloadService downloads,
         DialogService dialog,

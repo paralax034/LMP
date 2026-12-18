@@ -401,7 +401,7 @@ public static class DatabaseExtensions
         }
         finally
         {
-            if (closeOnExit && context.State == System.Data.ConnectionState.Open)
+            if (closeOnExit && context.State == ConnectionState.Open)
                 await context.CloseAsync().ConfigureAwait(false);
         }
     }
@@ -445,7 +445,7 @@ public static class DatabaseExtensions
         }
         finally
         {
-            if (closeOnExit && context.State == System.Data.ConnectionState.Open)
+            if (closeOnExit && context.State == ConnectionState.Open)
                 await context.CloseAsync().ConfigureAwait(false);
         }
     }
@@ -524,7 +524,7 @@ public static class DatabaseExtensions
         }
         finally
         {
-            if (closeOnExit && context.State == System.Data.ConnectionState.Open)
+            if (closeOnExit && context.State == ConnectionState.Open)
                 await context.CloseAsync().ConfigureAwait(false);
         }
     }
@@ -559,7 +559,7 @@ public static class DatabaseExtensions
         }
         finally
         {
-            if (closeOnExit && context.State == System.Data.ConnectionState.Open)
+            if (closeOnExit && context.State == ConnectionState.Open)
                 await context.CloseAsync().ConfigureAwait(false);
         }
     }

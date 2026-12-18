@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
-using LMP.Core.Youtube;
 using LMP.Core.Youtube.Bridge.Common;
 using LMP.Core.Youtube.Music;
 using LMP.Tests.Framework;
@@ -21,7 +20,7 @@ public static class StreamingMemoryBenchmarks
 
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "_SetProcessWorkingSetSize")]
     private static extern bool SetProcessWorkingSetSize(
-        [UnsafeAccessorType("LMP.Core.Helpers.MemoryHelpers, LMP.Core")] object? owner,
+        [UnsafeAccessorType("LMP.Core.Platform.MemoryHelpers, LMP.Core")] object? owner,
         nint process,
         nint minimumWorkingSetSize,
         nint maximumWorkingSetSize);

@@ -180,7 +180,7 @@ public sealed partial class Notification : ObservableObject
             if (string.IsNullOrEmpty(TrackId))
                 return string.Empty;
 
-            var rawId = LMP.Core.Youtube.Utils.YoutubeIdHelper.ExtractRawId(TrackId);
+            var rawId = Youtube.Utils.YoutubeIdHelper.ExtractRawId(TrackId);
             return !string.IsNullOrEmpty(rawId)
                 ? $"https://www.youtube.com/watch?v={rawId}"
                 : string.Empty;

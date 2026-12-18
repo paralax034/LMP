@@ -1,6 +1,5 @@
 using System.Text.Json;
 using LMP.Core.Audio.Cache;
-using LMP.Core.Audio.Http;
 using LMP.Core.Audio.Interfaces;
 using LMP.Core.Data;
 using LMP.Core.Data.Repositories;

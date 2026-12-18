@@ -1,9 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LMP.Core.Audio.Cache;
-using LMP.Core.Audio.Helpers;
-using LMP.Core.Audio.Http;
 using LMP.Core.Data;
+using LMP.Core.Integrations.Updates;
 using LMP.Core.Youtube.Bridge.Common;
 
 namespace LMP.Core.Models;

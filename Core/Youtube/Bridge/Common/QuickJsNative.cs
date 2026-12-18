@@ -484,7 +484,7 @@ internal static unsafe partial class QuickJsNative
     /// </summary>
     public static void VerifyExpectedBridgeLoaded()
     {
-        if (System.Threading.Volatile.Read(ref _bridgeVerified) != 0)
+        if (Volatile.Read(ref _bridgeVerified) != 0)
             return;
 
         try
@@ -518,7 +518,7 @@ internal static unsafe partial class QuickJsNative
                     "Most likely the app loaded an old DLL from the application directory.");
             }
 
-            System.Threading.Volatile.Write(ref _bridgeVerified, 1);
+            Volatile.Write(ref _bridgeVerified, 1);
         }
         catch (EntryPointNotFoundException ex)
         {

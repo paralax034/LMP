@@ -9,7 +9,7 @@ public sealed class TrackViewModelFactory
 {
     private readonly LibraryService _library;
     private readonly DialogService _dialog;
-    private readonly PlayerControlService _playerControl;
+    private readonly PlaybackController _playerControl;
     private readonly PlaylistService _playlistService;
     private readonly DownloadService _downloads;
     private readonly TrackRegistry _registry;
@@ -17,7 +17,7 @@ public sealed class TrackViewModelFactory
     public TrackViewModelFactory(
         LibraryService library,
         DialogService dialog,
-        PlayerControlService playerControl,
+        PlaybackController playerControl,
         PlaylistService playlistService,
         DownloadService downloads,
         TrackRegistry registry)

@@ -1,8 +1,8 @@
-﻿using LMP.Core.Youtube.Bridge;
+﻿using System.Runtime.CompilerServices;
+using LMP.Core.Youtube.Bridge;
 using LMP.Core.Youtube.Bridge.Common;
 using LMP.Core.Youtube.Exceptions;
 using LMP.Core.Youtube.Utils;
-using System.Runtime.CompilerServices;
 
 namespace LMP.Core.Youtube.Videos;
 

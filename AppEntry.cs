@@ -1,6 +1,5 @@
-﻿using Avalonia;
+using Avalonia;
 using LMP.Core.Audio.Cache;
-using LMP.Core.Audio.Http;
 using LMP.Core.Data;
 using LMP.Core.Diagnostics;
 using LMP.UI.Features.Shell;

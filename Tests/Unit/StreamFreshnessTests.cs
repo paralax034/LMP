@@ -139,8 +139,8 @@ public static class StreamFreshnessTests
             true,
             false);
 
-        Core.Audio.Http.SessionCacheStore.RecordManifest(trackId, [dummyStream], -12.0f);
-        TestAssert.NotNull(Core.Audio.Http.SessionCacheStore.GetManifest(trackId), "Manifest must be recorded in SessionCacheStore");
+        SessionCacheStore.RecordManifest(trackId, [dummyStream], -12.0f);
+        TestAssert.NotNull(SessionCacheStore.GetManifest(trackId), "Manifest must be recorded in SessionCacheStore");
 
         using var tempCache = new TempCacheManager();
         int mode = 0;
@@ -182,7 +182,7 @@ public static class StreamFreshnessTests
             }
 
             TestAssert.Null(
-                Core.Audio.Http.SessionCacheStore.GetManifest(trackId),
+                SessionCacheStore.GetManifest(trackId),
                 "HTTP 403 must immediately invalidate SessionCacheStore entry so Partial Cache Fast Start never reuses dead URL");
 
             for (int i = 0; i < 5; i++)
@@ -216,7 +216,7 @@ public static class StreamFreshnessTests
         }
         finally
         {
-            Core.Audio.Http.SessionCacheStore.Invalidate(trackId);
+            SessionCacheStore.Invalidate(trackId);
             Core.Youtube.Utils.StreamUrlEgressGuard.Shared.RestoreObservedIp(savedObservedIp);
         }
     }

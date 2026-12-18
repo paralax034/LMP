@@ -1006,7 +1006,7 @@ public sealed class AudioWaveBorder : Decorator
     private static bool _globalReactiveGlow = true;
     private static TrackAnimationSpeed _globalAnimationSpeed = TrackAnimationSpeed.Medium;
     private static bool _isGlobalConfigLoaded;
-    private static PlayerControlService? _globalPlayerControl;
+    private static PlaybackController? _globalPlayerControl;
 
     public static void ConfigureGlobal(bool useWave, TrackAnimationSpeed speed, bool reactiveGlow = true)
     {
@@ -1025,7 +1025,7 @@ public sealed class AudioWaveBorder : Decorator
 
         try
         {
-            _globalPlayerControl ??= AppEntry.Services.GetService<PlayerControlService>();
+            _globalPlayerControl ??= AppEntry.Services.GetService<PlaybackController>();
 
             if (!_isGlobalConfigLoaded)
             {
