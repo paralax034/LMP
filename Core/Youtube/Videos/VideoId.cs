@@ -19,10 +19,10 @@ public readonly partial struct VideoId(string value)
 
 public partial struct VideoId
 {
-    private static bool IsValid(string videoId)
+    internal static bool IsValid(ReadOnlySpan<char> videoId)
     {
         if (videoId.Length != 11) return false;
-        foreach (var c in videoId.AsSpan())
+        foreach (var c in videoId)
             if (!char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-')) return false;
         return true;
     }

@@ -86,7 +86,6 @@ public sealed partial class TrackItemViewModel : ViewModelBase
     private ICommand? _saveToDownloadsCommand;
     private ICommand? _removeFromPlaylistCommand;
     private ICommand? _removeFromQueueCommand;
-    private ICommand? _copyLinkCommand;
 
     public TrackInfo Track { get; }
     public bool IsDisposed { get; private set; }
@@ -114,6 +113,7 @@ public sealed partial class TrackItemViewModel : ViewModelBase
     private ObservableCollection<PlaylistMenuItemViewModel>? _playlistMenuItems;
 
     [ObservableProperty] public partial string AddToPlaylistHeader { get; private set; } = string.Empty;
+    [ObservableProperty] public partial string CopyMenuHeader { get; private set; } = string.Empty;
     public ObservableCollection<PlaylistMenuItemViewModel> PlaylistMenuItems => _playlistMenuItems ??= [];
 
     public bool ShowAddToQueue => !IsQueueContext;
@@ -154,9 +154,6 @@ public sealed partial class TrackItemViewModel : ViewModelBase
     public ICommand SaveToDownloadsCommand =>
         _saveToDownloadsCommand ??= new TrackAsyncCommand(SaveToDownloadsAsync);
 
-    public ICommand CopyLinkCommand =>
-        _copyLinkCommand ??= new TrackAsyncCommand(CopyLinkAsync);
-
     public ICommand RemoveFromPlaylistCommand =>
         _removeFromPlaylistCommand ??= new TrackSyncCommand(OnRemoveFromPlaylist);
 
@@ -186,7 +183,7 @@ public sealed partial class TrackItemViewModel : ViewModelBase
         ToggleLikeCommand = new TrackAsyncCommand(ToggleLikeAsync);
 
         _trackSubscription = new WeakPropertyChangedSubscription(this, track);
-        UpdateAddToPlaylistHeader();
+        UpdateMenuHeaders(1);
     }
 
     private void OnTrackPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -254,12 +251,14 @@ public sealed partial class TrackItemViewModel : ViewModelBase
         return _singleTarget;
     }
 
-    private void UpdateAddToPlaylistHeader()
+    private void UpdateMenuHeaders(int targetCount)
     {
-        var targets = GetActionTargets();
-        AddToPlaylistHeader = targets.Count > 1
-            ? string.Format(L["AddToPlaylist_BatchHeader"], targets.Count)
+        AddToPlaylistHeader = targetCount > 1
+            ? string.Format(L["AddToPlaylist_BatchHeader"], targetCount)
             : L["AddToPlaylist_Title"];
+        CopyMenuHeader = targetCount > 1
+            ? string.Format(L["Track_CopyBatchHeader"], targetCount)
+            : L["ContextMenu_Copy"];
     }
 
     public async Task PreparePlaylistSubmenuAsync(CancellationToken ct = default)
@@ -270,7 +269,7 @@ public sealed partial class TrackItemViewModel : ViewModelBase
         var token = _submenuCts.Token;
 
         var targets = GetActionTargets();
-        UpdateAddToPlaylistHeader();
+        UpdateMenuHeaders(targets.Count);
 
         try
         {
@@ -550,53 +549,29 @@ public sealed partial class TrackItemViewModel : ViewModelBase
 
     public void UpdatePlayAction(Action<TrackInfo>? onPlay) => _onPlay = onPlay;
 
-    private async Task CopyLinkAsync()
+    [RelayCommand]
+    private async Task CopyTrackAsync(TrackCopyField field)
     {
         if (IsDisposed) return;
 
         var targets = GetActionTargets();
-        var builder = targets.Count > 1 ? new System.Text.StringBuilder(targets.Count * 45) : null;
-        string? singleUrl = null;
-
-        for (int i = 0; i < targets.Count; i++)
+        string text = TrackCopyText.Format(targets, field, out int copied);
+        if (copied == 0)
         {
-            var target = targets[i];
-            var targetUrl = !string.IsNullOrEmpty(target.Url)
-                ? target.Url
-                : $"https://www.youtube.com/watch?v={target.GetRawId()}";
-
-            if (string.IsNullOrEmpty(targetUrl)) continue;
-
-            if (builder != null)
-            {
-                if (builder.Length > 0) builder.AppendLine();
-                builder.Append(targetUrl);
-            }
-            else
-            {
-                singleUrl = targetUrl;
-                break;
-            }
-        }
-
-        string? payload = builder != null
-            ? (builder.Length > 0 ? builder.ToString() : null)
-            : singleUrl;
-
-        if (string.IsNullOrEmpty(payload))
-        {
-            CopyHintService.Instance.Show(
-                L["Track_CopyLink_NoUrl"],
-                CopyHintKind.Warning,
-                null);
+            string key = field == TrackCopyField.Link ? "Track_CopyLink_NoUrl" : "Track_CopyNoData";
+            CopyHintService.Instance.Show(L[key], CopyHintKind.Warning);
             return;
         }
 
-        await Clipboard.SetTextAsync(payload).ConfigureAwait(false);
-        CopyHintService.Instance.Show(
-            L["Track_Copied"],
-            CopyHintKind.Success,
-            null);
+        if (!await Clipboard.TrySetTextAsync(text))
+        {
+            CopyHintService.Instance.Show(L["Common_CopyFailed"], CopyHintKind.Error);
+            return;
+        }
+
+        CopyHintService.Instance.Show(targets.Count > 1
+            ? string.Format(L["Track_CopiedBatch"], copied)
+            : L["Track_Copied"]);
     }
 
     protected override void Dispose(bool disposing)

@@ -66,10 +66,35 @@
                     <PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" />
                 </MenuItem.Icon>
             </MenuItem>
-            <MenuItem Header="{Binding L[Track_CopyLink]}" Command="{Binding CopyLinkCommand}">
+            <MenuItem Header="{Binding CopyMenuHeader}">
                 <MenuItem.Icon>
-                    <PathIcon Data="{StaticResource Icon.LinkVariant}" Width="16" Height="16" />
+                    <PathIcon Data="{StaticResource Icon.ContentCopy}" Width="16" Height="16" />
                 </MenuItem.Icon>
+                <MenuItem Header="{Binding L[Track_CopyTitle]}" Command="{Binding CopyTrackCommand}"
+                          CommandParameter="{x:Static svm:TrackCopyField.Title}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource Icon.FormatTitle}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="{Binding L[Track_CopyAuthor]}" Command="{Binding CopyTrackCommand}"
+                          CommandParameter="{x:Static svm:TrackCopyField.Author}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource Icon.Account}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="{Binding L[Track_CopyFullTitle]}" Command="{Binding CopyTrackCommand}"
+                          CommandParameter="{x:Static svm:TrackCopyField.FullTitle}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource Icon.TextBoxOutline}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
+                <Separator Classes="menu-separator" />
+                <MenuItem Header="{Binding L[Track_CopyLinkLabel]}" Command="{Binding CopyTrackCommand}"
+                          CommandParameter="{x:Static svm:TrackCopyField.Link}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource Icon.LinkVariant}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                </MenuItem>
             </MenuItem>
 
             <MenuItem Header="{Binding DownloadStatusText}"

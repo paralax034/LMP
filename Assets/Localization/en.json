@@ -902,6 +902,13 @@
 
   "Track_Added": "Added to Liked",
   "Track_Copied": "Copied!",
+  "Track_CopiedBatch": "Tracks copied: {0}",
+  "Track_CopyAuthor": "Artist",
+  "Track_CopyBatchHeader": "Copy ({0})",
+  "Track_CopyFullTitle": "Artist — Title",
+  "Track_CopyLinkLabel": "Track link",
+  "Track_CopyNoData": "No metadata available",
+  "Track_CopyTitle": "Title",
   "Track_CopyLink": "Copy Link",
   "Track_CopyLink_NoUrl": "No URL available",
   "Track_Download": "Download",

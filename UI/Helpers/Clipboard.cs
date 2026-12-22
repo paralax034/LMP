@@ -52,44 +52,36 @@ public static class Clipboard
     ///     severity: NotificationSeverity.Success);
     /// </code>
     /// </example>
-    public static async Task SetTextAsync(string text)
+    public static Task SetTextAsync(string text) => TrySetTextAsync(text);
+
+    /// <summary>Returns true only if the clipboard accepted the supplied text.</summary>
+    public static async Task<bool> TrySetTextAsync(string text)
     {
         try
         {
-            if (Dispatcher.UIThread.CheckAccess())
-            {
-                await SetTextInternalAsync(text);
-            }
-            else
-            {
-                await Dispatcher.UIThread.InvokeAsync(() => SetTextInternalAsync(text));
-            }
+            return Dispatcher.UIThread.CheckAccess()
+                ? await SetTextInternalAsync(text)
+                : await Dispatcher.UIThread.InvokeAsync(() => SetTextInternalAsync(text));
         }
         catch (Exception ex)
         {
             Log.Error($"[Clipboard] SetTextAsync failed: {ex.Message}");
+            return false;
         }
     }
 
-    private static async Task SetTextInternalAsync(string text)
+    private static async Task<bool> SetTextInternalAsync(string text)
     {
-        if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop
+            && desktop.MainWindow?.Clipboard is { } clipboard)
         {
-            var window = desktop.MainWindow;
-            if (window?.Clipboard != null)
-            {
-                await window.Clipboard.SetTextAsync(text);
-                Log.Debug($"[Clipboard] Copied {text.Length} chars");
-            }
-            else
-            {
-                Log.Warn("[Clipboard] MainWindow or Clipboard is null");
-            }
+            await clipboard.SetTextAsync(text);
+            Log.Debug($"[Clipboard] Copied {text.Length} chars");
+            return true;
         }
-        else
-        {
-            Log.Warn("[Clipboard] Application lifetime is not desktop");
-        }
+
+        Log.Warn("[Clipboard] Desktop clipboard is unavailable");
+        return false;
     }
 
     /// <summary>

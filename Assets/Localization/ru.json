@@ -902,6 +902,13 @@
 
   "Track_Added": "Добавлено в понравившиеся",
   "Track_Copied": "Скопировано!",
+  "Track_CopiedBatch": "Скопировано треков: {0}",
+  "Track_CopyAuthor": "Исполнитель",
+  "Track_CopyBatchHeader": "Копировать ({0})",
+  "Track_CopyFullTitle": "Исполнитель — Название",
+  "Track_CopyLinkLabel": "Ссылка на трек",
+  "Track_CopyNoData": "Нет данных для копирования",
+  "Track_CopyTitle": "Название",
   "Track_CopyLink": "Скопировать ссылку",
   "Track_CopyLink_NoUrl": "Нет доступной ссылки",
   "Track_Download": "Загрузить",
