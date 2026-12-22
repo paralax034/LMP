@@ -959,8 +959,6 @@ public sealed partial class LibraryViewModel : ViewModelBase
             await _playerControl.PlayPlaylistAsync(
                 p.Id,
                 tracks,
-                tracks[0],
-                enableShuffle: false,
                 playlistName: p.Name);
         }
     }

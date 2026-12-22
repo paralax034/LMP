@@ -87,6 +87,26 @@ public static class LibraryRegressionTests
         TestAssert.Equal("original-entry", (await playlists.GetSetVideoIdsAsync(existing.Id, ["yt_valid"]))["yt_valid"]!);
     });
 
+    [TestMethod(TestCategory.Unit, "Playlist Play: saved shuffle controls start without excluding the first track", Group = TestGroups.Storage)]
+    public static Task PlaylistStartAsync()
+    {
+        TrackInfo[] tracks = [new() { Id = "yt_first" }, new() { Id = "yt_last" }];
+        TestAssert.True(ReferenceEquals(tracks[0], PlaybackController.SelectPlaylistStart(tracks, null, false, new Pick(1))));
+        TestAssert.True(ReferenceEquals(tracks[0], PlaybackController.SelectPlaylistStart(tracks, null, true, new Pick(0))));
+        TestAssert.True(ReferenceEquals(tracks[1], PlaybackController.SelectPlaylistStart(tracks, null, true, new Pick(1))));
+        TestAssert.True(ReferenceEquals(tracks[1], PlaybackController.SelectPlaylistStart(tracks, tracks[1], false, new Pick(0))));
+        return Task.CompletedTask;
+    }
+
+    private sealed class Pick(int index) : Random
+    {
+        public override int Next(int maxValue)
+        {
+            TestAssert.Equal(2, maxValue);
+            return index;
+        }
+    }
+
     [TestMethod(TestCategory.Unit, "Import: guest aliases and rebinding cannot duplicate a cloud link", Group = TestGroups.Playlists)]
     public static Task ImportBindingAsync() => WithDatabaseAsync(async factory =>
     {

@@ -597,8 +597,6 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         await PlayerControl.PlayPlaylistAsync(
             _currentPlaylistId,
             allTracks,
-            allTracks[0],
-            enableShuffle: false,
             playlistName: PlaylistName);
     }
 

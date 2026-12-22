@@ -469,6 +469,9 @@ public sealed class PlaybackController : IDisposable
         Log.Debug($"[PlayerControl] AutoShuffle changed to {newState}");
     }
 
+    internal static TrackInfo SelectPlaylistStart(IReadOnlyList<TrackInfo> tracks, TrackInfo? explicitStart, bool shuffle, Random random) =>
+        explicitStart ?? tracks[shuffle ? random.Next(tracks.Count) : 0];
+
     /// <summary>
     /// Directly sets the auto-shuffle state.
     /// </summary>
@@ -526,10 +529,7 @@ public sealed class PlaybackController : IDisposable
                 effectivePrefixCount++;
         }
 
-        var targetStartTrack = startTrack ??
-                               (isShuffled
-                                   ? effectiveTracks[Random.Shared.Next(effectiveTracks.Count)]
-                                   : effectiveTracks[0]);
+        var targetStartTrack = SelectPlaylistStart(effectiveTracks, startTrack, isShuffled, Random.Shared);
 
         string? normalizedPlaylistId = string.IsNullOrWhiteSpace(playlistId) ? null : playlistId;
 
