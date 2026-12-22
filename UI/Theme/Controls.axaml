@@ -635,7 +635,7 @@
         <Setter Property="Height" Value="16" />
     </Style>
 
-    <Style Selector="MenuItem:pointerover > PathIcon">
+    <Style Selector="MenuItem:pointerover > PathIcon, MenuItem:open > PathIcon">
         <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
     </Style>
 
