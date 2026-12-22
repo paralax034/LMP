@@ -183,7 +183,7 @@ public partial class SearchView : UserControl
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(SearchViewModel.IsLoading) && sender is SearchViewModel { IsLoading: true })
+        if (e.PropertyName == nameof(SearchViewModel.ShowNetworkSkeleton) && sender is SearchViewModel { ShowNetworkSkeleton: true })
         {
             var sv = this.FindControl<ScrollViewer>("ResultsScrollViewer");
             sv?.Offset = new Vector(0, 0);

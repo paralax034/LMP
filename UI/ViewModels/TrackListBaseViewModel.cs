@@ -333,9 +333,8 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
         CancelLoading();
         _loadCts = new CancellationTokenSource();
         _consecutiveEmptyLoads = 0;
-        SetCanFetchMore(canFetchMore);
-
         SetTracks(tracks);
+        SetCanFetchMore(canFetchMore); // ReachedEnd depends on the replacement track count.
         await Task.CompletedTask;
     }
 

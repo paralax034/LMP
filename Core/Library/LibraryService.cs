@@ -1,3 +1,4 @@
+using LMP.Core.Audio.Cache;
 using LMP.Core.Data;
 using LMP.Core.Data.Repositories;
 using Microsoft.Data.Sqlite;
@@ -286,13 +287,42 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Returns a list of local files and downloaded tracks.
+    /// Returns local files, downloads and complete, usable audio-cache entries.
     /// </summary>
-    public async Task<List<TrackInfo>> GetLocalTracksAsync(int limit = 1000, int offset = 0, CancellationToken ct = default)
+    public async Task<List<TrackInfo>> GetLocalTracksAsync(string? query = null, int limit = 1000, int offset = 0, CancellationToken ct = default)
     {
-        var tracks = await _tracks.GetLocalTracksAsync(CurrentOwnerId, limit, offset, ct).ConfigureAwait(false);
+        var tracks = await FindLocalTracksAsync(query, limit, offset, ct).ConfigureAwait(false);
         await HydrateAndRegisterTracksAsync(tracks, ct).ConfigureAwait(false);
         return tracks;
+    }
+
+    public async Task<bool> HasLocalTracksAsync(CancellationToken ct = default) =>
+        (await FindLocalTracksAsync(null, 1, 0, ct).ConfigureAwait(false)).Count != 0;
+
+    private Task<List<TrackInfo>> FindLocalTracksAsync(string? query, int limit, int offset, CancellationToken ct)
+    {
+        string ownerId = CurrentOwnerId;
+        bool rememberFormat = Settings.RememberTrackFormat;
+        // SQLite async reads and cache integrity checks may execute synchronously. Keep both off the UI thread.
+        return Task.Run(() => FindLocalTracksAsync(_tracks, AudioSourceFactory.GlobalCache, ownerId, rememberFormat,
+            query, limit, offset, ct), ct);
+    }
+
+    internal static Task<List<TrackInfo>> FindLocalTracksAsync(ITrackRepository tracks, AudioCacheManager cache,
+        string ownerId, bool rememberFormat, string? query, int limit, int offset, CancellationToken ct = default)
+    {
+        return tracks.GetLocalTracksAsync(ownerId, cache.GetCompleteTrackCandidates(), Include, query, limit, offset, ct);
+
+        bool Include(TrackInfo track)
+        {
+            // Keep the existing personal file/download collection, regardless of removable-drive availability.
+            if (track.IsDownloaded || track.Id.StartsWith("local_", StringComparison.Ordinal)) return true;
+
+            var requested = StreamSelectionHint.FromTrack(track, rememberFormat);
+            if (PlaybackEngine.FindCompleteCacheForPlayback(cache, track, requested) == null) return false;
+            track.IsCached = true;
+            return true;
+        }
     }
 
     /// <summary>

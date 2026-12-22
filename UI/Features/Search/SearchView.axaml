@@ -224,7 +224,7 @@
 
             <!-- INITIAL LOADING SKELETONS (12 ITEMS) -->
             <ScrollViewer HorizontalScrollBarVisibility="Disabled"
-                IsVisible="{Binding IsLoading}">
+                IsVisible="{Binding ShowNetworkSkeleton}">
                 <StackPanel Classes="breathing skeleton-list-container" Margin="24,12">
                     <ContentControl Classes="track-skeleton-row" />
                     <ContentControl Classes="track-skeleton-row" />
@@ -244,7 +244,7 @@
             <!-- MAIN TRACK SCROLLER (Scrollbar strictly at the right window edge) -->
             <ScrollViewer Name="ResultsScrollViewer"
                 HorizontalScrollBarVisibility="Disabled"
-                IsVisible="{Binding !IsLoading}">
+                IsVisible="{Binding !ShowNetworkSkeleton}">
                 <i:Interaction.Behaviors>
                     <b:InfiniteScrollBehavior Command="{Binding LoadMoreCommand}" Threshold="300" />
                 </i:Interaction.Behaviors>

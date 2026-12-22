@@ -654,7 +654,7 @@
   "Search_LocalFilterTitle": "Уточнить результаты",
   "Search_NetworkError": "Ошибка сети. Попробуйте снова.",
   "Search_NoHistoryPlaceholder": "История поиска и популярные запросы",
-  "Search_NoLocalFiles": "В библиотеке нет локальных файлов. Загрузите треки или добавьте локальные файлы.",
+  "Search_NoLocalFiles": "Здесь появятся локальные файлы, скачанные треки и треки, целиком сохранённые в аудиокэше.",
   "Search_NoResults": "Ничего не найдено",
   "Search_NoSuggestionsPlaceholder": "Нет подсказок для данного запроса",
   "Search_Placeholder": "Песни, исполнители или ссылки...",

@@ -1,5 +1,5 @@
 # Runs the real shell in Avalonia.Headless, without touching player data, caches, audio or the system clipboard.
-param([ValidateSet('Debug', 'Release')][string]$Configuration = 'Release')
+param([ValidateSet('Debug', 'Release')][string]$Configuration = 'Release', [switch]$Win32Scroll)
 
 $ErrorActionPreference = 'Stop'
 $root = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\..')).FullName
@@ -31,18 +31,22 @@ try {
     $version = ([xml][IO.File]::ReadAllText((Join-Path $root 'Directory.Packages.props'))).Project.PropertyGroup.AvaloniaVersion
     $project = [Security.SecurityElement]::Escape((Join-Path $root 'LMP.csproj'))
     $test = [Security.SecurityElement]::Escape((Join-Path $PSScriptRoot 'Program.cs'))
+    $searchTest = [Security.SecurityElement]::Escape((Join-Path $PSScriptRoot 'SearchSwitchSmoke.cs'))
+    $nativeTest = [Security.SecurityElement]::Escape((Join-Path $PSScriptRoot 'Win32ScrollSmoke.cs'))
     $fixture = Join-Path $scratch 'ShellInput.csproj'
     [IO.File]::WriteAllText($fixture, @"
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework><OutputType>Exe</OutputType><AssemblyName>LMP.Tests</AssemblyName>
-    <Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
-  <ItemGroup><Compile Include="$test" /><ProjectReference Include="$project" />
+  <ItemGroup><Compile Include="$test" /><Compile Include="$searchTest" /><Compile Include="$nativeTest" /><ProjectReference Include="$project" />
     <PackageReference Include="Avalonia.Headless" Version="$version" /></ItemGroup>
 </Project>
 "@)
-    & dotnet run --project $fixture -c $Configuration --artifacts-path (Join-Path $scratch 'build') -- $scratch
+    $arguments = @($scratch)
+    if ($Win32Scroll) { $arguments += '--win32-scroll' }
+    & dotnet run --project $fixture -c $Configuration --artifacts-path (Join-Path $scratch 'build') -- @arguments
     if ($LASTEXITCODE -ne 0) { throw "Shell input probe failed ($LASTEXITCODE)." }
 }
 finally {

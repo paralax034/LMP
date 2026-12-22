@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using LMP.Core.Audio.Interfaces;
 using LMP.Core.Audio.Normalization;
+using LMP.Core.Youtube.Utils;
 using MemoryPack;
 using Microsoft.Win32.SafeHandles;
 using static LMP.Core.Audio.AudioConstants;
@@ -313,10 +314,11 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         }
     }
 
-    internal bool IsFullyCached(string cacheKey) =>
-        _entries.TryGetValue(cacheKey, out var entry)
-        && entry.IsComplete
-        && EnsureCacheFileIntegrity(entry);
+    internal bool IsFullyCached(string cacheKey) => GetCompleteEntry(cacheKey) != null;
+
+    internal AudioCacheEntry? GetCompleteEntry(string cacheKey) =>
+        _entries.TryGetValue(cacheKey, out var entry) && entry.IsComplete && EnsureCacheFileIntegrity(entry)
+            ? entry : null;
 
     /// <summary>
     /// Returns the best local cache for fast startup of a partially cached track.
@@ -902,6 +904,18 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
     #endregion
 
     #region Statistics
+
+    /// <summary>Returns canonical track IDs from the in-memory index; validate matching files before use.</summary>
+    internal string[] GetCompleteTrackCandidates()
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var pair in _entries)
+        {
+            if (pair.Value.IsComplete)
+                ids.Add(YoutubeIdHelper.ToTrackId(pair.Value.TrackId));
+        }
+        return [.. ids];
+    }
 
     /// <summary>
     /// Enumerates all complete and physically valid cache entries.

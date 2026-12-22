@@ -1,6 +1,7 @@
 using System.Data.Common;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using LMP.Core.Audio.Normalization;
 using LMP.Core.Youtube.Utils;
 using Microsoft.Data.Sqlite;
@@ -24,6 +25,8 @@ internal sealed partial class TrackRepository : ITrackRepository
         t.PreferredContainer, t.PreferredBitrate, t.RadioSeedId, t.IntegratedLufs,
         t.IntegratedLufsSource, t.EqualizerPresetId, t.CreatedAt, t.UpdatedAt
         """;
+
+    private const string LocalTrackPredicate = "(t.Id GLOB 'local_*' OR t.IsDownloaded = 1)";
 
     private const string OwnerMatchUnqualifiedSql =
         "((@isGuest = 1 AND (OwnerId = '' OR OwnerId = 'guest')) OR (@isGuest = 0 AND OwnerId = @ownerId))";
@@ -134,35 +137,48 @@ internal sealed partial class TrackRepository : ITrackRepository
     }
 
     /// <inheritdoc />
-    public async Task<List<TrackInfo>> SearchAsync(string query, string ownerId, int limit = 50, int offset = 0, CancellationToken ct = default)
+    public Task<List<TrackInfo>> SearchAsync(string query, string ownerId, int limit = 50, int offset = 0, CancellationToken ct = default) =>
+        string.IsNullOrWhiteSpace(query)
+            ? Task.FromResult<List<TrackInfo>>([])
+            : QuerySearchAsync(query, ownerId, limit, offset, null, null, ct);
+
+    private async Task<List<TrackInfo>> QuerySearchAsync(string? query, string ownerId, int limit, int offset,
+        string[]? cacheCandidates, Predicate<TrackInfo>? include, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(query)) return [];
-
         await using var connection = await _factory.OpenConnectionAsync(ct).ConfigureAwait(false);
-
-        var pattern = $"%{query}%";
-        var patternLower = $"%{query.ToLowerInvariant()}%";
-        var patternUpper = $"%{query.ToUpperInvariant()}%";
-        var patternTitle = $"%{CultureInfo.InvariantCulture.TextInfo.ToTitleCase(query.ToLowerInvariant())}%";
-
         await using var cmd = connection.CreateCommand();
+        string where = string.Empty;
+        if (cacheCandidates != null)
+        {
+            where = LocalTrackPredicate;
+            if (cacheCandidates.Length > 0)
+            {
+                where = $"({where} OR t.Id IN (SELECT value FROM json_each(@cacheIds)))";
+                AddParameter(cmd, "@cacheIds", JsonSerializer.Serialize(cacheCandidates, AppJsonContext.Default.StringArray));
+            }
+        }
+        bool hasQuery = !string.IsNullOrWhiteSpace(query);
+        if (hasQuery)
+        {
+            const string textMatch = """
+                (t.Title LIKE @pattern OR t.Author LIKE @pattern
+                 OR t.Title LIKE @patternLower OR t.Author LIKE @patternLower
+                 OR t.Title LIKE @patternUpper OR t.Author LIKE @patternUpper
+                 OR t.Title LIKE @patternTitle OR t.Author LIKE @patternTitle)
+                """;
+            where = where.Length == 0 ? textMatch : $"{where} AND {textMatch}";
+            string lower = query!.ToLowerInvariant();
+            AddParameter(cmd, "@pattern", $"%{query}%");
+            AddParameter(cmd, "@patternLower", $"%{lower}%");
+            AddParameter(cmd, "@patternUpper", $"%{query.ToUpperInvariant()}%");
+            AddParameter(cmd, "@patternTitle", $"%{CultureInfo.InvariantCulture.TextInfo.ToTitleCase(lower)}%");
+        }
+
         cmd.CommandText = $"""
-            SELECT {TrackColumnsSelect}
-            FROM Tracks t
-            WHERE t.Title LIKE @pattern OR t.Author LIKE @pattern
-               OR t.Title LIKE @patternLower OR t.Author LIKE @patternLower
-               OR t.Title LIKE @patternUpper OR t.Author LIKE @patternUpper
-               OR t.Title LIKE @patternTitle OR t.Author LIKE @patternTitle
-            ORDER BY t.Title
-            LIMIT @limit OFFSET @offset;
+            SELECT {TrackColumnsSelect} FROM Tracks t WHERE {where}
+            ORDER BY {(hasQuery ? "t.Title" : "t.UpdatedAt DESC")}, t.Id LIMIT @limit OFFSET @offset;
             """;
-
-        AddParameter(cmd, "@pattern", pattern);
-        AddParameter(cmd, "@patternLower", patternLower);
-        AddParameter(cmd, "@patternUpper", patternUpper);
-        AddParameter(cmd, "@patternTitle", patternTitle);
-
-        return await ExecutePagedTrackQueryAsync(connection, cmd, ownerId, limit, offset, ct).ConfigureAwait(false);
+        return await ExecutePagedTrackQueryAsync(connection, cmd, ownerId, limit, offset, ct, include).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -702,8 +718,9 @@ internal sealed partial class TrackRepository : ITrackRepository
         QueryPagedTracksAsync(string.Empty, ownerId, limit, offset, ct);
 
     /// <inheritdoc />
-    public Task<List<TrackInfo>> GetLocalTracksAsync(string ownerId, int limit = 1000, int offset = 0, CancellationToken ct = default) =>
-        QueryPagedTracksAsync("t.Id LIKE 'local_%' OR t.IsDownloaded = 1", ownerId, limit, offset, ct);
+    public Task<List<TrackInfo>> GetLocalTracksAsync(string ownerId, string[] cacheCandidates, Predicate<TrackInfo> include,
+        string? query = null, int limit = 1000, int offset = 0, CancellationToken ct = default) =>
+        QuerySearchAsync(query, ownerId, limit, offset, cacheCandidates, include, ct);
 
     private async Task<List<TrackInfo>> QueryPagedTracksAsync(
         string whereClause,
@@ -727,10 +744,12 @@ internal sealed partial class TrackRepository : ITrackRepository
         string ownerId,
         int limit,
         int offset,
-        CancellationToken ct)
+        CancellationToken ct,
+        Predicate<TrackInfo>? include = null)
     {
-        AddParameter(cmd, "@limit", limit);
-        AddParameter(cmd, "@offset", offset);
+        // With a live index, accept rows in order and stop reading as soon as the requested page is full.
+        AddParameter(cmd, "@limit", include == null ? limit : -1);
+        AddParameter(cmd, "@offset", include == null ? offset : 0);
 
         int initialCapacity = Math.Clamp(limit, 0, 256);
         var models = new List<TrackInfo>(initialCapacity);
@@ -738,9 +757,15 @@ internal sealed partial class TrackRepository : ITrackRepository
 
         await using (var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
         {
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            while ((include == null || limit < 0 || models.Count < limit) && await reader.ReadAsync(ct).ConfigureAwait(false))
             {
                 var track = ReadTrackInfo(reader);
+                if (include != null)
+                {
+                    if (!include(track)) continue;
+                    if (offset > 0) { offset--; continue; }
+                }
+
                 models.Add(track);
                 trackIds.Add(track.Id);
             }

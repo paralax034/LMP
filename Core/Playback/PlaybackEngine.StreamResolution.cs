@@ -111,8 +111,6 @@ public sealed partial class PlaybackEngine
         Log.Debug(
             $"[PlaybackEngine] ResolveStreamAsync start: track={track.Id}, seek={seekPosition?.TotalMilliseconds ?? 0}ms, requestedFormat={requested.Format?.ToContainerName() ?? "-"}, requestedBitrate={requested.BitrateKbps}");
 
-        var rawId = track.GetRawIdSpan().ToString();
-
         // --- Path 0: Downloaded local files (Downloads folder) ---
         if (ShouldUseLocalDownload(track, bypassLocalDownload) && track.LocalPath is { } localDownloadPath)
         {
@@ -146,87 +144,24 @@ public sealed partial class PlaybackEngine
             }
         }
 
-        // --- Path 1: Full disk cache (exact match by format+bitrate bucket) ---
-        if (requested.HasFormat && requested.HasBitrate)
+        // --- Path 1: Complete file compatible with the user's current stream selection ---
+        if (FindCompleteCacheForPlayback(AudioSourceFactory.GlobalCache, track, requested) is { } entry)
         {
-            string exactCacheKey =
-                AudioSourceFactory.BuildCacheKey(track.Id, requested.Format!.Value, requested.BitrateKbps);
-            if (AudioSourceFactory.GlobalCache.IsFullyCached(exactCacheKey))
+            TrackNormalizationHydrator.HydrateNormalization(track, entry);
+            TryEnrichIntegratedLufsFromLocalSources(track);
+            var descriptor = new ResolvedStreamDescriptor
             {
-                var exactEntry = AudioSourceFactory.GlobalCache.GetCacheInfo(exactCacheKey);
-                if (exactEntry != null && IsCacheSizePlausible(exactEntry, track.Duration))
-                {
-                    TrackNormalizationHydrator.HydrateNormalization(track, exactEntry);
-                    TryEnrichIntegratedLufsFromLocalSources(track);
+                TrackId = track.Id,
+                Url = "",
+                Format = entry.Format,
+                Codec = entry.Codec,
+                BitrateKbps = entry.Bitrate,
+                ContentLengthBytes = entry.TotalSize,
+                Origin = StreamSource.DiskCacheFull
+            };
 
-                    var descriptor = new ResolvedStreamDescriptor
-                    {
-                        TrackId = track.Id,
-                        Url = "",
-                        Format = exactEntry.Format,
-                        Codec = exactEntry.Codec,
-                        BitrateKbps = exactEntry.Bitrate,
-                        ContentLengthBytes = exactEntry.TotalSize,
-                        Origin = StreamSource.DiskCacheFull
-                    };
-
-                    Log.Info($"[PlaybackEngine] ResolveStreamAsync FULL CACHE (exact) -> {descriptor}");
-                    return descriptor;
-                }
-            }
-        }
-
-        // --- Path 1a: Full disk cache (preferred format, any cached bitrate) ---
-        if (requested.HasFormat && !requested.HasBitrate)
-        {
-            var formatCache = FindBestCompleteCacheForFormat(track.Id, rawId, requested.Format!.Value);
-            if (formatCache != null && IsCacheSizePlausible(formatCache, track.Duration))
-            {
-                TrackNormalizationHydrator.HydrateNormalization(track, formatCache);
-                TryEnrichIntegratedLufsFromLocalSources(track);
-
-                var descriptor = new ResolvedStreamDescriptor
-                {
-                    TrackId = track.Id,
-                    Url = "",
-                    Format = formatCache.Format,
-                    Codec = formatCache.Codec,
-                    BitrateKbps = formatCache.Bitrate,
-                    ContentLengthBytes = formatCache.TotalSize,
-                    Origin = StreamSource.DiskCacheFull
-                };
-
-                Log.Info($"[PlaybackEngine] ResolveStreamAsync FULL CACHE (format match) -> {descriptor}");
-                return descriptor;
-            }
-        }
-
-        // --- Path 1b: Full disk cache (any format, no user preference) ---
-        if (!requested.HasFormat)
-        {
-            var fullCache = AudioSourceFactory.FindAnyCachedTrack(track.Id)
-                            ?? (rawId != track.Id ? AudioSourceFactory.FindAnyCachedTrack(rawId) : null);
-
-            if (fullCache != null && IsCacheSizePlausible(fullCache.Value.Entry, track.Duration))
-            {
-                var entry = fullCache.Value.Entry;
-                TrackNormalizationHydrator.HydrateNormalization(track, entry);
-                TryEnrichIntegratedLufsFromLocalSources(track);
-
-                var descriptor = new ResolvedStreamDescriptor
-                {
-                    TrackId = track.Id,
-                    Url = "",
-                    Format = entry.Format,
-                    Codec = entry.Codec,
-                    BitrateKbps = entry.Bitrate,
-                    ContentLengthBytes = entry.TotalSize,
-                    Origin = StreamSource.DiskCacheFull
-                };
-
-                Log.Info($"[PlaybackEngine] ResolveStreamAsync FULL CACHE -> {descriptor}");
-                return descriptor;
-            }
+            Log.Info($"[PlaybackEngine] ResolveStreamAsync FULL CACHE -> {descriptor}");
+            return descriptor;
         }
 
         // --- Path 2: Partial cache fast-start ---
@@ -888,16 +823,34 @@ public sealed partial class PlaybackEngine
 
     #region Cache & Metadata Helpers
 
-    private static AudioCacheEntry? FindBestCompleteCacheForFormat(string trackId, string rawId, AudioFormat format)
+    /// <summary>Finds the same physically valid, plausible variant for playback and local library search.</summary>
+    internal static AudioCacheEntry? FindCompleteCacheForPlayback(
+        AudioCacheManager cache, TrackInfo track, StreamSelectionHint requested)
     {
-        var cache = AudioSourceFactory.GlobalCache;
-        if (cache == null || format == AudioFormat.Unknown) return null;
+        AudioCacheEntry? entry;
+        if (requested.HasFormat && requested.HasBitrate)
+        {
+            string key = AudioSourceFactory.BuildCacheKey(track.Id, requested.Format!.Value, requested.BitrateKbps);
+            entry = cache.GetCompleteEntry(key);
+        }
+        else
+        {
+            string rawId = track.GetRawId();
+            if (requested.HasFormat)
+            {
+                entry = FindBestCompleteCacheForFormatCore(cache, track.Id, requested.Format!.Value);
+                if (entry == null && rawId != track.Id)
+                    entry = FindBestCompleteCacheForFormatCore(cache, rawId, requested.Format.Value);
+            }
+            else
+            {
+                entry = cache.FindBestCache(track.Id);
+                if (entry == null && rawId != track.Id)
+                    entry = cache.FindBestCache(rawId);
+            }
+        }
 
-        AudioCacheEntry? best = FindBestCompleteCacheForFormatCore(cache, trackId, format);
-        if (best == null && !string.Equals(rawId, trackId, StringComparison.Ordinal))
-            best = FindBestCompleteCacheForFormatCore(cache, rawId, format);
-
-        return best;
+        return entry != null && IsCacheSizePlausible(entry, track.Duration) ? entry : null;
     }
 
     private static AudioCacheEntry? FindBestCompleteCacheForFormatCore(

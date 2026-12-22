@@ -95,14 +95,11 @@ public interface ITrackRepository
     Task<List<TrackInfo>> GetRecentlyPlayedAsync(string ownerId, int limit = 50, CancellationToken ct = default);
 
     /// <summary>
-    /// Retrieves local track files (starting with "local_" or having a downloaded status).
+    /// Searches file/download records and indexed cache candidates. Validates candidates in result order
+    /// before applying the offset and limit, so stale index entries cannot displace playable results.
     /// </summary>
-    /// <param name="ownerId">Owner (account) identifier used to compute the liked state.</param>
-    /// <param name="limit">Maximum number of records to return.</param>
-    /// <param name="offset">Pagination offset from the start.</param>
-    /// <param name="ct">Cancellation token for the asynchronous operation.</param>
-    /// <returns>A list of local tracks.</returns>
-    Task<List<TrackInfo>> GetLocalTracksAsync(string ownerId, int limit = 1000, int offset = 0, CancellationToken ct = default);
+    Task<List<TrackInfo>> GetLocalTracksAsync(string ownerId, string[] cacheCandidates, Predicate<TrackInfo> include,
+        string? query = null, int limit = 1000, int offset = 0, CancellationToken ct = default);
 
     /// <summary>
     /// Returns the total count of tracks in the local database.

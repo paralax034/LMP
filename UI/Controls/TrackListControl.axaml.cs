@@ -37,7 +37,6 @@ public partial class TrackListControl : UserControl
 
     private const int AutoScrollMargin = 50;
     private const double AutoScrollAmount = 12.0;
-    private const double NearBottomThreshold = 80.0;
 
     #endregion
 
@@ -180,7 +179,7 @@ public partial class TrackListControl : UserControl
         AvaloniaProperty.RegisterDirect<TrackListControl, bool>(
             nameof(IsLoaderOrFooterVisible), static o => o.IsLoaderOrFooterVisible);
 
-    public bool IsLoaderOrFooterVisible => IsLoadingMore || IsFooterVisible;
+    public bool IsLoaderOrFooterVisible => IsLoadingMore || ReachedEnd;
 
     #endregion
 
@@ -205,16 +204,6 @@ public partial class TrackListControl : UserControl
         get;
         private set => SetAndRaise(EndOfListTextProperty, ref field, value);
     } = "End of list";
-
-    public static readonly DirectProperty<TrackListControl, bool> IsFooterVisibleProperty =
-        AvaloniaProperty.RegisterDirect<TrackListControl, bool>(
-            nameof(IsFooterVisible), static o => o.IsFooterVisible);
-
-    public bool IsFooterVisible
-    {
-        get;
-        private set => SetAndRaise(IsFooterVisibleProperty, ref field, value);
-    }
 
     public static readonly DirectProperty<TrackListControl, int> SelectedCountProperty =
         AvaloniaProperty.RegisterDirect<TrackListControl, int>(
@@ -552,14 +541,6 @@ public partial class TrackListControl : UserControl
         {
             UpdateItemsContext();
         }
-        else if (change.Property == ReachedEndProperty)
-        {
-            var sv = EnsureScrollViewer();
-            if (sv != null)
-                UpdateFooterVisibility(sv.Offset);
-            else
-                IsFooterVisible = ReachedEnd;
-        }
         else if (change.Property == EnableSnapScrollProperty)
         {
             var sv = EnsureScrollViewer();
@@ -570,7 +551,7 @@ public partial class TrackListControl : UserControl
                 : null;
         }
 
-        if (change.Property == IsLoadingMoreProperty || change.Property == IsFooterVisibleProperty)
+        if (change.Property == IsLoadingMoreProperty || change.Property == ReachedEndProperty)
         {
             bool current = IsLoaderOrFooterVisible;
             if (current != _lastIsLoaderOrFooterVisible)
@@ -653,21 +634,6 @@ public partial class TrackListControl : UserControl
 
             RaisePropertyChanged(SelectedCountProperty, -1, virtualList.SelectedCount);
         }
-    }
-
-    private void UpdateFooterVisibility(Vector offset)
-    {
-        if (_scrollViewer == null)
-        {
-            IsFooterVisible = false;
-            return;
-        }
-
-        double distanceToBottom =
-            _scrollViewer.Extent.Height - _scrollViewer.Viewport.Height - offset.Y;
-        bool isNearBottom = distanceToBottom <= NearBottomThreshold
-                            || _scrollViewer.Extent.Height <= _scrollViewer.Viewport.Height;
-        IsFooterVisible = ReachedEnd && isNearBottom;
     }
 
     #endregion
@@ -1294,32 +1260,9 @@ public partial class TrackListControl : UserControl
         if (ReferenceEquals(_scrollViewer, sv))
             return;
 
-        _scrollViewer?.ScrollChanged -= OnScrollViewerScrollChanged;
+        _snapScroll?.Dispose();
         _scrollViewer = sv;
-
-        if (_scrollViewer != null)
-        {
-            _scrollViewer.ScrollChanged += OnScrollViewerScrollChanged;
-
-            if (EnableSnapScroll)
-            {
-                _snapScroll?.Dispose();
-                _snapScroll = new SnapScrollHelper(_scrollViewer);
-            }
-
-            UpdateFooterVisibility(_scrollViewer.Offset);
-        }
-        else
-        {
-            _snapScroll?.Dispose();
-            _snapScroll = null;
-        }
-    }
-
-    private void OnScrollViewerScrollChanged(object? sender, ScrollChangedEventArgs e)
-    {
-        if (_scrollViewer != null)
-            UpdateFooterVisibility(_scrollViewer.Offset);
+        _snapScroll = sv != null && EnableSnapScroll ? new SnapScrollHelper(sv) : null;
     }
 
     private ScrollViewer? EnsureScrollViewer()

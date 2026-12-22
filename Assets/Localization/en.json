@@ -654,7 +654,7 @@
   "Search_LocalFilterTitle": "Refine results",
   "Search_NetworkError": "Network error. Please try again.",
   "Search_NoHistoryPlaceholder": "Search history and popular queries",
-  "Search_NoLocalFiles": "No local files in library. Download some tracks or add local files.",
+  "Search_NoLocalFiles": "Local files, downloads and tracks saved in full in the audio cache appear here.",
   "Search_NoResults": "Nothing found",
   "Search_NoSuggestionsPlaceholder": "No suggestions for this query",
   "Search_Placeholder": "Songs, artists, or links...",

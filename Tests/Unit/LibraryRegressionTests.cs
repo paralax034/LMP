@@ -1,3 +1,6 @@
+using LMP.Core.Audio.Cache;
+using LMP.Core.Audio.Interfaces;
+using LMP.Core.Audio.Sources;
 using LMP.Core.Data;
 using LMP.Core.Data.Repositories;
 using LMP.Tests.Framework;
@@ -106,6 +109,114 @@ public static class LibraryRegressionTests
             return index;
         }
     }
+
+    [TestMethod(TestCategory.Unit, "Local search: streamed metadata never displaces a local result", Group = TestGroups.Storage)]
+    public static Task LocalSearchAsync() => WithDatabaseAsync(async factory =>
+    {
+        var tracks = new TrackRepository(factory);
+        Task<List<TrackInfo>> Find(string? query = null, int limit = 1000, int offset = 0) =>
+            tracks.GetLocalTracksAsync("guest", [], static _ => true, query, limit, offset);
+        await tracks.UpsertAsync(new TrackInfo { Id = "yt_only", Title = "A Summer", Author = "Target" });
+        TestAssert.True((await Find(limit: 1)).Count == 0);
+        TestAssert.Equal(0, (await Find("Summer")).Count);
+        await tracks.UpsertAsync(new TrackInfo { Id = "yt_download", Title = "B Summer", Author = "Target", IsDownloaded = true });
+        await tracks.UpsertAsync(new TrackInfo { Id = "local_file", Title = "C Summer", Author = "Other" });
+        TestAssert.True((await Find(limit: 1)).Count != 0);
+        var blank = await Find();
+        TestAssert.True(blank.Select(t => t.Id).ToHashSet().SetEquals(["yt_download", "local_file"]));
+        var limited = await Find("Summer", limit: 1);
+        TestAssert.Equal("yt_download", limited.Single().Id);
+        TestAssert.Equal("local_file", (await Find("Summer", limit: 1, offset: 1)).Single().Id);
+        TestAssert.Equal("yt_download", (await Find("Target")).Single().Id);
+        TestAssert.Equal(3, (await tracks.SearchAsync("Summer", "guest")).Count);
+        TestAssert.Equal(0, (await Find("No such title")).Count);
+    });
+
+    [TestMethod(TestCategory.Unit, "Local search: only complete playable cache survives filtering, paging and eviction", Group = TestGroups.Storage)]
+    public static Task FullyCachedLocalSearchAsync() => WithDatabaseAsync(async factory =>
+    {
+        var tracks = new TrackRepository(factory);
+        var directory = Directory.CreateTempSubdirectory("LMP-local-search-cache-");
+        try
+        {
+            await using var cache = new AudioCacheManager(directory.FullName, 32);
+            byte[] audio = new byte[64 * 1024];
+            WebMParserTests.BuildSyntheticWebM(out _, out _).CopyTo(audio, 0);
+            Task<List<TrackInfo>> Find(string? query = null, int limit = 100, int offset = 0, bool remember = true) =>
+                LibraryService.FindLocalTracksAsync(tracks, cache, "guest", remember, query, limit, offset);
+            TrackInfo Track(string id, string title) => new() { Id = id, Title = title, Author = "Field", Duration = TimeSpan.FromSeconds(4) };
+            async Task<AudioCacheEntry> Write(string id, bool full)
+            {
+                string key = AudioSourceFactory.BuildCacheKey(id, AudioFormat.WebM, 128);
+                var entry = cache.CreateOrUpdate(key, id, "https://example.invalid/audio", audio.Length, AudioFormat.WebM, AudioCodec.Opus, 128);
+                if (full) await cache.WriteRangeAsync(key, 0, audio);
+                else
+                {
+                    await cache.WriteRangeAsync(key, 0, audio.AsMemory(0, 2048));
+                    await cache.WriteRangeAsync(key, audio.Length - 2048, audio.AsMemory(audio.Length - 2048));
+                }
+                return entry;
+            }
+
+            var full = Track("yt_cached", "E full");
+            await tracks.UpsertAsync(full);
+            var usable = await Write(full.Id, full: true);
+            TestAssert.True(cache.IsFullyCached(usable.CacheKey));
+            var initiallyFound = await Find("Field");
+            TestAssert.Equal(1, initiallyFound.Count, $"Full cache: playback=eligible, local search returned {initiallyFound.Count}");
+            TestAssert.True(initiallyFound.Single().IsCached && !initiallyFound.Single().IsDownloaded);
+            using (var source = new LocalFileSource(cache.GetCachePath(usable), usable.TotalSize, full.Id, cache, usable.CacheKey))
+            {
+                TestAssert.True(await source.InitializeAsync(), "Cache-only source must open without a network provider");
+                TestAssert.True(await source.ReadFrameAsync() is { } frame && !frame.Data.IsEmpty, "A real frame must be readable offline");
+            }
+
+            await tracks.UpsertAsync(Track("yt_only", "A online"));
+            await tracks.UpsertAsync(Track("yt_partial", "B partial"));
+            await Write("yt_partial", full: false);
+            await tracks.UpsertAsync(Track("yt_missing", "C missing"));
+            var missing = await Write("yt_missing", full: true);
+            File.Delete(cache.GetCachePath(missing));
+            await tracks.UpsertAsync(Track("yt_truncated", "D truncated"));
+            var truncated = await Write("yt_truncated", full: true);
+            await using (var file = new FileStream(cache.GetCachePath(truncated), FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+                file.SetLength(4096);
+            var implausible = Track("yt_implausible", "D wrong duration");
+            implausible.Duration = TimeSpan.FromMinutes(10);
+            await tracks.UpsertAsync(implausible);
+            await Write(implausible.Id, full: true);
+            var mismatched = Track("yt_mismatch", "D incompatible preference");
+            mismatched.PreferredFormat = AudioFormat.Mp4;
+            mismatched.PreferredBitrate = 128;
+            await tracks.UpsertAsync(mismatched);
+            await Write(mismatched.Id, full: true);
+
+            await tracks.UpsertAsync(Track("yt_raw", "F raw legacy ID"));
+            await Write("raw", full: true);
+            var downloaded = Track("yt_downloaded", "G download");
+            string filePath = Path.Combine(directory.FullName, "download.webm");
+            await File.WriteAllBytesAsync(filePath, audio);
+            downloaded.MarkAsDownloaded(filePath);
+            await tracks.UpsertAsync(downloaded);
+            var local = Track("local_file", "H file");
+            local.LocalPath = filePath;
+            await tracks.UpsertAsync(local);
+            string[] expected = [full.Id, "yt_raw", downloaded.Id, local.Id];
+            var blank = await Find();
+            TestAssert.True(blank.Select(t => t.Id).ToHashSet().SetEquals(expected), "Blank search must have exactly the playable/owned tracks");
+            TestAssert.True((await Find("FIELD")).Select(t => t.Id).SequenceEqual(expected), "Text search must apply the same filter before ordering");
+            TestAssert.Equal(full.Id, (await Find("Field", 1)).Single().Id);
+            TestAssert.Equal("yt_raw", (await Find("Field", 1, 1)).Single().Id);
+            TestAssert.Equal(blank[1].Id, (await Find(null, 1, 1)).Single().Id);
+            TestAssert.True((await Find("incompatible", remember: false)).Any(t => t.Id == mismatched.Id));
+            TestAssert.Equal(0, (await Find("partial")).Count);
+            TestAssert.Equal(0, (await Find("missing")).Count);
+            TestAssert.Equal(0, (await Find("truncated")).Count);
+            cache.RemoveTrackCache(full.Id);
+            TestAssert.Equal(0, (await Find("E full")).Count, "Eviction must drop the result without a DB write");
+        }
+        finally { directory.Delete(recursive: true); }
+    });
 
     [TestMethod(TestCategory.Unit, "Import: guest aliases and rebinding cannot duplicate a cloud link", Group = TestGroups.Playlists)]
     public static Task ImportBindingAsync() => WithDatabaseAsync(async factory =>

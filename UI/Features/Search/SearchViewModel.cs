@@ -42,6 +42,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     private DateTime _lastSearchTime = DateTime.MinValue;
 
     private bool _isDisposed;
+    private bool _isLocalLookup;
     private int _displayTrackCount;
 
     #endregion
@@ -159,13 +160,14 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
 
         NotifyCanExecuteSafe();
 
-        if (!_isDisposed)
-        {
-            if (value == ContentSource.Local || !string.IsNullOrWhiteSpace(SearchQuery))
-            {
-                _ = ExecuteSearchAsync(forceNetwork: false, bypassDebounce: true);
-            }
-        }
+        if (_isDisposed) return;
+
+        _suggestDebounceTimer.Stop();
+        _suggestCts?.Cancel();
+        UpdateLocalSuggestionsAndGhostText(SearchQuery);
+        if (value != ContentSource.Local && !string.IsNullOrWhiteSpace(SearchQuery)) _suggestDebounceTimer.Start();
+        if (TotalCount != 0) ClearItems(); // Rows and their count belong to the previous source.
+        _ = ExecuteSearchAsync(forceNetwork: false, bypassDebounce: true);
     }
 
     partial void OnIsFromCacheChanged(bool value)
@@ -258,6 +260,9 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     /// </summary>
     public bool IsBusy => IsLoading || IsFetchingFromNetwork;
 
+    /// <summary>Local queries keep the results surface in place; only network lookups need full-page skeletons.</summary>
+    public bool ShowNetworkSkeleton => IsLoading && !_isLocalLookup;
+
     public bool IsSourceYtm => Source == ContentSource.YouTubeMusic;
     public bool IsSourceYt => Source == ContentSource.YouTube;
     public bool IsSourceLocal => Source == ContentSource.Local;
@@ -265,7 +270,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     /// <summary>
     /// Determines whether to display the "Nothing found" placeholder.
     /// </summary>
-    public bool ShowEmptyState => !IsLoading && !HasResults && (!string.IsNullOrWhiteSpace(_currentQuery) || Source == ContentSource.Local);
+    public bool ShowEmptyState => !IsLoading && !HasResults && ErrorMessage != null;
 
     /// <summary>
     /// Intercepts base model property changes and ensures timely notification of the computed property <see cref="IsBusy"/>.
@@ -276,9 +281,11 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         base.OnPropertyChanged(e);
 
         if (e.PropertyName is nameof(IsLoading) or nameof(IsFetchingFromNetwork))
-        {
             OnPropertyChanged(nameof(IsBusy));
-        }
+        if (e.PropertyName == nameof(IsLoading))
+            OnPropertyChanged(nameof(ShowNetworkSkeleton));
+        if (e.PropertyName is nameof(IsLoading) or nameof(HasResults) or nameof(ErrorMessage))
+            OnPropertyChanged(nameof(ShowEmptyState));
     }
 
     /// <summary>
@@ -477,7 +484,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         await base.OnNavigatedToAsync();
         if (_isDisposed) return;
 
-        if (string.IsNullOrWhiteSpace(_currentQuery))
+        if (Source != ContentSource.Local && string.IsNullOrWhiteSpace(_currentQuery))
         {
             IsLoading = false;
             IsFetchingFromNetwork = false;
@@ -487,7 +494,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         await LoadHistoryAsync();
         if (_isDisposed) return;
 
-        if (Source == ContentSource.Local && Items.Count == 0)
+        if (Source == ContentSource.Local && Items.Count == 0 && !IsLoading)
         {
             _ = ExecuteSearchAsync(forceNetwork: false, bypassDebounce: true);
         }
@@ -579,6 +586,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         }
         catch (HttpRequestException ex)
         {
+            if (ct.IsCancellationRequested || _isDisposed) return [];
             Log.Error($"[Search] Network error during FetchMore: {ex.Message}");
             ErrorMessage = SL["Search_NetworkError"];
             return [];
@@ -648,6 +656,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         if (_isDisposed) return;
         if (!forceNetwork && !bypassDebounce && !CanExecuteSearch()) return;
 
+        _localSearchDebounceTimer.Stop(); // Enter, a source change or Clear already submitted this query.
         _lastSearchTime = DateTime.UtcNow;
         CancellationTokenSource? currentCts = null;
 
@@ -655,25 +664,35 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         {
             _searchCts?.Cancel();
             _searchCts?.Dispose();
-            _searchCts = new CancellationTokenSource();
-            currentCts = _searchCts;
-            var ct = currentCts.Token;
+            _searchCts = null;
 
             try { _searchSession?.Dispose(); } catch { }
             _searchSession = null;
 
             CancelLoading();
-            IsLoading = true;
             ErrorMessage = null;
             IsFromCache = false;
-            HasResults = false;
-
             _currentQuery = SearchQuery.Trim();
-            if (!string.IsNullOrWhiteSpace(_currentQuery))
-                AddToHistory(_currentQuery);
+            var queryType = YoutubeProvider.DetectQueryType(_currentQuery);
+            bool localLookup = Source == ContentSource.Local && queryType is QueryType.None or QueryType.Search;
+            SetProperty(ref _isLocalLookup, localLookup, nameof(ShowNetworkSkeleton));
+            if (!localLookup && queryType == QueryType.None)
+            {
+                // A blank online source is idle, not an outstanding request or a "no matches" result.
+                IsLoading = false;
+                HasResults = false;
+                if (TotalCount != 0) ClearItems();
+                SetCanFetchMore(false);
+                return;
+            }
+
+            currentCts = _searchCts = new CancellationTokenSource();
+            var ct = currentCts.Token;
+            IsLoading = true;
+            HasResults = false;
+            if (_currentQuery.Length != 0) AddToHistory(_currentQuery);
 
             // 1. PRIORITY URL CHECK
-            var queryType = YoutubeProvider.DetectQueryType(_currentQuery);
 
             if (queryType == QueryType.DirectUrl)
             {
@@ -700,7 +719,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (!_isDisposed)
+            if (!_isDisposed && ReferenceEquals(currentCts, _searchCts))
             {
                 ErrorMessage = ex.Message;
                 Log.Error($"[Search] Error executing search: {ex}");
@@ -710,14 +729,9 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         {
             void FinalizeSearchState()
             {
-                if (!_isDisposed && ReferenceEquals(currentCts, _searchCts))
-                {
-                    IsLoading = false;
-                    IsFetchingFromNetwork = false;
-                }
-
-                OnPropertyChanged(nameof(IsBusy));
-                OnPropertyChanged(nameof(ShowEmptyState));
+                if (_isDisposed || !ReferenceEquals(currentCts, _searchCts)) return;
+                IsLoading = false;
+                IsFetchingFromNetwork = false;
                 SearchCommand.NotifyCanExecuteChanged();
                 ForceSearchCommand.NotifyCanExecuteChanged();
             }
@@ -734,7 +748,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     }
 
     /// <summary>
-    /// Performs a local search across the entire SQLite database (user media library),
+    /// Searches local files, downloads and fully cached tracks,
     /// supporting both empty queries (fetching recently added items) and filtering by title and artist.
     /// </summary>
     /// <param name="ct">Asynchronous operation cancellation token.</param>
@@ -742,21 +756,23 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     {
         if (_isDisposed) return;
 
-        var filtered = string.IsNullOrWhiteSpace(_currentQuery)
-            ? await LibService.GetAllTracksAsync(MaxResults, 0, ct)
-            : await LibService.SearchTracksAsync(_currentQuery, MaxResults, 0, ct);
+        string query = _currentQuery;
+        var filtered = await LibService.GetLocalTracksAsync(query, MaxResults, 0, ct);
+
+        ct.ThrowIfCancellationRequested();
+        string? emptyMessage = null;
+        if (filtered.Count == 0)
+        {
+            bool noLocalFiles = query.Length == 0 || !await LibService.HasLocalTracksAsync(ct);
+            emptyMessage = noLocalFiles ? SL["Search_NoLocalFiles"] : SL["Search_NoResults"];
+        }
 
         ct.ThrowIfCancellationRequested();
         if (_isDisposed) return;
-
+        // Publish once the page and its empty-state message are both known; no empty intermediate frame.
         await InitializeItemsAsync(filtered, canFetchMore: false);
-        HasResults = filtered.Count > 0;
-
-        if (!HasResults)
-        {
-            var localCount = await LibService.GetTrackCountAsync(ct);
-            ErrorMessage = localCount == 0 ? SL["Search_NoLocalFiles"] : SL["Search_NoResults"];
-        }
+        HasResults = filtered.Count != 0;
+        ErrorMessage = emptyMessage;
     }
 
     private async Task HandleDirectUrlAsync(CancellationToken ct)
@@ -807,7 +823,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         }
         finally
         {
-            IsFetchingFromNetwork = false;
+            if (!ct.IsCancellationRequested && !_isDisposed) IsFetchingFromNetwork = false;
         }
     }
 
@@ -886,7 +902,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         }
         finally
         {
-            IsFetchingFromNetwork = false;
+            if (!ct.IsCancellationRequested && !_isDisposed) IsFetchingFromNetwork = false;
         }
     }
 
@@ -1116,10 +1132,10 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         string targetQuery,
         CancellationToken ct)
     {
+        var requestSource = Source;
         try
         {
-            if (ct.IsCancellationRequested || _isDisposed)
-                return;
+            if (requestSource == ContentSource.Local || ct.IsCancellationRequested || _isDisposed) return;
 
             var ytSuggestions = await _youtube.GetSearchSuggestionsAsync(targetQuery, ct);
             if (ct.IsCancellationRequested || _isDisposed)
@@ -1127,8 +1143,7 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
 
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (ct.IsCancellationRequested || _isDisposed)
-                    return;
+                if (Source != requestSource || ct.IsCancellationRequested || _isDisposed) return;
 
                 var currentTrimmed = SearchQuery.Trim();
                 if (!string.Equals(targetQuery, currentTrimmed, StringComparison.OrdinalIgnoreCase))
