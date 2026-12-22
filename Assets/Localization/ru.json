@@ -810,6 +810,8 @@
   "Stream_Speed_Kb": "{0:F0} КБ/с",
   "Stream_Speed_Mb": "{0:F1} МБ/с",
 
+  "Sync_PlaylistAlreadyImported": "Плейлист уже импортирован. Откройте импорт снова, чтобы объединить его или создать локальную копию.",
+  "Sync_PlaylistOwnerConflict": "Этот плейлист принадлежит другому локальному профилю. Плейлист не изменён.",
   "Sync_Action_CreateNew": "Создать новый",
   "Sync_Action_Import": "Импортировать",
   "Sync_Action_Merge": "Объединить",

@@ -4,7 +4,7 @@ using LMP.Core.Youtube.Search;
 
 namespace LMP.UI.Dialogs;
 
-public enum MergeAction { Skip, Merge, Duplicate }
+public enum MergeAction { Skip, Merge, Duplicate, Import }
 
 public sealed record SyncDecision(PlaylistSearchResult Playlist, MergeAction Action);
 
@@ -74,7 +74,7 @@ public sealed partial class SyncSelectionViewModel : ViewModelBase
 
         NewTemplates =
         [
-            new SyncActionOption(MergeAction.Duplicate, L["Sync_Action_Import"]),
+            new SyncActionOption(MergeAction.Import, L["Sync_Action_Import"]),
             new SyncActionOption(MergeAction.Skip, L["Sync_Action_Skip"])
         ];
         SelectedConflictTemplate = ConflictTemplates[0];
@@ -309,7 +309,7 @@ public sealed partial class SyncItemViewModel : ObservableObject
     /// <summary>
     /// Indicates whether the create copy / direct import strategy is active.
     /// </summary>
-    public bool IsDuplicateSelected => SelectedAction == MergeAction.Duplicate;
+    public bool IsDuplicateSelected => SelectedAction is MergeAction.Duplicate or MergeAction.Import;
 
     /// <summary>
     /// Indicates whether the skip item strategy is active.
@@ -341,7 +341,7 @@ public sealed partial class SyncItemViewModel : ObservableObject
     /// Selects the duplicate / import action for the playlist.
     /// </summary>
     [RelayCommand]
-    public void SelectDuplicate() => SetActionByKind(MergeAction.Duplicate);
+    public void SelectDuplicate() => SetActionByKind(HasConflict ? MergeAction.Duplicate : MergeAction.Import);
 
     /// <summary>
     /// Selects the skip action for the playlist.
@@ -373,7 +373,7 @@ public sealed partial class SyncItemViewModel : ObservableObject
                 new SyncActionOption(MergeAction.Skip, l["Sync_Action_Skip"])
             ]
             : [
-                new SyncActionOption(MergeAction.Duplicate, l["Sync_Action_Import"]),
+                new SyncActionOption(MergeAction.Import, l["Sync_Action_Import"]),
                 new SyncActionOption(MergeAction.Skip, l["Sync_Action_Skip"])
             ];
     }

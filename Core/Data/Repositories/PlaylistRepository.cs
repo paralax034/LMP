@@ -255,12 +255,16 @@ internal sealed class PlaylistRepository : IPlaylistRepository
     public async Task UpsertAsync(Playlist playlist, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(playlist);
-
         await using var connection = await _factory.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await UpsertCoreAsync(connection, null, playlist, ct).ConfigureAwait(false);
+    }
 
+    private static async Task UpsertCoreAsync(SqliteConnection connection, SqliteTransaction? transaction, Playlist playlist, CancellationToken ct)
+    {
         var nowStr = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
 
         await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = """
             INSERT INTO Playlists (
                 Id, Name, YoutubeId, Author, ThumbnailUrl, CustomColor,
@@ -282,7 +286,6 @@ internal sealed class PlaylistRepository : IPlaylistRepository
                 CustomColor = excluded.CustomColor,
                 ComputedColor = excluded.ComputedColor,
                 Description = excluded.Description,
-                OwnerId = excluded.OwnerId,
                 OwnerChannelId = excluded.OwnerChannelId,
                 Ownership = excluded.Ownership,
                 Visibility = excluded.Visibility,
@@ -292,7 +295,9 @@ internal sealed class PlaylistRepository : IPlaylistRepository
                 CloudTrackCount = excluded.CloudTrackCount,
                 LastSyncedAtUtc = excluded.LastSyncedAtUtc,
                 IsCloudUnavailable = excluded.IsCloudUnavailable,
-                UpdatedAt = excluded.UpdatedAt;
+                UpdatedAt = excluded.UpdatedAt
+            WHERE Playlists.OwnerId = excluded.OwnerId
+                OR (Playlists.OwnerId IN ('', 'guest') AND excluded.OwnerId IN ('', 'guest'));
             """;
 
         var nameToPersist = !string.IsNullOrEmpty(playlist.StoredName)
@@ -330,7 +335,58 @@ internal sealed class PlaylistRepository : IPlaylistRepository
         AddParameter(cmd, "@createdAt", nowStr);
         AddParameter(cmd, "@updatedAt", nowStr);
 
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        if (await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false) != 1)
+            throw new InvalidOperationException(LocalizationService.Instance["Sync_PlaylistOwnerConflict"]);
+    }
+
+    /// <inheritdoc />
+    public async Task SaveImportedAsync(Playlist playlist, IReadOnlyList<(string TrackId, string SetVideoId)>? mappings, CancellationToken ct = default)
+    {
+        await using var connection = await _factory.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(playlist.YoutubeId))
+        {
+            // Preserve an existing binding, but do not claim a second local row for the same profile and remote.
+            await using var check = connection.CreateCommand();
+            check.Transaction = transaction;
+            check.CommandText = """
+                SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM Playlists WHERE Id = @id AND YoutubeId = @remote)
+                    AND EXISTS (SELECT 1 FROM Playlists WHERE Id <> @id AND YoutubeId = @remote
+                        AND (OwnerId = @owner OR (@isGuest = 1 AND OwnerId IN ('', 'guest'))));
+                """;
+            AddParameter(check, "@id", playlist.Id);
+            AddParameter(check, "@owner", playlist.OwnerId);
+            AddParameter(check, "@isGuest", IsGuest(playlist.OwnerId) ? 1 : 0);
+            AddParameter(check, "@remote", playlist.YoutubeId);
+            if (await check.ExecuteScalarAsync(ct).ConfigureAwait(false) != null)
+                throw new InvalidOperationException(LocalizationService.Instance["Sync_PlaylistAlreadyImported"]);
+        }
+        await UpsertCoreAsync(connection, transaction, playlist, ct).ConfigureAwait(false);
+
+        if (playlist.TrackIds.Count > 0)
+        {
+            await using var append = connection.CreateCommand();
+            append.Transaction = transaction;
+            append.CommandText = "SELECT COALESCE(MAX(Position), -1) + 1 FROM PlaylistTracks WHERE PlaylistId = @pId;";
+            AddParameter(append, "@pId", playlist.Id);
+            int next = Convert.ToInt32(await append.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture);
+            append.CommandText = """
+                INSERT INTO PlaylistTracks (PlaylistId, TrackId, Position) VALUES (@pId, @track, @pos)
+                ON CONFLICT(PlaylistId, TrackId) DO NOTHING;
+                """;
+            var track = append.Parameters.Add("@track", SqliteType.Text);
+            var position = append.Parameters.Add("@pos", SqliteType.Integer);
+            foreach (string id in playlist.TrackIds)
+            {
+                track.Value = id;
+                position.Value = next;
+                next += await append.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(playlist.YoutubeId) && mappings is { Count: > 0 })
+            await UpdateSetVideoIdsCoreAsync(connection, transaction, playlist.Id, mappings, ct).ConfigureAwait(false);
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -1084,43 +1140,40 @@ internal sealed class PlaylistRepository : IPlaylistRepository
         await using var connection = await _factory.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
 
-        try
+        await UpdateSetVideoIdsCoreAsync(connection, transaction, playlistId, mappings, ct).ConfigureAwait(false);
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+    }
+
+    private static async Task UpdateSetVideoIdsCoreAsync(SqliteConnection connection, SqliteTransaction transaction,
+        string playlistId, IReadOnlyList<(string TrackId, string SetVideoId)> mappings, CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.Transaction = transaction;
+        cmd.CommandText = """
+            UPDATE PlaylistTracks
+            SET SetVideoId = @setVideoId
+            WHERE PlaylistId = @pId AND TrackId = @tId;
+            """;
+
+        var pPlaylist = cmd.CreateParameter();
+        pPlaylist.ParameterName = "@pId";
+        pPlaylist.Value = playlistId;
+        cmd.Parameters.Add(pPlaylist);
+
+        var pTrack = cmd.CreateParameter();
+        pTrack.ParameterName = "@tId";
+        cmd.Parameters.Add(pTrack);
+
+        var pSetVideo = cmd.CreateParameter();
+        pSetVideo.ParameterName = "@setVideoId";
+        cmd.Parameters.Add(pSetVideo);
+
+        for (int i = 0; i < mappings.Count; i++)
         {
-            await using var cmd = connection.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = """
-                UPDATE PlaylistTracks
-                SET SetVideoId = @setVideoId
-                WHERE PlaylistId = @pId AND TrackId = @tId;
-                """;
-
-            var pPlaylist = cmd.CreateParameter();
-            pPlaylist.ParameterName = "@pId";
-            pPlaylist.Value = playlistId;
-            cmd.Parameters.Add(pPlaylist);
-
-            var pTrack = cmd.CreateParameter();
-            pTrack.ParameterName = "@tId";
-            cmd.Parameters.Add(pTrack);
-
-            var pSetVideo = cmd.CreateParameter();
-            pSetVideo.ParameterName = "@setVideoId";
-            cmd.Parameters.Add(pSetVideo);
-
-            for (int i = 0; i < mappings.Count; i++)
-            {
-                var (trackId, setVideoId) = mappings[i];
-                pTrack.Value = trackId;
-                pSetVideo.Value = setVideoId;
-                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            }
-
-            await transaction.CommitAsync(ct).ConfigureAwait(false);
-        }
-        catch
-        {
-            await transaction.RollbackAsync(ct).ConfigureAwait(false);
-            throw;
+            var (trackId, setVideoId) = mappings[i];
+            pTrack.Value = trackId;
+            pSetVideo.Value = setVideoId;
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
     }
 

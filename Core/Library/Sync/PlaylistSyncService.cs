@@ -4,6 +4,7 @@ using LMP.Core.Data;
 using LMP.Core.Data.Repositories;
 using LMP.Core.Youtube.Exceptions;
 using LMP.Core.Youtube.Music;
+using LMP.Core.Youtube.Playlists;
 using LMP.Core.Youtube.Utils;
 using LMP.Core.Youtube.Videos;
 
@@ -3809,11 +3810,12 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
     /// rate-limit/403 abort protection, and task notification reporting.
     /// </summary>
     public async Task<AccountPlaylistImportResult> ImportAccountPlaylistsAsync(
+        string ownerId,
         IReadOnlyList<AccountPlaylistImportItem> items,
         IReadOnlyDictionary<string, Playlist> existingByName,
         IReadOnlyDictionary<string, Playlist> existingByYtId,
         Func<string, CancellationToken, Task<List<string>>> getPlaylistTrackIdsAsync,
-        Func<Playlist, CancellationToken, Task> savePlaylistAsync,
+        Func<Playlist, IReadOnlyList<(string TrackId, string SetVideoId)>?, CancellationToken, Task> savePlaylistAsync,
         Func<CancellationToken, Task> syncLikedTracksAsync,
         Action<double>? onProgress = null,
         System.Windows.Input.ICommand? cancelCommand = null,
@@ -3882,13 +3884,11 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                             [item.Title],
                             0.1 + (0.75 * Volatile.Read(ref processed) / Math.Max(1, items.Count)));
 
-                        CancelPendingDeleteByYoutubeId(item.YoutubeId);
-
-                        Playlist? fullPlaylist;
+                        PlaylistImportResult? imported;
                         try
                         {
-                            fullPlaylist = await _youtube.ImportPlaylistAsync(
-                                item.YoutubeId, _auth.IsAuthenticated, linkedCt).ConfigureAwait(false);
+                            imported = await _youtube.ImportPlaylistAsync(item.YoutubeId, _auth.IsAuthenticated,
+                                includeEntryIds: item.Action != AccountPlaylistImportAction.Duplicate, linkedCt).ConfigureAwait(false);
                         }
                         catch (Exception ex) when (ex is BotDetectionException or HttpRequestException)
                         {
@@ -3900,12 +3900,13 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                             throw;
                         }
 
-                        if (fullPlaylist == null)
+                        if (imported == null)
                         {
                             Interlocked.Increment(ref processed);
                             return;
                         }
 
+                        var fullPlaylist = imported.Playlist;
                         await mergeLock.WaitAsync(linkedCt).ConfigureAwait(false);
                         try
                         {
@@ -3919,45 +3920,44 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
 
                             if (shouldMerge && existing != null)
                             {
+                                if (!string.Equals(existing.OwnerId, ownerId, StringComparison.Ordinal))
+                                    throw new InvalidOperationException(SL["Sync_PlaylistOwnerConflict"]);
                                 var existingTrackIds = await getPlaylistTrackIdsAsync(existing.Id, linkedCt).ConfigureAwait(false);
                                 var existingTrackSet = new HashSet<string>(existingTrackIds, StringComparer.Ordinal);
 
-                                bool tracksChanged = false;
-                                bool metadataChanged = ApplyMergedCloudMetadata(existing, fullPlaylist);
+                                existing.TrackIds = existingTrackIds;
+                                ApplyMergedCloudMetadata(existing, fullPlaylist);
 
                                 for (int tIdx = 0; tIdx < fullPlaylist.TrackIds.Count; tIdx++)
                                 {
                                     var trackId = fullPlaylist.TrackIds[tIdx];
                                     if (existingTrackSet.Add(trackId))
-                                    {
                                         existing.TrackIds.Add(trackId);
-                                        tracksChanged = true;
-                                    }
+                                }
 
-                                    if (_registry.TryGet(trackId) is { } tracked)
+                                var entryIds = string.Equals(existing.YoutubeId, item.YoutubeId, StringComparison.Ordinal)
+                                    ? imported.SetVideoIdMappings : null;
+                                await savePlaylistAsync(existing, entryIds, linkedCt).ConfigureAwait(false);
+                                CancelPendingDeleteByYoutubeId(item.YoutubeId, ownerId);
+                                if (string.Equals(ownerId, _auth.State.DisplayId, StringComparison.Ordinal))
+                                {
+                                    foreach (string trackId in fullPlaylist.TrackIds)
                                     {
+                                        if (_registry.TryGet(trackId) is not { } tracked) continue;
                                         tracked.AddPlaylistMembership(existing.Id);
                                         _registry.UpdatePinStatus(tracked);
                                     }
                                 }
 
-                                if (tracksChanged || metadataChanged)
-                                    await savePlaylistAsync(existing, linkedCt).ConfigureAwait(false);
-
                                 Interlocked.Increment(ref mergedCount);
                             }
                             else
                             {
-                                if (item.Action == AccountPlaylistImportAction.Duplicate && existing != null)
-                                    fullPlaylist.Name = $"{item.Title} ({SL["Sync_DuplicateName"]})";
-
-                                if (_auth.IsAuthenticated)
-                                {
-                                    fullPlaylist.SyncMode = PlaylistSyncMode.TwoWaySync;
-                                    fullPlaylist.YoutubeId = item.YoutubeId;
-                                }
-
-                                await savePlaylistAsync(fullPlaylist, linkedCt).ConfigureAwait(false);
+                                bool copy = item.Action == AccountPlaylistImportAction.Duplicate;
+                                var target = PrepareNewImport(fullPlaylist, ownerId,
+                                    copy ? $"{item.Title} ({SL["Sync_DuplicateName"]})" : null);
+                                await savePlaylistAsync(target, copy ? null : imported.SetVideoIdMappings, linkedCt).ConfigureAwait(false);
+                                if (!copy) CancelPendingDeleteByYoutubeId(item.YoutubeId, ownerId);
                                 Interlocked.Increment(ref importedCount);
                             }
                         }
@@ -4010,6 +4010,28 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                 severity: NotificationSeverity.Error);
             return new AccountPlaylistImportResult(importedCount, mergedCount);
         }
+    }
+
+    internal static Playlist PrepareNewImport(Playlist incoming, string ownerId, string? localCopyName)
+    {
+        if (localCopyName != null)
+        {
+            return new Playlist
+            {
+                Name = localCopyName,
+                OwnerId = ownerId,
+                Ownership = PlaylistOwnership.Mine,
+                SyncMode = PlaylistSyncMode.LocalOnly,
+                Description = incoming.Description,
+                ThumbnailUrl = incoming.ThumbnailUrl,
+                TrackIds = [.. incoming.TrackIds]
+            };
+        }
+
+        // A provider playlist ID is shared by all profiles; only YoutubeId is the remote identity.
+        incoming.Id = Guid.NewGuid().ToString();
+        incoming.OwnerId = ownerId;
+        return incoming;
     }
 
     private static bool ApplyMergedCloudMetadata(Playlist existing, Playlist incoming)

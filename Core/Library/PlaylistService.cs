@@ -409,6 +409,19 @@ public sealed class PlaylistService
         OnPlaylistChanged?.Invoke(playlist);
     }
 
+    /// <summary>Persists an import under its captured owner before publishing it to the current view.</summary>
+    internal async Task SaveImportedPlaylistAsync(Playlist playlist, IReadOnlyList<(string TrackId, string SetVideoId)>? entryIds, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        await _playlists.SaveImportedAsync(playlist, entryIds, ct).ConfigureAwait(false);
+        if (!string.Equals(playlist.OwnerId, CurrentOwnerId, StringComparison.Ordinal))
+            return;
+
+        lock (_indexLock)
+            _playlistTrackIndex[playlist.Id] = new HashSet<string>(playlist.TrackIds, StringComparer.Ordinal);
+        OnPlaylistChanged?.Invoke(playlist);
+    }
+
     public async Task AddOrUpdatePlaylistAsync(Playlist playlist, CancellationToken ct = default)
     {
         playlist.OwnerId = CurrentOwnerId;

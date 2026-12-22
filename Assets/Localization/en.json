@@ -810,6 +810,8 @@
   "Stream_Speed_Kb": "{0:F0} KB/s",
   "Stream_Speed_Mb": "{0:F1} MB/s",
 
+  "Sync_PlaylistAlreadyImported": "This playlist was imported in the meantime. Reopen import to merge it or create a local copy.",
+  "Sync_PlaylistOwnerConflict": "This playlist belongs to another local profile. Your playlists were not changed.",
   "Sync_Action_CreateNew": "Create New",
   "Sync_Action_Import": "Import",
   "Sync_Action_Merge": "Merge",

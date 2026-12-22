@@ -48,6 +48,9 @@ public interface IPlaylistRepository
     /// <param name="ct">Cancellation token for the asynchronous operation.</param>
     Task UpsertAsync(Playlist playlist, CancellationToken ct = default);
 
+    /// <summary>Atomically saves the owner-bound import, ordered membership and optional remote entry identifiers.</summary>
+    Task SaveImportedAsync(Playlist playlist, IReadOnlyList<(string TrackId, string SetVideoId)>? mappings, CancellationToken ct = default);
+
     /// <summary>
     /// Point-updates the cloud binding of a playlist without overwriting other columns.
     /// Does not resurrect a deleted row or overwrite concurrent name/description edits.

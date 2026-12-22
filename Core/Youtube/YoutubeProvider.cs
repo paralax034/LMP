@@ -1564,10 +1564,10 @@ public partial class YoutubeProvider : IDisposable
 
     /// <summary>
     /// Imports a playlist: loads metadata and all tracks in a single request,
-    /// saving SetVideoId mappings to the local DB to avoid redundant browse queries on deletion.
+    /// returning remote entry identifiers for persistence under the selected local playlist.
     /// </summary>
-    public async Task<Playlist?> ImportPlaylistAsync(
-        string playlistId, bool isAccountSync = false, CancellationToken ct = default)
+    public async Task<PlaylistImportResult?> ImportPlaylistAsync(
+        string playlistId, bool isAccountSync, bool includeEntryIds, CancellationToken ct = default)
     {
         try
         {
@@ -1594,6 +1594,7 @@ public partial class YoutubeProvider : IDisposable
             ResolveOwnershipAndVisibility(playlist, isAccountSync);
 
             var tracks = result.Tracks;
+            var entryIds = includeEntryIds ? result.SetVideoIdMappings : null;
             if (_libraryService != null)
             {
                 ct.ThrowIfCancellationRequested();
@@ -1601,13 +1602,9 @@ public partial class YoutubeProvider : IDisposable
                 for (int i = 0; i < tracks.Count; i++)
                     playlist.TrackIds.Add(tracks[i].Id);
 
-                // Save SetVideoId extracted directly during the initial browse import,
-                // and perform a repeat Sync request only if they were missing in the response.
-                if (result.SetVideoIdMappings is { Count: > 0 } directMappings)
-                {
-                    await _libraryService.UpdateSetVideoIdsAsync(playlist.Id, directMappings, ct).ConfigureAwait(false);
-                }
-                else if (isAccountSync && AuthService?.IsAuthenticated == true && !string.IsNullOrEmpty(playlist.YoutubeId))
+                // Entry identifiers are persisted only after the owner and destination are known.
+                if (includeEntryIds && entryIds is not { Count: > 0 } && isAccountSync &&
+                    AuthService?.IsAuthenticated == true && !string.IsNullOrEmpty(playlist.YoutubeId))
                 {
                     try
                     {
@@ -1622,13 +1619,12 @@ public partial class YoutubeProvider : IDisposable
                                     mappings.Add((YoutubeIdHelper.ToTrackId(r.VideoId), r.SetVideoId));
                             }
 
-                            if (mappings.Count > 0)
-                                await _libraryService.UpdateSetVideoIdsAsync(playlist.Id, mappings, ct).ConfigureAwait(false);
+                            entryIds = mappings;
                         }
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        Log.Warn($"[YouTube] Non-fatal: failed to cache setVideoIds during import of {playlistId}: {ex.Message}");
+                        Log.Warn($"[YouTube] Non-fatal: failed to read setVideoIds during import of {playlistId}: {ex.Message}");
                     }
                 }
             }
@@ -1640,7 +1636,7 @@ public partial class YoutubeProvider : IDisposable
 
             Log.Info($"[YouTube] ImportPlaylist '{playlistId}': {tracks.Count} tracks, " +
                      $"Ownership={playlist.Ownership}, Visibility={playlist.Visibility}");
-            return playlist;
+            return result with { SetVideoIdMappings = entryIds };
         }
         catch (BotDetectionException) { throw; }
         catch (HttpRequestException ex) when (ex.StatusCode is System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.TooManyRequests)

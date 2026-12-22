@@ -665,6 +665,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
     protected override void OnAccountChanged()
     {
         base.OnAccountChanged();
+        _syncCts?.Cancel();
         bool wasActive = IsContentReady;
         _isDataLoaded = false;
         _loadedOwnerId = string.Empty;
@@ -729,6 +730,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
         _syncCts?.Dispose();
         _syncCts = new CancellationTokenSource();
         var ct = _syncCts.Token;
+        string ownerId = _auth.State.DisplayId;
 
         SetIsSyncingOnUi(true);
         SyncProgress = 0.05;
@@ -779,7 +781,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
                 if (confirmSyncLikes)
                 {
                     backgroundStarted = true;
-                    _ = RunBackgroundPlaylistsImportAsync([], [], [], ct);
+                    _ = RunBackgroundPlaylistsImportAsync(ownerId, [], [], [], ct);
                 }
 
                 return;
@@ -805,6 +807,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
             }
 
             var decisions = await _dialog.ShowSyncSelectionAsync(playlistsToImport, localNames);
+            if (ct.IsCancellationRequested) return;
             if (decisions.Count == 0 || _isDisposed)
             {
                 return;
@@ -824,7 +827,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
             }
 
             backgroundStarted = true;
-            _ = RunBackgroundPlaylistsImportAsync(importItems, existingByName, existingByYtId, ct);
+            _ = RunBackgroundPlaylistsImportAsync(ownerId, importItems, existingByName, existingByYtId, ct);
         }
         catch (Exception ex)
         {
@@ -842,6 +845,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
     }
 
     private async Task RunBackgroundPlaylistsImportAsync(
+        string ownerId,
         IReadOnlyList<AccountPlaylistImportItem> items,
         Dictionary<string, Core.Models.Playlist> existingByName,
         Dictionary<string, Core.Models.Playlist> existingByYtId,
@@ -850,11 +854,11 @@ public sealed partial class LibraryViewModel : ViewModelBase
         try
         {
             await _playlistSync.ImportAccountPlaylistsAsync(
-                items,
+                ownerId, items,
                 existingByName,
                 existingByYtId,
                 getPlaylistTrackIdsAsync: _playlistService.GetPlaylistTrackIdsAsync,
-                savePlaylistAsync: _playlistService.AddOrUpdatePlaylistAsync,
+                savePlaylistAsync: _playlistService.SaveImportedPlaylistAsync,
                 syncLikedTracksAsync: _playlistService.SyncLikedTracksAsync,
                 onProgress: prog => Dispatcher.UIThread.Post(() =>
                 {
