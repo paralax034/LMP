@@ -46,4 +46,20 @@ public static class TrackCopyTests
         TestAssert.Equal(0, count);
         return Task.CompletedTask;
     }
+
+    [TestMethod(TestCategory.Unit, "Track copy falls back or skips invalid stored links", Group = TestGroups.System)]
+    public static Task TestInvalidStoredLinksAsync()
+    {
+        const string id = "kJQP7kiw5Fk";
+        const string valid = "http://example.test/track?q=two%20words#mark";
+        var fallback = new TrackInfo { Id = id, Url = "not-a-url" };
+        var local = new TrackInfo { Id = "local_123", Url = "file:///C:/library/song.mp3" };
+        var malformed = new TrackInfo { Id = "local_456", Url = "https://example.test/bad path" };
+        var stored = new TrackInfo { Id = id, Url = valid };
+
+        TestAssert.Equal($"https://www.youtube.com/watch?v={id}{Environment.NewLine}{valid}",
+            TrackCopyText.Format([fallback, local, malformed, stored], TrackCopyField.Link, out int count));
+        TestAssert.Equal(2, count);
+        return Task.CompletedTask;
+    }
 }

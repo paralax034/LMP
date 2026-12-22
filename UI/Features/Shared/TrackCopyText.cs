@@ -35,7 +35,8 @@ internal static class TrackCopyText
                     break;
                 case TrackCopyField.Link:
                     string url = track.Url.Trim().ReplaceLineEndings("\n");
-                    if (url.Length > 0 && !url.Contains('\n'))
+                    if (!url.Contains('\n') && Uri.TryCreate(url, UriKind.Absolute, out var saved)
+                        && saved.Scheme is "http" or "https" && saved.IsWellFormedOriginalString())
                     {
                         text.Append(url);
                     }
