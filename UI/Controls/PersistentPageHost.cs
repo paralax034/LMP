@@ -64,6 +64,7 @@ public sealed class PersistentPageHost : Panel
     private readonly Dictionary<object, Control> _pageCache = new(8);
     private readonly Queue<object> _prewarmQueue = new(8);
     private Control? _activeView;
+    internal Control? ActiveView => _activeView;
     private bool _prewarmScheduled;
     private bool _detached;
 

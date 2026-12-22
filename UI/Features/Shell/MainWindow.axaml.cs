@@ -1,6 +1,11 @@
 ﻿using System.Runtime.InteropServices;
+using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Markup.Xaml;
+using Avalonia.Input;
+using Avalonia.VisualTree;
+using LMP.UI.Controls;
+using LMP.UI.Features.Playlist;
+using LMP.UI.Features.Queue;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace LMP.UI.Features.Shell;
@@ -47,7 +52,7 @@ public partial class MainWindow : Window
 
     public MainWindow()
     {
-        InitializeComponent();
+        InitializeComponent(loadXaml: true);
 
         _rootGrid = this.FindControl<Grid>("RootGrid");
         if (_rootGrid != null)
@@ -68,9 +73,37 @@ public partial class MainWindow : Window
         });
     }
 
-    private void InitializeComponent()
+    protected override void OnKeyDown(KeyEventArgs e)
     {
-        AvaloniaXamlLoader.Load(this);
+        base.OnKeyDown(e);
+        if (e.Handled || e.Key != Key.F || e.KeyModifiers != KeyModifiers.Control ||
+            DataContext is not MainWindowViewModel vm || vm.IsNavigationLocked || vm.DialogHost.HasActiveDialog)
+            return;
+
+        var activeView = PageHost?.ActiveView;
+        if (activeView is not (PlaylistView or QueueView)) return;
+
+        var source = e.Source as Visual;
+        var focused = FocusManager?.GetFocusedElement() as Visual;
+        if (IsEditingOrMenu(source) || (!ReferenceEquals(source, focused) && IsEditingOrMenu(focused)))
+            return;
+
+        // Both liked and regular playlist headers instantiate the same DataTemplate; only focus a visible filter.
+        foreach (var visual in activeView.GetVisualDescendants())
+        {
+            if (visual is not FilterBar filter || !filter.TryFocusQuery()) continue;
+            e.Handled = true;
+            return;
+        }
+    }
+
+    private static bool IsEditingOrMenu(Visual? visual)
+    {
+        for (; visual != null; visual = visual.GetVisualParent())
+        {
+            if (visual is TextBox or MenuItem) return true;
+        }
+        return false;
     }
 
     #endregion

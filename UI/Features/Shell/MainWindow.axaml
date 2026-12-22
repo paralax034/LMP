@@ -222,7 +222,7 @@
         <!-- MAIN CONTENT -->
         <Border Grid.Row="1" Background="{DynamicResource BgPrimaryBrush}" ClipToBounds="True">
             <Panel>
-                <ctrl:PersistentPageHost CurrentPage="{Binding CurrentPage}"
+                <ctrl:PersistentPageHost x:Name="PageHost" CurrentPage="{Binding CurrentPage}"
                                          PrewarmPages="{Binding PrewarmedPages}" />
 
                 <!-- Nav Lock Overlay -->

@@ -88,6 +88,14 @@ public partial class FilterBar : UserControl
         InitializeComponent();
     }
 
+    internal bool TryFocusQuery()
+    {
+        if (!IsEffectivelyVisible || !IsEffectivelyEnabled || !QueryBox.Focus())
+            return false;
+        QueryBox.SelectAll();
+        return true;
+    }
+
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);

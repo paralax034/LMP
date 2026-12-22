@@ -5,7 +5,8 @@
     x:Name="Root"
     x:DataType="local:FilterBar">
 
-    <TextBox Text="{Binding FilterText, ElementName=Root, Mode=TwoWay}"
+    <TextBox x:Name="QueryBox" Text="{Binding FilterText, ElementName=Root, Mode=TwoWay}"
+        AutomationProperties.Name="{Binding Watermark, ElementName=Root}"
         PlaceholderText="{Binding Watermark, ElementName=Root}"
         Height="{Binding BarHeight, ElementName=Root}"
         CornerRadius="{Binding BarCornerRadius, ElementName=Root}"
