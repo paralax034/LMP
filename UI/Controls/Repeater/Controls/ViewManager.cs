@@ -319,37 +319,13 @@ namespace Avalonia.Controls
                         var newIndex = args.NewStartingIndex;
                         if (oldIndex == newIndex) break;
 
-                        EnsureFirstLastRealizedIndices();
-
+                        // Children also contains every pinned element: remap each container exactly once.
                         foreach (var element in _owner.Children)
                         {
                             var virtInfo = ItemsRepeater.GetVirtualizationInfo(element);
                             if (!virtInfo.IsRealized) continue;
 
                             var dataIndex = virtInfo.Index;
-                            if (dataIndex == oldIndex)
-                            {
-                                UpdateElementIndex(element, virtInfo, newIndex);
-                            }
-                            else if (oldIndex < newIndex && dataIndex > oldIndex && dataIndex <= newIndex)
-                            {
-                                UpdateElementIndex(element, virtInfo, dataIndex - 1);
-                            }
-                            else if (oldIndex > newIndex && dataIndex >= newIndex && dataIndex < oldIndex)
-                            {
-                                UpdateElementIndex(element, virtInfo, dataIndex + 1);
-                            }
-                        }
-
-                        for (var i = 0; i < _pinnedPool.Count; ++i)
-                        {
-                            var elementInfo = _pinnedPool[i];
-                            var virtInfo = elementInfo.VirtualizationInfo;
-                            if (!virtInfo.IsRealized) continue;
-
-                            var dataIndex = virtInfo.Index;
-                            var element = elementInfo.PinnedElement;
-
                             if (dataIndex == oldIndex)
                             {
                                 UpdateElementIndex(element, virtInfo, newIndex);

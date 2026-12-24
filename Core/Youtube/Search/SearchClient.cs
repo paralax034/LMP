@@ -7,6 +7,31 @@ public sealed class SearchClient(HttpClient http)
 {
     private readonly SearchController _controller = new(http);
 
+    internal static IReadOnlyList<MusicArtistResult> ReadMusicArtists(IReadOnlyList<ChannelData> channels,
+        HashSet<string> seen)
+    {
+        var artists = new List<MusicArtistResult>(channels.Count);
+        foreach (var channel in channels)
+        {
+            if (!channel.IsMusicArtist || string.IsNullOrWhiteSpace(channel.Title) ||
+                string.IsNullOrEmpty(channel.Id) || !channel.Id.StartsWith("UC", StringComparison.Ordinal) ||
+                Channels.ChannelId.TryParse(channel.Id) is not { } id || id.Value != channel.Id ||
+                !seen.Add(id.Value)) continue;
+            artists.Add(new(id.Value, channel.Title, channel.Subtitle, ThumbnailUtils.GetBestUrl(channel.Thumbnails)));
+        }
+        return artists;
+    }
+
+    /// <summary>Reads one music-song search page without following continuation tokens.</summary>
+    internal async Task<List<TrackInfo>> GetMusicSongPageAsync(string query, CancellationToken ct)
+    {
+        var response = await _controller.GetSearchResponseAsync(query, SearchFilter.MusicSong, null, ct)
+            .ConfigureAwait(false);
+        var items = new List<ISearchResult>(response.Videos.Count);
+        ProcessVideos(response.Videos, items, new HashSet<string>(StringComparer.Ordinal), isMusicContext: true);
+        return items.OfType<TrackInfo>().ToList();
+    }
+
     /// <summary>
     /// Returns batches of search results.
     /// </summary>
@@ -54,6 +79,9 @@ public sealed class SearchClient(HttpClient http)
                 ProcessPlaylists(searchResults.Playlists, batchItems, encounteredIds);
             }
 
+            if (searchFilter == SearchFilter.MusicArtist)
+                batchItems.AddRange(ReadMusicArtists(searchResults.Channels, encounteredIds));
+
             continuationToken = searchResults.ContinuationToken;
 
             if (batchItems.Count > 0)
@@ -66,7 +94,7 @@ public sealed class SearchClient(HttpClient http)
     /// Extracted into a separate method for better inlining.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void ProcessVideos(
+    internal static void ProcessVideos(
          IReadOnlyList<VideoData> videos,
          List<ISearchResult> batchItems,
          HashSet<string> encounteredIds,
@@ -90,6 +118,7 @@ public sealed class SearchClient(HttpClient http)
                 Title = videoData.Title ?? "",
                 Author = videoData.Author ?? LocalizationService.Instance["Track_UnknownAuthor"],
                 ChannelId = videoData.ChannelId,
+                ArtistEvidence = videoData.ArtistEvidence,
                 Duration = videoData.Duration ?? TimeSpan.Zero,
                 ThumbnailUrl = thumbUrl,
                 IsOfficialArtist = videoData.IsOfficialArtist,

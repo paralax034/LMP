@@ -95,7 +95,11 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
         PlayerControl = playerControl ?? AppEntry.Services.GetRequiredService<PlaybackController>();
         LibService = AppEntry.Services.GetRequiredService<LibraryService>();
 
-        _items = new VirtualTrackList(vmFactory, OnPlay);
+        _items = new VirtualTrackList(vmFactory, OnPlay)
+        {
+            StartRadioAction = tracks => _ = RequestRadioAsync(tracks)
+        };
+        _items.FilterMembershipChanged += NotifyFilterProperties;
 
         MoveItemCommand =
             new AsyncRelayCommand<(int oldIndex, int newIndex)>(tuple => MoveItemAsync(tuple.oldIndex, tuple.newIndex));
@@ -143,7 +147,11 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
     private void ApplyFilterCore(string query)
     {
         _items.ApplyFilter(query);
+        NotifyFilterProperties();
+    }
 
+    private void NotifyFilterProperties()
+    {
         OnPropertyChanged(nameof(FilteredCount));
         OnPropertyChanged(nameof(IsFilterEmpty));
         OnPropertyChanged(nameof(CanReorderItems));
@@ -346,6 +354,8 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
         SetCanFetchMore(false);
         NotifyCountProperties();
     }
+
+    protected Task RequestRadioAsync(IReadOnlyList<TrackInfo> tracks) => PlayerControl.StartRadioAsync(tracks);
 
     public List<TrackInfo> GetItemsSnapshot() => _items.GetMasterTracks();
 
@@ -629,6 +639,7 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
 
             AudioSourceFactory.OnFormatCached -= HandleFormatCached;
 
+            _items.FilterMembershipChanged -= NotifyFilterProperties;
             _items.Dispose();
         }
 

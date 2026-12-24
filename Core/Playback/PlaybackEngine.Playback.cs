@@ -41,6 +41,14 @@ public sealed partial class PlaybackEngine
                                 previousEndReason: pci.PreviousEndReason).ConfigureAwait(false);
                             break;
 
+                        case WaitingRadioAdvanceCommand advance:
+                            await HandleWaitingRadioAdvanceAsync(advance).ConfigureAwait(false);
+                            break;
+
+                        case CurrentRadioExclusionCommand exclude:
+                            await HandleCurrentRadioExclusionAsync(exclude).ConfigureAwait(false);
+                            break;
+
                         case NavigateCommand nav:
                             await HandleNavigateAsync(nav).ConfigureAwait(false);
                             break;
@@ -112,11 +120,13 @@ public sealed partial class PlaybackEngine
 
         lock (_queueLock)
         {
+            RemoveWaitingRadioAnchorBeforeSelectionLocked(cmd.Track.Id);
             int idx = FindTrackIndexById(_queue, cmd.Track.Id);
             if (idx >= 0)
             {
                 _currentIndex = idx;
-                _queue[idx] = cmd.Track;
+                // Canonical replacement is not an explicit queue promotion.
+                ReplaceRadioQueueOccurrence(_queue, idx, _radioTail, cmd.Track);
             }
             else
             {
@@ -149,53 +159,156 @@ public sealed partial class PlaybackEngine
             sourceId: resolvedSourceId).ConfigureAwait(false);
     }
 
+    internal static bool CanCommitRadioStart(long expectedEpoch, long actualEpoch, bool sessionCurrent, CancellationToken ct) =>
+        expectedEpoch == actualEpoch && sessionCurrent && !ct.IsCancellationRequested;
+
+    internal static bool CanAdmitRadioStart(RadioStartSnapshot expected, RadioStartSnapshot actual, CancellationToken ct) =>
+        CanCommitRadioStart(expected.Epoch, actual.Epoch, expected.Session == actual.Session, ct) &&
+        expected.ReplaceSequence == actual.ReplaceSequence && expected.PauseEpoch == actual.PauseEpoch &&
+        ReferenceEquals(expected.Station, actual.Station) && expected.TrackId == actual.TrackId;
+
     private async Task HandleStartQueueAsync(StartQueueCommand cmd)
     {
-        if (_session.IsStale(cmd.Session)) return;
-
-        Volatile.Write(ref _cacheRetryCount, 0);
-
         PlaySource resolvedSource = cmd.Source;
         string? resolvedSourceId = cmd.SourceId;
-
-        lock (_queueLock)
+        int session = cmd.Session;
+        int pauseEpoch = cmd.PauseEpoch;
+        bool committed = false;
+        try
         {
-            _queue.Clear();
-            _queue.AddRange(cmd.Tracks);
-            _currentIndex = FindTrackIndexById(_queue, cmd.StartTrack.Id);
-            if (_currentIndex == -1 && _queue.Count > 0) _currentIndex = 0;
-
-            _queueSource = TransitionOnStartQueue(
-                ref _queueSourceGeneration,
-                _queue,
-                cmd.PlaylistId,
-                cmd.PlaylistName,
-                analyticsSource: cmd.Source);
-
-            if (ShuffleEnabled && _queue.Count > 1)
+            if (cmd.RadioCommit is { } radioCommit)
             {
-                if (cmd.PreservePrefixCount > 0)
-                    ApplyShuffleTailInPlace(cmd.PreservePrefixCount);
-                else
-                    ApplyShuffleInPlace(preserveCurrentAtStart: true);
+                if (cmd.RadioAdmission is not { } expected) return;
+
+                // Admission serializes with ordinary transport dispatch and station/epoch changes.
+                // No existing session, queue, or play intent is invalidated before the claim succeeds.
+                lock (_playerDispatchLock)
+                {
+                    lock (_queueLock)
+                    {
+                        var actual = new RadioStartSnapshot(_radioEpoch, ReplaceSequence, _session.Current,
+                            Volatile.Read(ref _pauseEpoch), _station, CurrentTrack?.Id);
+                        if (_lifetimeCts.IsCancellationRequested || !CanAdmitRadioStart(expected, actual, cmd.RadioCancellation)) return;
+
+                        var automatic = new HashSet<TrackInfo>(_radioTail, ReferenceEqualityComparer.Instance);
+                        var candidates = cmd.Tracks as IReadOnlyList<TrackInfo> ?? cmd.Tracks.ToList();
+                        var incoming = ComposeRadio(_queue, _currentIndex, _queueSource, automatic,
+                            candidates, cmd.PreservePrefixCount);
+                        // Live manual changes can consume every candidate after the fetch.
+                        // Do not replace playback with an effectively empty station.
+                        if (automatic.Count == 0) return;
+
+                        // The timeout can fire while composing. Cancellation wins until the atomic admission.
+                        if (_lifetimeCts.IsCancellationRequested || cmd.RadioCancellation.IsCancellationRequested ||
+                            !radioCommit.TryBeginCommit()) return;
+                        if (_lifetimeCts.IsCancellationRequested || cmd.RadioCancellation.IsCancellationRequested) return;
+
+                        ResetSealedFailedTrack();
+                        Volatile.Write(ref _cacheRetryCount, 0);
+                        _playIntent = true;
+                        Interlocked.Increment(ref _queueReplaceSeq);
+                        session = BeginNewSession();
+                        pauseEpoch = Volatile.Read(ref _pauseEpoch);
+
+                        _radioRejected.Clear();
+                        _radioDiscovery.Clear();
+                        _radioExplicitRejected.Clear();
+                        _radioWaitingAfterExclusion = null;
+                        _radioPendingAdvance = null;
+                        _pendingWaitingRadioAdvance = null;
+                        _radioTail.Clear();
+                        _radioTail.UnionWith(automatic);
+                        _station = cmd.Station;
+                        CommitStartQueueLocked(cmd, incoming, ref resolvedSource, ref resolvedSourceId);
+                        SetRadioReserveLocked(candidates.Skip(cmd.PreservePrefixCount), append: false, cmd.Station);
+                        committed = true;
+                    }
+                }
+            }
+            else
+            {
+                // Ordinary starts retain the existing dispatch and commit path.
+                if (_session.IsStale(cmd.Session)) return;
+                Volatile.Write(ref _cacheRetryCount, 0);
+
+                lock (_queueLock)
+                {
+
+                    var incoming = cmd.Tracks;
+                    if (cmd.Source == PlaySource.Radio)
+                    {
+                        if (_lifetimeCts.IsCancellationRequested ||
+                            !CanCommitRadioStart(cmd.RadioEpoch, _radioEpoch, !_session.IsStale(cmd.Session), cmd.RadioCancellation)) return;
+                        _radioRejected.Clear();
+                        _radioDiscovery.Clear();
+                        _radioExplicitRejected.Clear();
+                        _radioWaitingAfterExclusion = null;
+                        _radioPendingAdvance = null;
+                        _pendingWaitingRadioAdvance = null;
+                        incoming = ComposeRadio(_queue, _currentIndex, _queueSource, _radioTail,
+                            cmd.Tracks as IReadOnlyList<TrackInfo> ?? cmd.Tracks.ToList(), cmd.PreservePrefixCount);
+                        _radioReserve.Clear();
+                        _station = cmd.Station;
+                    }
+                    CommitStartQueueLocked(cmd, incoming, ref resolvedSource, ref resolvedSourceId);
+                    committed = true;
+                }
             }
 
-            RecalculateQueuePurityLocked();
-            InvalidateQueueSnapshot();
-
-            if (resolvedSource == PlaySource.Unknown)
-                (resolvedSource, resolvedSourceId) =
-                    InferPlaySource(_queueSource, cmd.StartTrack.Id, wasInQueue: false);
+            RaiseOnUI(_raiseQueueChangedOnUIDelegate);
+        }
+        finally
+        {
+            cmd.RadioCommit?.Complete(committed);
         }
 
-        RaiseOnUI(_raiseQueueChangedOnUIDelegate);
         await PlayCurrentIndexAsync(
-            cmd.Session,
-            pauseEpoch: cmd.PauseEpoch,
+            session,
+            pauseEpoch: pauseEpoch,
             startReason: PlayStartReason.ManualClick,
             previousEndReason: PlayEndReason.UserSwitch,
             source: resolvedSource,
             sourceId: resolvedSourceId).ConfigureAwait(false);
+    }
+
+    private void CommitStartQueueLocked(StartQueueCommand cmd, IEnumerable<TrackInfo> incoming,
+        ref PlaySource resolvedSource, ref string? resolvedSourceId)
+    {
+        _queue.Clear();
+        _queue.AddRange(incoming);
+        _currentIndex = FindTrackIndexById(_queue, cmd.StartTrack.Id);
+        if (_currentIndex == -1 && _queue.Count > 0) _currentIndex = 0;
+
+        bool playlistOwnerCurrent = CanStartPlaylistQueue(_trackRegistry, cmd.PlaylistOwner);
+        // Dispatch already accepted and replaced the old session. If the bound owner
+        // was revoked before the actor ran, keep the accepted playback selection as
+        // a manual queue rather than creating a live source for the different owner.
+        _queueSource = TransitionOnStartQueue(
+            ref _queueSourceGeneration,
+            _queue,
+            cmd.PlaylistId,
+            cmd.PlaylistName,
+            analyticsSource: cmd.Source, playlistOwner: cmd.PlaylistOwner, ownerCurrent: playlistOwnerCurrent);
+        if (!playlistOwnerCurrent)
+        {
+            resolvedSource = PlaySource.Queue;
+            resolvedSourceId = null;
+        }
+
+        if (cmd.Source != PlaySource.Radio && ShuffleEnabled && _queue.Count > 1)
+        {
+            if (cmd.PreservePrefixCount > 0)
+                ApplyShuffleTailInPlace(cmd.PreservePrefixCount);
+            else
+                ApplyShuffleInPlace(preserveCurrentAtStart: true);
+        }
+
+        RecalculateQueuePurityLocked();
+        InvalidateQueueSnapshot();
+
+        if (resolvedSource == PlaySource.Unknown)
+            (resolvedSource, resolvedSourceId) =
+                InferPlaySource(_queueSource, cmd.StartTrack.Id, wasInQueue: false);
     }
 
     private async Task HandleReorderQueueAndPlayAsync(ReorderQueueAndPlayCommand cmd)
@@ -206,6 +319,15 @@ public sealed partial class PlaybackEngine
 
         lock (_queueLock)
         {
+            // Filtered starts are queue selections, not authority to restore a removed
+            // recommendation. The rejected paused anchor is removed just as in normal play.
+            if (cmd.RadioStationId is { } stationId)
+            {
+                if (!CanApplyRadioFilteredSelection(_station, stationId, cmd.RadioOwner, cmd.ReplaceSequence,
+                    ReplaceSequence, _queue, cmd.StartTrack.Id)) return;
+            }
+            else if (_station != null && FindTrackIndexById(_queue, cmd.StartTrack.Id) < 0) return;
+            RemoveWaitingRadioAnchorBeforeSelectionLocked(cmd.StartTrack.Id);
             if (_queue.Count == 0)
             {
                 _queue.Add(cmd.StartTrack);
@@ -227,6 +349,134 @@ public sealed partial class PlaybackEngine
         await PlayCurrentIndexAsync(cmd.Session, pauseEpoch: cmd.PauseEpoch).ConfigureAwait(false);
     }
 
+    private async Task HandleWaitingRadioAdvanceAsync(WaitingRadioAdvanceCommand cmd)
+    {
+        TrackInfo? successor = null;
+        int session = -1;
+        int pauseEpoch;
+        bool startPlaying;
+        try
+        {
+            lock (_playerDispatchLock)
+            {
+                lock (_queueLock)
+                {
+                    if (!ReferenceEquals(_pendingWaitingRadioAdvance, cmd) || _lifetimeCts.IsCancellationRequested ||
+                        cmd.Session != _session.Current || cmd.ReplaceSequence != ReplaceSequence ||
+                        !ReferenceEquals(_radioWaitingAfterExclusion, cmd.Waiting) ||
+                        !IsWaitingRadioExclusionLocked(cmd.Waiting)) return;
+                    var blocked = ScopedRadioExclusionIds(_radioExplicitRejected.Values, _station, cmd.Waiting.Owner)
+                        .ToHashSet(StringComparer.Ordinal);
+                    if (!TryMoveAfterCurrentRadioExclusion(_queue, ref _currentIndex, _radioTail, blocked,
+                        Volatile.Read(ref _sealedFailedTrackId))) return;
+
+                    _radioWaitingAfterExclusion = null;
+                    successor = _queue[_currentIndex];
+                    pauseEpoch = Volatile.Read(ref _pauseEpoch);
+                    startPlaying = cmd.StartPlaying && cmd.PauseEpoch == pauseEpoch;
+                    _playIntent = startPlaying;
+                    Interlocked.Increment(ref _radioEpoch);
+                    ResetSealedFailedTrack();
+                    session = BeginNewSession();
+                    _radioPendingAdvance = new(successor, session, ReplaceSequence);
+                    RecalculateQueuePurityLocked();
+                    InvalidateQueueSnapshot();
+                }
+            }
+
+            RaiseOnUI(_raiseQueueChangedOnUIDelegate);
+            await PlayCurrentIndexAsync(session, startPlaying: startPlaying, pauseEpoch: pauseEpoch,
+                startReason: PlayStartReason.AutoNext, previousEndReason: PlayEndReason.UserNext,
+                expectedTrack: successor, expectedReplaceSequence: cmd.ReplaceSequence).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _pendingWaitingRadioAdvance, null, cmd);
+            lock (_queueLock)
+                if (successor != null) CompletePendingRadioAdvanceLocked(successor, session);
+        }
+    }
+    private async Task HandleCurrentRadioExclusionAsync(CurrentRadioExclusionCommand cmd)
+    {
+        RadioCurrentExclusionResult result = default;
+        TrackInfo? successor = null;
+        int session = -1;
+        int pauseEpoch = -1;
+        bool startPlaying = false;
+        try
+        {
+            // Match the exact click after older actor commands have run. Neither a stale radio
+            // round nor an intervening transport can authorize skipping a different current row.
+            lock (_playerDispatchLock)
+            {
+                lock (_queueLock)
+                {
+                    var ticket = cmd.Ticket;
+                    if (!ReferenceEquals(_pendingCurrentRadioExclusion, ticket) ||
+                        _lifetimeCts.IsCancellationRequested || !cmd.IsOwnerCurrent() ||
+                        !CanExcludeRadioTrack(ticket, _station, ReplaceSequence, _queue, _currentIndex, CurrentTrack,
+                            _radioExplicitRejected, _radioTail, _session.Current)) return;
+                    int before = CountFutureAutomaticLocked();
+                    var item = new RadioExcludedTrack(ticket.Station.StationId, ticket.Track, ticket.TrackId,
+                        ticket.Owner, ++_radioExclusionSequence);
+                    _radioExplicitRejected.Add(ticket.TrackId, item);
+                    var blocked = ScopedRadioExclusionIds(_radioExplicitRejected.Values, _station, ticket.Owner)
+                        .ToHashSet(StringComparer.Ordinal);
+                    ReplaceExcludedFutureAutomatic(_queue, _currentIndex, _radioTail, ticket.TrackId, _radioReserve,
+                        _radioRejected, blocked);
+                    string? sealedId = Volatile.Read(ref _sealedFailedTrackId);
+                    if (FindRadioExclusionSuccessor(_queue, _currentIndex, _radioTail, blocked, sealedId) < 0 &&
+                        _radioReserve.Count > 0)
+                    {
+                        // Only admit an eligible spare if navigation otherwise has no successor.
+                        if (ApplyRadioTail(_queue, _currentIndex, _queueSource, _radioTail, _radioRejected,
+                            _radioReserve.Where(track => track.Id != sealedId).ToArray(), append: true, reset: false,
+                            blocked, limit: 1))
+                            SetRadioReserveLocked(_radioReserve, append: false, _station);
+                    }
+                    if (TryMoveAfterCurrentRadioExclusion(_queue, ref _currentIndex, _radioTail, blocked, sealedId))
+                    {
+                        _radioWaitingAfterExclusion = null;
+                        successor = _queue[_currentIndex];
+                        startPlaying = _playIntent;
+                        pauseEpoch = Volatile.Read(ref _pauseEpoch);
+                        Interlocked.Increment(ref _radioEpoch);
+                        ResetSealedFailedTrack();
+                        session = BeginNewSession();
+                        _radioPendingAdvance = new(successor, session, ReplaceSequence);
+                    }
+                    else
+                    {
+                        // Keep a paused anchor only to admit future radio suggestions. Play/Next
+                        // cannot resume or wrap this rejected occurrence while it waits.
+                        _radioWaitingAfterExclusion = item;
+                        _playIntent = false;
+                        Interlocked.Increment(ref _pauseEpoch);
+                        Interlocked.Increment(ref _radioEpoch);
+                    }
+                    result = new(true, Math.Max(RadioPageSize, before));
+                    RecalculateQueuePurityLocked();
+                    InvalidateQueueSnapshot();
+                }
+                if (successor == null) _player.Pause();
+            }
+
+            RaiseOnUI(_raiseQueueChangedOnUIDelegate);
+            if (successor != null)
+                await PlayCurrentIndexAsync(session, startPlaying: startPlaying, pauseEpoch: pauseEpoch,
+                    startReason: PlayStartReason.AutoNext, previousEndReason: PlayEndReason.UserNext,
+                    expectedTrack: successor, expectedReplaceSequence: cmd.Ticket.ReplaceSequence).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_queueLock)
+            {
+                if (ReferenceEquals(_pendingCurrentRadioExclusion, cmd.Ticket)) _pendingCurrentRadioExclusion = null;
+                if (successor != null) CompletePendingRadioAdvanceLocked(successor, session);
+            }
+            cmd.Completion.TrySetResult(result);
+        }
+    }
     private bool IsNavigateStale(NavigateCommand cmd)
     {
         if (cmd.ReplaceSeq != Volatile.Read(ref _queueReplaceSeq))
@@ -237,6 +487,10 @@ public sealed partial class PlaybackEngine
 
         return !cmd.UserInitiated && ((cmd.Session >= 0 && _session.IsStale(cmd.Session)) || !_playIntent);
     }
+
+    internal static bool ShouldKeepExhaustedRadioAnchor(bool forward, RadioSession? station,
+        IReadOnlyList<TrackInfo> queue, int currentIndex, TrackInfo? current) =>
+        forward && station?.Owner != null && IsRadioMemoryCurrent(station, queue, currentIndex, current);
 
     private async Task HandleNavigateAsync(NavigateCommand cmd)
     {
@@ -256,8 +510,25 @@ public sealed partial class PlaybackEngine
                 return;
             }
 
-            canMove = cmd.Forward ? TryMoveNext(cmd.UserInitiated) : TryMovePrevious();
-            queueMutated = _queueMutatedByNavigation;
+            // While a rejected anchor waits for future recommendations, stale Next/end commands
+            // cannot wrap/repeat it. A deliberate Previous selects a prior queue item and removes
+            // the rejected anchor rather than leaving it as a future automatic row.
+            if (_radioWaitingAfterExclusion is { } waiting && IsWaitingRadioExclusionLocked(waiting))
+            {
+                if (cmd.Forward || !cmd.UserInitiated || _currentIndex <= 0) return;
+                _radioTail.Remove(waiting.Track);
+                _queue.RemoveAt(_currentIndex--);
+                _radioWaitingAfterExclusion = null;
+                RecalculateQueuePurityLocked();
+                InvalidateQueueSnapshot();
+                canMove = true;
+                queueMutated = true;
+            }
+            else
+            {
+                canMove = cmd.Forward ? TryMoveNext(cmd.UserInitiated) : TryMovePrevious();
+                queueMutated = _queueMutatedByNavigation;
+            }
         }
 
         if (queueMutated) RaiseOnUI(_raiseQueueChangedOnUIDelegate);
@@ -305,7 +576,19 @@ public sealed partial class PlaybackEngine
         }
         else if (!cmd.UserInitiated)
         {
-            Stop();
+            lock (_playerDispatchLock)
+            {
+                if (IsNavigateStale(cmd)) return;
+                bool keepRadioAnchor;
+                lock (_queueLock)
+                    keepRadioAnchor = ShouldKeepExhaustedRadioAnchor(cmd.Forward, _station, _queue, _currentIndex, CurrentTrack);
+
+                // A failed/empty refill must not strand the station without a current anchor:
+                // the user can request More or Refresh, then deliberately advance the queue.
+                // Keep the stopped transport and source intact; ordinary exhaustion still clears.
+                if (keepRadioAnchor) StopCore(clearTrackAndSource: false, preserveQueueSequence: true);
+                else Stop();
+            }
         }
     }
 
@@ -331,13 +614,17 @@ public sealed partial class PlaybackEngine
         PlayStartReason startReason = PlayStartReason.ManualClick,
         PlayEndReason previousEndReason = PlayEndReason.UserSwitch,
         PlaySource source = PlaySource.Unknown,
-        string? sourceId = null)
+        string? sourceId = null,
+        TrackInfo? expectedTrack = null,
+        long? expectedReplaceSequence = null)
     {
         TrackInfo? track;
         lock (_queueLock)
         {
             if (_currentIndex < 0 || _currentIndex >= _queue.Count) return Task.CompletedTask;
             track = _queue[_currentIndex];
+            if ((expectedTrack != null && !ReferenceEquals(track, expectedTrack)) ||
+                (expectedReplaceSequence is { } sequence && sequence != ReplaceSequence)) return Task.CompletedTask;
             if (source == PlaySource.Unknown && _queueSource.AnalyticsSource != PlaySource.Unknown)
                 source = _queueSource.AnalyticsSource;
         }
@@ -403,6 +690,18 @@ public sealed partial class PlaybackEngine
             : PlaybackMedium.Network;
     }
 
+    // Queue entries can outlive an account change. A loaded canonical model owns the
+    // authoritative user/device settings; never hydrate those fields from a retained row.
+    internal static TrackInfo ResolvePlaybackTrackProjection(TrackRegistry registry, TrackInfo queued, TrackInfo? loaded)
+    {
+        var scope = registry.CaptureOwnerScope();
+        var canonical = loaded == null || loaded.HasForeignOwnerScope(scope)
+            ? registry.TryGet(queued.Id) : loaded;
+        if (canonical == null) return registry.RegisterOrUpdate(queued);
+        if (!ReferenceEquals(canonical, queued)) canonical.UpdateDescriptiveMetadata(queued);
+        return canonical;
+    }
+
     /// <summary>
     /// Main method for preparing and starting track playback with support for SeekPosition and lazy loading.
     /// </summary>
@@ -464,15 +763,7 @@ public sealed partial class PlaybackEngine
             if (_session.IsStaleOrCancelled(session, ct) || IsSealedFailedTrack(track.Id))
                 return;
 
-            if (canonical != null)
-            {
-                canonical.UpdateMetadata(track);
-                track = canonical;
-            }
-            else
-            {
-                track = _trackRegistry.RegisterOrUpdate(track);
-            }
+            track = ResolvePlaybackTrackProjection(_trackRegistry, track, canonical);
 
             if (bypassLocalDownload && (track.IsDownloaded || !string.IsNullOrEmpty(track.LocalPath)))
             {

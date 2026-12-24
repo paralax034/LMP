@@ -281,8 +281,16 @@ public sealed class PlaylistClient(HttpClient http)
     }
 
     /// <summary>
-    /// Converts a video page into a new <see cref="TrackInfo"/> list.
+    /// Reads one watch-panel page without importing a playlist.
     /// </summary>
+    internal async Task<List<TrackInfo>> GetRadioPageAsync(string id, CancellationToken ct)
+    {
+        if (!Videos.VideoId.IsValid(id)) return [];
+        var page = await _controller.GetPlaylistNextResponseAsync(
+            new PlaylistId("RD" + id), new Videos.VideoId(id), cancellationToken: ct).ConfigureAwait(false);
+        return CollectTracks(page.Videos, new HashSet<string>(StringComparer.Ordinal) { id });
+    }
+
     private static List<TrackInfo> CollectTracks(
         IReadOnlyList<PlaylistVideoData> videos,
         HashSet<string> encounteredIds,

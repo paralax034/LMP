@@ -1,4 +1,4 @@
-﻿using System.Collections;
+using System.Collections;
 using System.Collections.Specialized;
 using System.Windows.Input;
 using Avalonia;
@@ -71,6 +71,13 @@ public partial class TrackListControl : UserControl
     private IEnumerable? _subscribedItems;
     private bool _isAttachedToVisualTree;
     private bool _lastIsLoaderOrFooterVisible;
+    private MenuFlyout? _openTrackMenu;
+    private Control? _openTrackMenuOwner;
+    private TrackItemViewModel? _openTrackMenuVm;
+    private MenuItem? _openRadioFeedbackMenuItem;
+    private bool _radioMenuGesture;
+    private bool _radioMenuGestureEnding;
+    private long _radioMenuGestureGeneration;
 
     #endregion
 
@@ -173,6 +180,33 @@ public partial class TrackListControl : UserControl
     {
         get => GetValue(IsQueueContextProperty);
         set => SetValue(IsQueueContextProperty, value);
+    }
+
+    public static readonly StyledProperty<bool> ShowRadioFeedbackProperty =
+        AvaloniaProperty.Register<TrackListControl, bool>(nameof(ShowRadioFeedback));
+
+    public bool ShowRadioFeedback
+    {
+        get => GetValue(ShowRadioFeedbackProperty);
+        set => SetValue(ShowRadioFeedbackProperty, value);
+    }
+
+    public static readonly StyledProperty<RadioSession?> RadioFeedbackStationProperty =
+        AvaloniaProperty.Register<TrackListControl, RadioSession?>(nameof(RadioFeedbackStation));
+
+    public RadioSession? RadioFeedbackStation
+    {
+        get => GetValue(RadioFeedbackStationProperty);
+        set => SetValue(RadioFeedbackStationProperty, value);
+    }
+
+    public static readonly StyledProperty<long> RadioFeedbackRevisionProperty =
+        AvaloniaProperty.Register<TrackListControl, long>(nameof(RadioFeedbackRevision));
+
+    public long RadioFeedbackRevision
+    {
+        get => GetValue(RadioFeedbackRevisionProperty);
+        set => SetValue(RadioFeedbackRevisionProperty, value);
     }
 
     public static readonly DirectProperty<TrackListControl, bool> IsLoaderOrFooterVisibleProperty =
@@ -281,6 +315,7 @@ public partial class TrackListControl : UserControl
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         _isAttachedToVisualTree = false;
+        CloseSharedTrackMenu();
         LocalizationService.Instance.LanguageChanged -= _languageChangedHandler;
         base.OnDetachedFromVisualTree(e);
 
@@ -317,6 +352,7 @@ public partial class TrackListControl : UserControl
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
+        if (e.Handled || (e.Key is Key.Space or Key.Enter && e.Source is Visual visual && IsInteractiveChild(visual))) return;
 
         bool isCtrlOrMeta = e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Meta);
         bool isShift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
@@ -527,6 +563,7 @@ public partial class TrackListControl : UserControl
         }
         else if (change.Property == ItemsProperty)
         {
+            CloseSharedTrackMenu();
             var newItems = change.GetNewValue<IEnumerable?>();
             if (_isAttachedToVisualTree)
                 SubscribeItems(newItems);
@@ -540,6 +577,31 @@ public partial class TrackListControl : UserControl
                  change.Property == IsQueueContextProperty)
         {
             UpdateItemsContext();
+        }
+        else if (change.Property == ShowRadioFeedbackProperty || change.Property == RadioFeedbackStationProperty ||
+                 change.Property == RadioFeedbackRevisionProperty)
+        {
+            bool stationChanged = change.Property == RadioFeedbackStationProperty &&
+                !SameRadioStation(change.GetOldValue<RadioSession?>(), RadioFeedbackStation);
+            if (stationChanged || !ShowRadioFeedback)
+                CloseSharedTrackMenu();
+            else if (!_radioMenuGesture)
+                _openTrackMenuVm?.RefreshRadioMenuFeedback(RadioFeedbackStation);
+            if (_repeater != null)
+                foreach (var visual in _repeater.GetVisualChildren())
+                    if (visual is Control control && control.DataContext is TrackItemViewModel vm)
+                    {
+                        if (!ShowRadioFeedback || (!control.IsPointerOver && !control.IsKeyboardFocusWithin))
+                            vm.ClearRadioRowFeedback();
+                        else if (IsRadioFeedbackPressed(control))
+                        {
+                            // Preserve the old ticket only during an unchanged station's in-flight gesture.
+                            // A background response must not authorize the release against a different row.
+                            if (stationChanged) vm.ClearRadioRowFeedback();
+                        }
+                        else
+                            vm.RefreshRadioRowFeedback(RadioFeedbackStation);
+                    }
         }
         else if (change.Property == EnableSnapScrollProperty)
         {
@@ -599,12 +661,26 @@ public partial class TrackListControl : UserControl
 
     private void OnRepeaterElementPrepared(object? sender, ItemsRepeaterElementPreparedEventArgs e)
     {
+        if (e.Element.DataContext is TrackItemViewModel row)
+        {
+            row.ClearRadioRowFeedback();
+            // A reset may realize the same visible row after the station binding has already changed.
+            var control = e.Element;
+            if (ShowRadioFeedback &&
+                (control.IsPointerOver || control.IsKeyboardFocusWithin) && !IsRadioFeedbackPressed(control))
+                row.RefreshRadioRowFeedback(RadioFeedbackStation);
+        }
         if (Items is VirtualTrackList concreteList && e.Element.DataContext is TrackItemViewModel vm)
             concreteList.PinRealizedVm(vm);
     }
 
     private void OnRepeaterElementClearing(object? sender, ItemsRepeaterElementClearingEventArgs e)
     {
+        if (e.Element.DataContext is TrackItemViewModel row)
+        {
+            if (ReferenceEquals(row, _openTrackMenuVm)) CloseSharedTrackMenu();
+            row.ClearRadioRowFeedback();
+        }
         if (Items is VirtualTrackList concreteList && e.Element.DataContext is TrackItemViewModel vm)
             concreteList.UnpinRealizedVm(vm);
     }
@@ -894,6 +970,9 @@ public partial class TrackListControl : UserControl
 
     private async void OnItemPointerMoved(object? sender, PointerEventArgs e)
     {
+        if (ShowRadioFeedback && sender is Control control && control.DataContext is TrackItemViewModel row &&
+            !row.RadioRowFeedbackCaptured && !e.GetCurrentPoint(control).Properties.IsLeftButtonPressed &&
+            !IsRadioFeedbackPressed(control)) row.RefreshRadioRowFeedback(RadioFeedbackStation);
         if (!EnableReordering || _isDragging || _dragSourceIndex < 0 || _dragPressedArgs is null) return;
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
 
@@ -1374,6 +1453,14 @@ public partial class TrackListControl : UserControl
         }
     }
 
+    /// <summary>Rebases a one-time sticky header geometry change for the same visible track.</summary>
+    internal void JumpToVerticalOffset(double targetY)
+    {
+        var sv = EnsureScrollViewer();
+        if (sv != null)
+            ScrollVerticalTo(sv, Math.Clamp(targetY, 0, Math.Max(0, sv.Extent.Height - sv.Viewport.Height)), smooth: false);
+    }
+
     public void ResetScrollPosition()
     {
         var sv = EnsureScrollViewer();
@@ -1440,25 +1527,156 @@ public partial class TrackListControl : UserControl
 
     private void ShowSharedFlyout(Control target, bool showAtPointer)
     {
-        if (Resources.TryGetValue("SharedTrackMenuFlyout", out var res) && res is MenuFlyout f)
-            f.ShowAt(target, showAtPointer);
+        if (target.DataContext is not TrackItemViewModel vm || vm.IsDisposed ||
+            !Resources.TryGetValue("SharedTrackMenuFlyout", out var res) || res is not MenuFlyout flyout) return;
+        CloseSharedTrackMenu();
+        _openTrackMenu = flyout;
+        _openTrackMenuOwner = target;
+        _openTrackMenuVm = vm;
+        target.DataContextChanged += OnTrackMenuOwnerChanged;
+        vm.IsMenuOpen = true;
+        _ = vm.PreparePlaylistSubmenuAsync(feedbackScope: RadioFeedbackStation);
+        foreach (var item in flyout.Items)
+            if (item is MenuItem { Name: "RadioExcludeMenuItem" } feedback)
+            {
+                _openRadioFeedbackMenuItem = feedback;
+                feedback.AddHandler(PointerPressedEvent, OnRadioMenuPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
+                feedback.AddHandler(PointerReleasedEvent, OnRadioMenuPointerReleased, RoutingStrategies.Bubble, handledEventsToo: true);
+                feedback.AddHandler(KeyDownEvent, OnRadioMenuKeyDown, RoutingStrategies.Tunnel, handledEventsToo: true);
+                feedback.AddHandler(KeyUpEvent, OnRadioMenuKeyUp, RoutingStrategies.Bubble, handledEventsToo: true);
+                break;
+            }
+        flyout.ShowAt(target, showAtPointer);
+        if (!flyout.IsOpen) ReleaseSharedTrackMenu();
+    }
+
+    private static bool SameRadioStation(RadioSession? previous, RadioSession? current) =>
+        ReferenceEquals(previous, current) || (previous != null && current != null &&
+            previous.StationId == current.StationId && previous.Owner == current.Owner);
+
+    private void OnTrackMenuOwnerChanged(object? sender, EventArgs e)
+    {
+        if (ReferenceEquals(sender, _openTrackMenuOwner) &&
+            !ReferenceEquals(_openTrackMenuOwner?.DataContext, _openTrackMenuVm)) CloseSharedTrackMenu();
+    }
+
+    private void CloseSharedTrackMenu()
+    {
+        var flyout = _openTrackMenu;
+        ReleaseSharedTrackMenu();
+        if (flyout?.IsOpen == true) flyout.Hide();
+    }
+
+    private void ReleaseSharedTrackMenu()
+    {
+        var owner = _openTrackMenuOwner;
+        var vm = _openTrackMenuVm;
+        _openTrackMenu = null;
+        _openTrackMenuOwner = null;
+        _openTrackMenuVm = null;
+        _radioMenuGesture = false;
+        _radioMenuGestureEnding = false;
+        _radioMenuGestureGeneration++;
+        if (_openRadioFeedbackMenuItem is { } feedback)
+        {
+            feedback.RemoveHandler(PointerPressedEvent, OnRadioMenuPointerPressed);
+            feedback.RemoveHandler(PointerReleasedEvent, OnRadioMenuPointerReleased);
+            feedback.RemoveHandler(KeyDownEvent, OnRadioMenuKeyDown);
+            feedback.RemoveHandler(KeyUpEvent, OnRadioMenuKeyUp);
+            _openRadioFeedbackMenuItem = null;
+        }
+        owner?.DataContextChanged -= OnTrackMenuOwnerChanged;
+        if (vm != null)
+        {
+            vm.IsMenuOpen = false;
+            // Native menu commands may run at the end of the current input dispatch.
+            // Release frozen targets afterwards; a reopened VM keeps its new menu state.
+            Dispatcher.UIThread.Post(vm.ReleaseClosedMenuState, DispatcherPriority.Background);
+        }
+    }
+
+    private void BeginRadioMenuGesture(bool fromPointer = false)
+    {
+        // A new physical pointer press can recover a previous canceled release; keyboard autorepeat cannot.
+        if ((_radioMenuGesture && !_radioMenuGestureEnding && !fromPointer) ||
+            _openTrackMenuVm == null || !ReferenceEquals(_openTrackMenuOwner?.DataContext, _openTrackMenuVm)) return;
+        _openTrackMenuVm.RefreshRadioMenuFeedback(RadioFeedbackStation);
+        _radioMenuGestureGeneration++;
+        _radioMenuGesture = true;
+        _radioMenuGestureEnding = false;
+    }
+
+    private void EndRadioMenuGesture()
+    {
+        if (!_radioMenuGesture || _radioMenuGestureEnding) return;
+        // Refresh only after the native release/click consumes the frozen ticket. A queued completion
+        // must never unfreeze a newer gesture, including reopening the same menu on the same row.
+        var open = _openTrackMenuVm;
+        long generation = _radioMenuGestureGeneration;
+        _radioMenuGestureEnding = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (generation != _radioMenuGestureGeneration || !ReferenceEquals(open, _openTrackMenuVm)) return;
+            _radioMenuGesture = false;
+            _radioMenuGestureEnding = false;
+            open?.RefreshRadioMenuFeedback(RadioFeedbackStation);
+        }, DispatcherPriority.Background);
+    }
+
+    private void OnRadioMenuPointerPressed(object? sender, PointerPressedEventArgs e)
+    {
+        if (sender is Control control && e.GetCurrentPoint(control).Properties.IsLeftButtonPressed) BeginRadioMenuGesture(fromPointer: true);
+    }
+
+    private void OnRadioMenuPointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (e.InitialPressMouseButton == MouseButton.Left) EndRadioMenuGesture();
+    }
+
+    private void OnRadioMenuKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key is Key.Enter or Key.Space) BeginRadioMenuGesture();
+    }
+
+    private void OnRadioMenuKeyUp(object? sender, KeyEventArgs e)
+    {
+        if (e.Key is Key.Enter or Key.Space) EndRadioMenuGesture();
+    }
+
+    private static bool IsRadioFeedbackPressed(Control row)
+    {
+        if (row is Border { Child: Panel panel } && panel.Children.Count > 0 && panel.Children[0] is Grid grid)
+            foreach (var child in grid.Children)
+                if (child is Button button && button.Classes.Contains("radio-feedback-btn"))
+                    return button.IsPressed;
+        return false;
+    }
+
+    private void OnRadioFeedbackPointerEntered(object? sender, PointerEventArgs e)
+    {
+        if (ShowRadioFeedback && sender is Control control && control.DataContext is TrackItemViewModel vm &&
+            !e.GetCurrentPoint(control).Properties.IsLeftButtonPressed && !IsRadioFeedbackPressed(control))
+            vm.RefreshRadioRowFeedback(RadioFeedbackStation);
+    }
+
+    private void OnRadioFeedbackGotFocus(object? sender, RoutedEventArgs e)
+    {
+        if (ShowRadioFeedback && sender is Control control && control.DataContext is TrackItemViewModel vm &&
+            !IsRadioFeedbackPressed(control))
+            vm.RefreshRadioRowFeedback(RadioFeedbackStation);
     }
 
     private void OnMenuFlyoutOpened(object? sender, EventArgs e)
     {
-        if (sender is MenuFlyout { Target: Control t } && t.DataContext is TrackItemViewModel vm)
-        {
-            vm.IsMenuOpen = true;
-            _ = vm.PreparePlaylistSubmenuAsync();
-        }
+        if (sender is MenuFlyout flyout && (!ReferenceEquals(flyout, _openTrackMenu) ||
+            !ReferenceEquals(flyout.Target, _openTrackMenuOwner) ||
+            !ReferenceEquals(_openTrackMenuOwner?.DataContext, _openTrackMenuVm)))
+            flyout.Hide();
     }
 
     private void OnMenuFlyoutClosed(object? sender, EventArgs e)
     {
-        if (sender is MenuFlyout { Target: Control t } && t.DataContext is TrackItemViewModel vm)
-        {
-            vm.IsMenuOpen = false;
-        }
+        if (ReferenceEquals(sender, _openTrackMenu)) ReleaseSharedTrackMenu();
     }
 
     #endregion

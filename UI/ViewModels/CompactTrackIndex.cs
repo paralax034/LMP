@@ -29,6 +29,10 @@ public sealed class CompactTrackIndex
     private char[] _searchBuffer = [];
     private int _count;
     private int _searchBufferLength;
+    private bool _searchTextDirty;
+    private HashSet<string>? _duplicateIds;
+    private Dictionary<string, TrackInfo>? _searchProjections;
+    private object? _searchProjectionScope;
 
     private readonly Dictionary<string, int> _idToMasterIndex = new(StringComparer.Ordinal);
     private readonly Lock _lock = new();
@@ -66,44 +70,61 @@ public sealed class CompactTrackIndex
     /// <summary>
     /// Batch initializes the contiguous index array and the normalized search buffer.
     /// </summary>
-    public void Load(IEnumerable<TrackInfo> tracks, IReadOnlyList<string>? explicitOrder = null)
+    public void Load(IEnumerable<TrackInfo> tracks, IReadOnlyList<string>? explicitOrder = null) =>
+        Load(tracks, explicitOrder, null, null);
+
+    internal void Load(IEnumerable<TrackInfo> tracks, IReadOnlyList<string>? explicitOrder,
+        object? projectionScope, Func<string, TrackInfo?>? resolveProjection)
     {
         lock (_lock)
         {
+            int previousCount = _count;
             _count = 0;
             _searchBufferLength = 0;
+            _searchTextDirty = false;
+            _duplicateIds?.Clear();
+            _searchProjectionScope = projectionScope;
+            _searchProjections?.Clear();
             _idToMasterIndex.Clear();
 
-            var trackList = tracks as IList<TrackInfo> ?? tracks.ToList();
-            var lookup = new Dictionary<string, TrackInfo>(trackList.Count, StringComparer.Ordinal);
-
-            for (int i = 0; i < trackList.Count; i++)
+            try
             {
-                var t = trackList[i];
-                if (!string.IsNullOrEmpty(t.Id))
-                    lookup[t.Id] = t;
-            }
+                var trackList = tracks as IList<TrackInfo> ?? tracks.ToList();
+                int targetCount = explicitOrder?.Count ?? trackList.Count;
+                EnsureCapacity(targetCount);
 
-            int targetCount = explicitOrder?.Count ?? trackList.Count;
-            EnsureCapacity(targetCount);
-
-            if (explicitOrder != null)
-            {
-                for (int i = 0; i < explicitOrder.Count; i++)
+                if (explicitOrder != null)
                 {
-                    var id = explicitOrder[i];
-                    if (lookup.TryGetValue(id, out var track))
+                    var lookup = new Dictionary<string, TrackInfo>(trackList.Count, StringComparer.Ordinal);
+                    for (int i = 0; i < trackList.Count; i++)
                     {
-                        AppendTrackInternal(track);
+                        var t = trackList[i];
+                        if (!string.IsNullOrEmpty(t.Id))
+                            lookup[t.Id] = t;
+                    }
+
+                    for (int i = 0; i < explicitOrder.Count; i++)
+                    {
+                        var id = explicitOrder[i];
+                        if (lookup.TryGetValue(id, out var track))
+                        {
+                            AppendTrackInternal(track, resolveProjection?.Invoke(track.Id));
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < trackList.Count; i++)
+                    {
+                        AppendTrackInternal(trackList[i], resolveProjection?.Invoke(trackList[i].Id));
                     }
                 }
             }
-            else
+            finally
             {
-                for (int i = 0; i < trackList.Count; i++)
-                {
-                    AppendTrackInternal(trackList[i]);
-                }
+                // Keep capacity but release references no longer covered by the logical count.
+                if (previousCount > _count)
+                    Array.Clear(_entries, _count, previousCount - _count);
             }
         }
     }
@@ -111,12 +132,14 @@ public sealed class CompactTrackIndex
     /// <summary>
     /// Appends a track to the end of the contiguous buffer and mapping table.
     /// </summary>
-    public void Append(TrackInfo track)
+    public void Append(TrackInfo track) => Append(track, null);
+
+    internal void Append(TrackInfo track, TrackInfo? projection)
     {
         lock (_lock)
         {
             EnsureCapacity(_count + 1);
-            AppendTrackInternal(track);
+            AppendTrackInternal(track, projection);
         }
     }
 
@@ -144,6 +167,25 @@ public sealed class CompactTrackIndex
             _entries[lastIndex] = default;
             _count--;
 
+            // Duplicate IDs are uncommon. Repair only that ID's mapping and multiplicity.
+            if (_duplicateIds?.Contains(id) == true)
+            {
+                int survivingIndex = -1;
+                bool multiple = false;
+                for (int i = _count - 1; i >= 0; i--)
+                {
+                    if (!string.Equals(_entries[i].Track.Id, id, StringComparison.Ordinal)) continue;
+                    if (survivingIndex >= 0)
+                    {
+                        multiple = true;
+                        break;
+                    }
+                    survivingIndex = i;
+                }
+                if (survivingIndex >= 0) _idToMasterIndex[id] = survivingIndex;
+                if (!multiple) _duplicateIds.Remove(id);
+            }
+            if (!_idToMasterIndex.ContainsKey(id)) _searchProjections?.Remove(id);
             return true;
         }
     }
@@ -192,7 +234,81 @@ public sealed class CompactTrackIndex
             Array.Clear(_entries, 0, _count);
             _count = 0;
             _searchBufferLength = 0;
+            _searchTextDirty = false;
+            _duplicateIds?.Clear();
+            _searchProjections?.Clear();
+            _searchProjectionScope = null;
             _idToMasterIndex.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Rebinds only the search text projection, never the authoritative indexed track objects.
+    /// </summary>
+    internal void RebindSearchProjection(object projectionScope, Func<string, TrackInfo?> resolveProjection)
+    {
+        lock (_lock)
+        {
+            _searchProjectionScope = projectionScope;
+            _searchProjections?.Clear();
+            for (int i = 0; i < _count; i++)
+            {
+                var raw = _entries[i].Track;
+                RegisterSearchProjection(raw, resolveProjection(raw.Id));
+            }
+            _searchTextDirty = true;
+        }
+    }
+
+    /// <summary>
+    /// Invalidates exact indexed or validated current-owner metadata; unrelated copies cannot alter search text.
+    /// </summary>
+    internal bool InvalidateSearchText(TrackInfo track, object? projectionScope = null, bool isCurrentCanonical = false,
+        bool isPublication = false)
+    {
+        lock (_lock)
+        {
+            if (!ReferenceEquals(_searchProjectionScope, projectionScope) ||
+                !_idToMasterIndex.TryGetValue(track.Id, out int index)) return false;
+            if (isCurrentCanonical)
+            {
+                bool projectionChanged = RegisterSearchProjection(_entries[index].Track, track);
+                if (isPublication && !projectionChanged) return false;
+                _searchTextDirty = true;
+                return true;
+            }
+            if (_searchProjections?.TryGetValue(track.Id, out var projection) == true &&
+                !ReferenceEquals(projection, track)) return false;
+            if (ReferenceEquals(_entries[index].Track, track))
+            {
+                _searchTextDirty = true;
+                return true;
+            }
+
+            // Duplicate IDs can appear in an ordinary queue. Retain all rows and invalidate by reference.
+            if (_duplicateIds?.Contains(track.Id) == true)
+            {
+                for (int i = 0; i < _count; i++)
+                {
+                    if (!ReferenceEquals(_entries[i].Track, track)) continue;
+                    _searchTextDirty = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Rebuilds the existing search buffer at most once per metadata batch, reporting only membership changes.
+    /// </summary>
+    internal bool RefreshSearchMatches(string query, ref int[] destinationIndices, ref int count)
+    {
+        lock (_lock)
+        {
+            if (!_searchTextDirty || string.IsNullOrWhiteSpace(query)) return false;
+            count = FilterCore(query, ref destinationIndices, count, out bool changed);
+            return changed;
         }
     }
 
@@ -204,49 +320,98 @@ public sealed class CompactTrackIndex
     {
         lock (_lock)
         {
-            if (destinationIndices.Length < _count)
-            {
-                destinationIndices = new int[Math.Max(_count, destinationIndices.Length * 2)];
-            }
-
-            if (string.IsNullOrWhiteSpace(query))
-            {
-                for (int i = 0; i < _count; i++)
-                {
-                    destinationIndices[i] = i;
-                }
-                return _count;
-            }
-
-            ReadOnlySpan<char> querySpan = query.AsSpan().Trim();
-            Span<char> queryLower = querySpan.Length <= 256
-                ? stackalloc char[querySpan.Length]
-                : new char[querySpan.Length];
-
-            querySpan.ToLowerInvariant(queryLower);
-
-            int matchCount = 0;
-            ReadOnlySpan<char> globalBuffer = _searchBuffer.AsSpan(0, _searchBufferLength);
-
-            for (int i = 0; i < _count; i++)
-            {
-                ref readonly var entry = ref _entries[i];
-                ReadOnlySpan<char> trackText = globalBuffer.Slice(entry.TextOffset, entry.TextLength);
-
-                if (trackText.Contains(queryLower, StringComparison.Ordinal))
-                {
-                    destinationIndices[matchCount++] = i;
-                }
-            }
-
-            return matchCount;
+            return FilterCore(query, ref destinationIndices, -1, out _);
         }
     }
 
-    private void AppendTrackInternal(TrackInfo track)
+    private int FilterCore(string query, ref int[] destinationIndices, int previousCount, out bool changed)
     {
-        string title = track.Title ?? string.Empty;
-        string author = track.Author ?? string.Empty;
+        changed = false;
+        if (destinationIndices.Length < _count)
+        {
+            destinationIndices = new int[Math.Max(_count, destinationIndices.Length * 2)];
+            changed = true;
+        }
+
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                destinationIndices[i] = i;
+            }
+            return _count;
+        }
+
+        if (_searchTextDirty)
+        {
+            _searchBufferLength = 0;
+            for (int i = 0; i < _count; i++)
+                _entries[i] = WriteSearchText(_entries[i].Track);
+            _searchTextDirty = false;
+        }
+
+        ReadOnlySpan<char> querySpan = query.AsSpan().Trim();
+        Span<char> queryLower = querySpan.Length <= 256
+            ? stackalloc char[querySpan.Length]
+            : new char[querySpan.Length];
+
+        querySpan.ToLowerInvariant(queryLower);
+
+        int matchCount = 0;
+        ReadOnlySpan<char> globalBuffer = _searchBuffer.AsSpan(0, _searchBufferLength);
+
+        for (int i = 0; i < _count; i++)
+        {
+            ref readonly var entry = ref _entries[i];
+            ReadOnlySpan<char> trackText = globalBuffer.Slice(entry.TextOffset, entry.TextLength);
+
+            if (trackText.Contains(queryLower, StringComparison.Ordinal))
+            {
+                if (matchCount >= previousCount || destinationIndices[matchCount] != i)
+                    changed = true;
+                destinationIndices[matchCount++] = i;
+            }
+        }
+
+        changed |= previousCount != matchCount;
+        return matchCount;
+    }
+
+    private bool RegisterSearchProjection(TrackInfo raw, TrackInfo? projection)
+    {
+        if (projection == null) return false;
+        if (_searchProjections?.TryGetValue(raw.Id, out var previous) == true)
+        {
+            if (ReferenceEquals(previous, projection)) return false;
+            if (ReferenceEquals(raw, projection) && _duplicateIds?.Contains(raw.Id) != true)
+                _searchProjections.Remove(raw.Id);
+            else
+                _searchProjections[raw.Id] = projection;
+            return true;
+        }
+        if (ReferenceEquals(raw, projection)) return false;
+        (_searchProjections ??= new(StringComparer.Ordinal))[raw.Id] = projection;
+        return true;
+    }
+
+    private void AppendTrackInternal(TrackInfo track, TrackInfo? projection)
+    {
+        if (RegisterSearchProjection(track, projection) && _idToMasterIndex.ContainsKey(track.Id))
+            _searchTextDirty = true;
+        _entries[_count] = WriteSearchText(track);
+        if (!_idToMasterIndex.TryAdd(track.Id, _count))
+        {
+            _idToMasterIndex[track.Id] = _count;
+            (_duplicateIds ??= new(StringComparer.Ordinal)).Add(track.Id);
+        }
+        _count++;
+    }
+
+    private CompactEntry WriteSearchText(TrackInfo track)
+    {
+        var metadata = _searchProjections?.TryGetValue(track.Id, out var projection) == true ? projection : track;
+        string title = metadata.Title ?? string.Empty;
+        string author = metadata.Author ?? string.Empty;
         int textLen = title.Length + author.Length + 1;
 
         EnsureBufferCapacity(_searchBufferLength + textLen);
@@ -260,9 +425,7 @@ public sealed class CompactTrackIndex
 
         _searchBufferLength += textLen;
 
-        _entries[_count] = new CompactEntry(track, textOffset, (ushort)Math.Min(ushort.MaxValue, textLen));
-        _idToMasterIndex[track.Id] = _count;
-        _count++;
+        return new CompactEntry(track, textOffset, (ushort)Math.Min(ushort.MaxValue, textLen));
     }
 
     private void EnsureCapacity(int needed)

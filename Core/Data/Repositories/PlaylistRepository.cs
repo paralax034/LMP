@@ -14,6 +14,18 @@ internal sealed class PlaylistRepository : IPlaylistRepository
 {
     private readonly ISqliteConnectionFactory _factory;
 
+    private const string OwnedTrackRows =
+        "FROM PlaylistTracks pt JOIN Playlists p ON p.Id = pt.PlaylistId " +
+        "WHERE pt.PlaylistId = @playlistId AND p.OwnerId IN (@owner, @alias)";
+
+    private static void BindTrackOwner(DbCommand cmd, string playlistId, string? ownerId)
+    {
+        ArgumentNullException.ThrowIfNull(ownerId);
+        AddParameter(cmd, "@playlistId", playlistId);
+        AddParameter(cmd, "@owner", IsGuest(ownerId) ? "guest" : ownerId);
+        AddParameter(cmd, "@alias", IsGuest(ownerId) ? string.Empty : ownerId);
+    }
+
     private const string PlaylistColumnsSelect = """
         p.Id, p.Name, p.YoutubeId, p.Author, p.ThumbnailUrl, p.CustomColor,
         p.ComputedColor, p.Description, p.OwnerId, p.OwnerChannelId, p.Ownership,
@@ -69,14 +81,8 @@ internal sealed class PlaylistRepository : IPlaylistRepository
         var tracks = new List<string>();
         await using (var cmdTracks = connection.CreateCommand())
         {
-            cmdTracks.CommandText = """
-                SELECT TrackId
-                FROM PlaylistTracks
-                WHERE PlaylistId = @playlistId
-                ORDER BY Position;
-                """;
-
-            AddParameter(cmdTracks, "@playlistId", id);
+            cmdTracks.CommandText = "SELECT pt.TrackId " + OwnedTrackRows + " ORDER BY pt.Position;";
+            BindTrackOwner(cmdTracks, id, ownerId);
 
             await using var readerTracks = await cmdTracks.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await readerTracks.ReadAsync(ct).ConfigureAwait(false))
@@ -190,14 +196,8 @@ internal sealed class PlaylistRepository : IPlaylistRepository
         var result = new List<string>();
 
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            SELECT TrackId
-            FROM PlaylistTracks
-            WHERE PlaylistId = @playlistId
-            ORDER BY Position;
-            """;
-
-        AddParameter(cmd, "@playlistId", playlistId);
+        cmd.CommandText = "SELECT pt.TrackId " + OwnedTrackRows + " ORDER BY pt.Position;";
+        BindTrackOwner(cmd, playlistId, ownerId);
 
         await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
@@ -217,15 +217,8 @@ internal sealed class PlaylistRepository : IPlaylistRepository
         var result = new List<string>(limit);
 
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = """
-            SELECT TrackId
-            FROM PlaylistTracks
-            WHERE PlaylistId = @playlistId
-            ORDER BY Position
-            LIMIT @limit OFFSET @offset;
-            """;
-
-        AddParameter(cmd, "@playlistId", playlistId);
+        cmd.CommandText = "SELECT pt.TrackId " + OwnedTrackRows + " ORDER BY pt.Position LIMIT @limit OFFSET @offset;";
+        BindTrackOwner(cmd, playlistId, ownerId);
         AddParameter(cmd, "@limit", limit);
         AddParameter(cmd, "@offset", offset);
 
@@ -244,8 +237,8 @@ internal sealed class PlaylistRepository : IPlaylistRepository
         await using var connection = await _factory.OpenConnectionAsync(ct).ConfigureAwait(false);
 
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM PlaylistTracks WHERE PlaylistId = @playlistId;";
-        AddParameter(cmd, "@playlistId", playlistId);
+        cmd.CommandText = "SELECT COUNT(*) " + OwnedTrackRows + ";";
+        BindTrackOwner(cmd, playlistId, ownerId);
 
         var scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
         return Convert.ToInt32(scalar);

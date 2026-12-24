@@ -18,6 +18,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
     private readonly CompactTrackIndex _index = new();
     private readonly TrackViewModelFactory _vmFactory;
     private readonly Action<TrackInfo>? _onPlay;
+    private TrackRegistry.OwnerScope _ownerProjection;
     private readonly List<int> _evictionBuffer = new(MaxActiveVms);
 
     private int[] _filteredIndices = [];
@@ -33,10 +34,12 @@ public sealed class VirtualTrackList : IVirtualTrackList
     private bool _currentIsPlaying;
     private bool _suppressSelectionCallback;
 
-    private bool _isDisposed;
+    private volatile bool _isDisposed;
+    private int _searchRefreshQueued;
 
     public event NotifyCollectionChangedEventHandler? CollectionChanged;
     public event Action? SelectionChanged;
+    internal event Action? FilterMembershipChanged;
 
     public int TotalCount => _index.Count;
     public int FilteredCount => _filteredCount;
@@ -53,7 +56,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
     public bool IsQueueContext { get; set; }
     public string? SourceContextId { get; set; }
     public Action<IReadOnlyList<TrackInfo>>? RemoveFromPlaylistAction { get; set; }
-    public Action<TrackInfo>? StartRadioAction { get; set; }
+    public Action<IReadOnlyList<TrackInfo>>? StartRadioAction { get; set; }
     internal bool DispatchCollectionChangedSynchronously { get; set; }
 
     public VirtualTrackList(TrackViewModelFactory vmFactory, Action<TrackInfo>? onPlay = null)
@@ -61,6 +64,9 @@ public sealed class VirtualTrackList : IVirtualTrackList
         ArgumentNullException.ThrowIfNull(vmFactory);
         _vmFactory = vmFactory;
         _onPlay = onPlay;
+        _ownerProjection = vmFactory.CaptureOwnerProjection();
+        _vmFactory.OwnerProjectionChanged += HandleOwnerProjectionChanged;
+        TrackInfo.SearchTextChanged += HandleSearchTextChanged;
     }
 
     /// <summary>
@@ -146,8 +152,10 @@ public sealed class VirtualTrackList : IVirtualTrackList
         bool preserveSelection, string? filterQuery)
     {
         ClearActiveViewModels();
+        var scope = _vmFactory.CaptureOwnerProjection();
+        Volatile.Write(ref _ownerProjection, scope);
 
-        _index.Load(tracks, explicitOrder);
+        _index.Load(tracks, explicitOrder, scope, id => _vmFactory.TryGetSearchProjection(id, scope));
 
         if (!preserveSelection)
         {
@@ -170,17 +178,24 @@ public sealed class VirtualTrackList : IVirtualTrackList
     {
         foreach (var track in newTracks)
         {
-            _index.Append(track);
+            _index.Append(track, _vmFactory.TryGetSearchProjection(track.Id, _ownerProjection));
         }
 
         RebuildFilteredIndices(_currentFilterQuery);
+        bool selectionPruned = PruneHiddenSelections();
+        PruneUnfilteredViewModels();
         RaiseReset();
+        if (selectionPruned)
+            NotifySelectionChanged();
     }
     public void ApplyFilter(string query)
     {
         string normalized = query ?? string.Empty;
         if (string.Equals(_currentFilterQuery, normalized, StringComparison.Ordinal))
+        {
+            RefreshSearchMetadata();
             return;
+        }
 
         _currentFilterQuery = normalized;
         RebuildFilteredIndices(_currentFilterQuery);
@@ -189,6 +204,34 @@ public sealed class VirtualTrackList : IVirtualTrackList
         RaiseReset();
         if (selectionPruned)
             NotifySelectionChanged();
+    }
+
+    private void HandleSearchTextChanged(TrackInfo track, bool isPublication)
+    {
+        if (_isDisposed) return;
+        var scope = Volatile.Read(ref _ownerProjection);
+        if (!_vmFactory.IsOwnerProjectionCurrent(scope)) return;
+        bool isCanonical = ReferenceEquals(_vmFactory.TryGetSearchProjection(track.Id, scope), track);
+        if (isPublication && !isCanonical) return;
+        if (!_index.InvalidateSearchText(track, scope, isCanonical, isPublication) ||
+            string.IsNullOrWhiteSpace(Volatile.Read(ref _currentFilterQuery))) return;
+        // Registry metadata may arrive off-thread and in batches. Never mutate the UI list here.
+        if (Interlocked.Exchange(ref _searchRefreshQueued, 1) == 0)
+            Dispatcher.UIThread.Post(RefreshSearchMetadata, DispatcherPriority.Background);
+    }
+
+    private void RefreshSearchMetadata()
+    {
+        Interlocked.Exchange(ref _searchRefreshQueued, 0);
+        if (_isDisposed || !_vmFactory.IsOwnerProjectionCurrent(_ownerProjection) ||
+            !_index.RefreshSearchMatches(_currentFilterQuery, ref _filteredIndices, ref _filteredCount)) return;
+
+        bool selectionPruned = PruneHiddenSelections();
+        PruneUnfilteredViewModels();
+        RaiseReset();
+        if (selectionPruned)
+            NotifySelectionChanged();
+        FilterMembershipChanged?.Invoke();
     }
 
     private bool PruneHiddenSelections()
@@ -534,7 +577,8 @@ public sealed class VirtualTrackList : IVirtualTrackList
             return 0;
         }
 
-        _index.Load(surviving, explicitOrder: null);
+        var scope = _ownerProjection;
+        _index.Load(surviving, explicitOrder: null, scope, id => _vmFactory.TryGetSearchProjection(id, scope));
 
         _activeVms.Clear();
         for (int i = 0; i < remap.Count; i++)
@@ -545,7 +589,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
         remap.Clear();
 
         RebuildFilteredIndices(_currentFilterQuery);
-        PruneHiddenSelections();
+        selectionChanged |= PruneHiddenSelections();
         PruneUnfilteredViewModels();
         RaiseReset();
 
@@ -915,6 +959,24 @@ public sealed class VirtualTrackList : IVirtualTrackList
         }
     }
 
+    private void HandleOwnerProjectionChanged() => RefreshOwnerProjection();
+
+    internal bool RefreshOwnerProjection()
+    {
+        if (_isDisposed || _vmFactory.IsOwnerProjectionCurrent(_ownerProjection)) return false;
+        // Keep the authoritative track references, but resolve display/search metadata
+        // and realized rows in the new owner scope.
+        var scope = _vmFactory.CaptureOwnerProjection();
+        Volatile.Write(ref _ownerProjection, scope);
+        _index.RebindSearchProjection(scope, id => _vmFactory.TryGetSearchProjection(id, scope));
+        ClearActiveViewModels();
+        bool membershipChanged = _index.RefreshSearchMatches(_currentFilterQuery, ref _filteredIndices, ref _filteredCount);
+        bool selectionPruned = membershipChanged && PruneHiddenSelections();
+        RaiseReset();
+        if (selectionPruned) NotifySelectionChanged();
+        if (membershipChanged) FilterMembershipChanged?.Invoke();
+        return true;
+    }
     private void UnsubscribeActiveViewModels()
     {
         foreach (var vm in _activeVms.Values)
@@ -958,6 +1020,8 @@ public sealed class VirtualTrackList : IVirtualTrackList
     {
         if (_isDisposed) return;
         _isDisposed = true;
+        TrackInfo.SearchTextChanged -= HandleSearchTextChanged;
+        _vmFactory.OwnerProjectionChanged -= HandleOwnerProjectionChanged;
 
         ClearActiveViewModels();
         _remapBuffer?.Clear();
@@ -972,5 +1036,6 @@ public sealed class VirtualTrackList : IVirtualTrackList
         StartRadioAction = null;
         CollectionChanged = null;
         SelectionChanged = null;
+        FilterMembershipChanged = null;
     }
 }

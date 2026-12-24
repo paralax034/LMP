@@ -8,6 +8,16 @@
              x:DataType="ctrl:TrackListControl"
              Focusable="True">
 
+    <UserControl.Styles>
+        <Style Selector="Button.radio-feedback-btn:focus">
+            <Setter Property="Opacity" Value="1" />
+            <Setter Property="IsHitTestVisible" Value="True" />
+        </Style>
+        <Style Selector="Border.track-row:pointerover Button.radio-feedback-btn:disabled">
+            <Setter Property="Opacity" Value="0.35" />
+        </Style>
+    </UserControl.Styles>
+
     <UserControl.Resources>
         <MenuFlyout x:Key="SharedTrackMenuFlyout"
                     x:DataType="svm:TrackItemViewModel"
@@ -61,10 +71,56 @@
             </MenuItem>
 
             <Separator Classes="menu-separator" />
-            <MenuItem Header="{Binding L[Track_StartRadio]}" Command="{Binding StartRadioCommand}">
+            <MenuItem IsVisible="{Binding !RadioActive}" Header="{Binding L[Track_StartRadio]}" Command="{Binding StartRadioCommand}">
                 <MenuItem.Icon>
                     <PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" />
                 </MenuItem.Icon>
+            </MenuItem>
+            <MenuItem Header="{Binding L[Radio_Label]}" IsVisible="{Binding RadioActive}">
+                <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" /></MenuItem.Icon>
+                <MenuItem Header="{Binding L[Radio_AddSource]}" Command="{Binding AddRadioSourcesCommand}" IsVisible="{Binding !SelectedSources}">
+                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistPlus}" Width="16" Height="16" /></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem IsEnabled="{Binding CanRemoveRadioSources}" Header="{Binding L[Radio_RemoveSource]}" Command="{Binding RemoveRadioSourcesCommand}" IsVisible="{Binding SelectedSources}"
+                          ToolTip.Tip="{Binding RadioRemoveSourceHint}" ToolTip.ShowOnDisabled="True">
+                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistRemove}" Width="16" Height="16" /></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="{Binding L[Radio_New]}" Command="{Binding StartRadioCommand}">
+                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" /></MenuItem.Icon>
+                </MenuItem>
+            </MenuItem>
+            <MenuItem Header="{Binding VerifiedArtistLabel}" IsVisible="{Binding HasVerifiedArtist}">
+                <MenuItem.Icon><PathIcon Data="{StaticResource Icon.Account}" Width="16" Height="16" /></MenuItem.Icon>
+                <MenuItem Header="{Binding L[Radio_StartArtist]}" Command="{Binding StartVerifiedArtistRadioCommand}">
+                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" /></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="{Binding L[Radio_AddArtist]}" Command="{Binding AddVerifiedArtistRadioCommand}"
+                          IsVisible="{Binding CanAddVerifiedArtist}">
+                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistPlus}" Width="16" Height="16" /></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="{Binding L[Radio_RemoveArtist]}" Command="{Binding RemoveVerifiedArtistRadioCommand}"
+                          IsVisible="{Binding VerifiedArtistIsSource}" IsEnabled="{Binding CanRemoveVerifiedArtist}"
+                          ToolTip.Tip="{Binding VerifiedArtistRemoveHint}" ToolTip.ShowOnDisabled="True">
+                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistRemove}" Width="16" Height="16" /></MenuItem.Icon>
+                </MenuItem>
+            </MenuItem>
+            <MenuItem x:Name="RadioExcludeMenuItem" Header="{Binding RadioExcludeMenuLabel}" Command="{Binding ExcludeRadioMenuCommand}"
+                      IsVisible="{Binding ShowRadioExcludeAction}" IsEnabled="{Binding CanExcludeRadioMenu}"
+                      ToolTip.ShowOnDisabled="True" AutomationProperties.HelpText="{Binding RadioExcludeMenuHint}">
+                <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioExclude}" Width="16" Height="16" /></MenuItem.Icon>
+                <ToolTip.Tip>
+                    <StackPanel DataContext="{Binding #RadioExcludeMenuItem.((svm:TrackItemViewModel)DataContext)}"
+                                x:DataType="svm:TrackItemViewModel" Spacing="3" MaxWidth="260">
+                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
+                            <PathIcon Width="13" Height="13" Data="{StaticResource Icon.RadioExclude}"
+                                      Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
+                            <TextBlock Grid.Column="1" Text="{Binding RadioExcludeMenuLabel}" FontSize="13"
+                                       FontWeight="SemiBold" TextWrapping="Wrap" />
+                        </Grid>
+                        <TextBlock Text="{Binding RadioExcludeMenuHint}" FontSize="11" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource TextMutedBrush}" />
+                    </StackPanel>
+                </ToolTip.Tip>
             </MenuItem>
             <MenuItem Header="{Binding CopyMenuHeader}">
                 <MenuItem.Icon>
@@ -190,12 +246,14 @@
                                 Background="Transparent"
                                 UseLayoutRounding="True"
                                 PointerPressed="OnItemPointerPressed"
+                                 PointerEntered="OnRadioFeedbackPointerEntered"
+                                 GotFocus="OnRadioFeedbackGotFocus"
                                 PointerMoved="OnItemPointerMoved"
                                 PointerReleased="OnItemPointerReleased"
                                 DoubleTapped="OnItemDoubleTapped">
 
                             <Panel Background="Transparent">
-                                <Grid ColumnDefinitions="52, *, 44, 40, 56"
+                                 <Grid ColumnDefinitions="52, *, Auto, 44, 40, 56"
                                       Background="Transparent">
 
                                     <!-- COL 0: COVER ART / PLAY BUTTON -->
@@ -252,8 +310,35 @@
                                             FontSize="12" />
                                     </StackPanel>
 
-                                    <!-- COL 2: CACHE STATUS / DOWNLOAD -->
-                                    <Panel Grid.Column="2"
+                                    <!-- COL 2: STATION-ONLY FEEDBACK; AUTO COLLAPSES OUTSIDE RADIO -->
+                                    <Button x:Name="RadioExcludeRowButton" Grid.Column="2"
+                                            Classes="more-btn radio-feedback-btn"
+                                            Width="32" Height="28"
+                                            VerticalAlignment="Center"
+                                            IsVisible="{Binding $parent[ctrl:TrackListControl].ShowRadioFeedback}"
+                                            IsEnabled="{Binding CanExcludeRadioRow}"
+                                            Command="{Binding ExcludeRadioRowCommand}"
+                                            ToolTip.ShowOnDisabled="True" ToolTip.Placement="Top" ToolTip.VerticalOffset="-6"
+                                            AutomationProperties.Name="{Binding RadioExcludeRowLabel}" AutomationProperties.HelpText="{Binding RadioExcludeRowHint}">
+                                        <ToolTip.Tip>
+                                            <StackPanel DataContext="{Binding #RadioExcludeRowButton.((svm:TrackItemViewModel)DataContext)}"
+                                                        x:DataType="svm:TrackItemViewModel" Spacing="3" MaxWidth="260">
+                                                <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
+                                                    <PathIcon Width="13" Height="13" Data="{StaticResource Icon.RadioExclude}"
+                                                              Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding RadioExcludeRowLabel}" FontSize="13"
+                                                               FontWeight="SemiBold" TextWrapping="Wrap" />
+                                                </Grid>
+                                                <TextBlock Text="{Binding RadioExcludeRowHint}" FontSize="11" TextWrapping="Wrap"
+                                                           Foreground="{DynamicResource TextMutedBrush}" />
+                                            </StackPanel>
+                                        </ToolTip.Tip>
+                                        <PathIcon Width="17" Height="17" Data="{StaticResource Icon.RadioExclude}"
+                                                  Foreground="{Binding $parent[Button].Foreground}" />
+                                    </Button>
+
+                                    <!-- COL 3: CACHE STATUS / DOWNLOAD -->
+                                    <Panel Grid.Column="3"
                                            Width="32" Height="16"
                                            VerticalAlignment="Center"
                                            Margin="6,0"
@@ -290,8 +375,8 @@
                                         </Border>
                                     </Panel>
 
-                                    <!-- COL 3: LIKE -->
-                                    <Button Grid.Column="3"
+                                    <!-- COL 4: LIKE -->
+                                    <Button Grid.Column="4"
                                             Classes="like-btn"
                                             Width="28" Height="28"
                                             VerticalAlignment="Center"
@@ -304,8 +389,8 @@
                                                   IsHitTestVisible="False" />
                                     </Button>
 
-                                    <!-- COL 4: DURATION AND OPTIONS -->
-                                    <TextBlock Grid.Column="4"
+                                    <!-- COL 5: DURATION AND OPTIONS -->
+                                    <TextBlock Grid.Column="5"
                                                Classes="duration-text"
                                                Classes.menu-open="{Binding IsMenuOpen}"
                                                Width="46"
@@ -318,7 +403,7 @@
                                                Text="{Binding FormattedDuration}"
                                                IsHitTestVisible="False" />
 
-                                    <Button Grid.Column="4"
+                                    <Button Grid.Column="5"
                                             Classes="more-btn"
                                             Classes.active="{Binding IsMenuOpen}"
                                             Width="32" Height="32"

@@ -1,4 +1,4 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Platform.Storage;
@@ -396,14 +396,17 @@ public sealed class DialogService
         var tcs = new TaskCompletionSource<EditPlaylistResult?>();
 
         var tracks = playlistTracks;
-        if (tracks == null || tracks.Count == 0)
+        // An explicitly empty snapshot is authoritative; never reload it under a new owner.
+        if (tracks == null)
         {
             try
             {
                 var playlistService = Microsoft.Extensions.DependencyInjection
                     .ServiceProviderServiceExtensions
                     .GetRequiredService<PlaylistService>(AppEntry.Services);
-                var loaded = await playlistService.GetPlaylistTracksAsync(playlist.Id).ConfigureAwait(false);
+                var scope = playlistService.CaptureOwnerScope();
+                var loaded = await playlistService.GetPlaylistTracksAsync(playlist.Id, scope, CancellationToken.None).ConfigureAwait(false);
+                if (!playlistService.IsOwnerScopeCurrent(scope)) return null;
                 if (loaded.Count > 0) tracks = loaded;
             }
             catch (Exception ex)

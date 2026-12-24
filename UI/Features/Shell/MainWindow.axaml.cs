@@ -88,6 +88,12 @@ public partial class MainWindow : Window
         if (IsEditingOrMenu(source) || (!ReferenceEquals(source, focused) && IsEditingOrMenu(focused)))
             return;
 
+        if (activeView is QueueView queue)
+        {
+            e.Handled = queue.TryOpenSearch();
+            return;
+        }
+
         // Both liked and regular playlist headers instantiate the same DataTemplate; only focus a visible filter.
         foreach (var visual in activeView.GetVisualDescendants())
         {

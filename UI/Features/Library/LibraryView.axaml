@@ -171,6 +171,24 @@
                 </MenuItem.Icon>
             </MenuItem>
 
+            <MenuItem IsVisible="{Binding !RadioActive}" Header="{Binding L[Track_StartRadio]}" Command="{Binding RadioCommand}">
+                <MenuItem.Icon>
+                    <PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" />
+                </MenuItem.Icon>
+            </MenuItem>
+            <MenuItem Header="{Binding L[Radio_Label]}" IsVisible="{Binding RadioActive}">
+                <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" /></MenuItem.Icon>
+                <MenuItem Header="{Binding L[Radio_AddSource]}" Command="{Binding AddRadioSourceCommand}" IsVisible="{Binding !PlaylistIsSource}">
+                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistPlus}" Width="16" Height="16" /></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem IsEnabled="{Binding CanRemoveRadioSources}" Header="{Binding L[Radio_RemoveSource]}" Command="{Binding RemoveRadioSourceCommand}" IsVisible="{Binding PlaylistIsSource}">
+                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistRemove}" Width="16" Height="16" /></MenuItem.Icon>
+                </MenuItem>
+                <MenuItem Header="{Binding L[Radio_New]}" Command="{Binding RadioCommand}">
+                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" /></MenuItem.Icon>
+                </MenuItem>
+            </MenuItem>
+
             <MenuItem Header="{Binding L[Playlist_Open]}"
                       Command="{Binding OpenCommand}">
                 <MenuItem.Icon>
@@ -340,7 +358,7 @@
                                         Classes.is-liked="{Binding IsLikedPlaylist}"
                                         Classes.menu-open="{Binding IsMenuOpen}"
                                         Command="{Binding OpenCommand}"
-                                        ContextRequested="OnCardContextRequested">
+                                        ContextFlyout="{StaticResource SharedPlaylistCardFlyout}">
 
                                     <Grid RowDefinitions="220,*">
                                         <!-- COVER AREA -->

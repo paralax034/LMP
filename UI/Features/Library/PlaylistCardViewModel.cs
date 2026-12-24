@@ -2,6 +2,8 @@ using Avalonia.Media;
 
 namespace LMP.UI.Features.Library;
 
+public enum PlaylistRadioAction { Start, Add, Remove }
+
 /// <summary>
 /// ViewModel for a playlist card in the library.
 /// </summary>
@@ -69,6 +71,8 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
     partial void OnTrackCountChanged(int value)
     {
         OnPropertyChanged(nameof(FormattedTrackCount));
+        RadioCommand?.NotifyCanExecuteChanged();
+        AddRadioSourceCommand?.NotifyCanExecuteChanged();
     }
 
     partial void OnThumbnailUrlChanged(string? value)
@@ -243,6 +247,33 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
 
     /// <summary>Play playlist (smart play/pause).</summary>
     public IAsyncRelayCommand PlayCommand { get; }
+    public bool RadioActive => _playerControl.Station != null;
+    public bool CanRemoveRadioSources => RadioActive && PlaylistIsSource && _playerControl.EditingStation?.Sources.Count > 1;
+    public bool PlaylistIsSource => _playerControl.EditingStation?.Sources.Any(s => s.Key == "playlist:" + Playlist.Id) == true;
+    partial void OnIsMenuOpenChanged(bool value)
+    {
+        _playerControl.RadioChanged -= RefreshRadioMenu;
+        _playerControl.QueueChanged -= RefreshRadioMenu;
+        if (!value || _isDisposed) return;
+        _playerControl.RadioChanged += RefreshRadioMenu;
+        _playerControl.QueueChanged += RefreshRadioMenu;
+        RefreshRadioMenu();
+    }
+
+    private void RefreshRadioMenu()
+    {
+        if (_isDisposed || !IsMenuOpen) return;
+        OnPropertyChanged(nameof(RadioActive));
+        OnPropertyChanged(nameof(PlaylistIsSource));
+        OnPropertyChanged(nameof(CanRemoveRadioSources));
+        RadioCommand.NotifyCanExecuteChanged();
+        AddRadioSourceCommand.NotifyCanExecuteChanged();
+        RemoveRadioSourceCommand.NotifyCanExecuteChanged();
+    }
+
+    public IAsyncRelayCommand AddRadioSourceCommand { get; }
+    public IAsyncRelayCommand RemoveRadioSourceCommand { get; }
+    public IAsyncRelayCommand RadioCommand { get; }
 
     /// <summary>Opens the edit dialog.</summary>
     public IAsyncRelayCommand EditCommand { get; }
@@ -262,6 +293,7 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
         Action<string> onOpen,
         Func<Core.Models.Playlist, Task> addToQueueAction,
         Func<Core.Models.Playlist, Task> playAction,
+        Func<Core.Models.Playlist, PlaylistRadioAction, Task> radioAction,
         Func<string, Task>? onDelete = null,
         Func<Core.Models.Playlist, Task>? onEdit = null)
     {
@@ -301,6 +333,18 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
         {
             if (!_isDisposed) await _addToQueueAction(Playlist);
         });
+
+        RadioCommand = new AsyncRelayCommand(
+            () => !_isDisposed && TrackCount > 0 ? radioAction(Playlist, PlaylistRadioAction.Start) : Task.CompletedTask,
+            () => !_isDisposed && TrackCount > 0);
+        AddRadioSourceCommand = new AsyncRelayCommand(
+            () => !_isDisposed && TrackCount > 0 && RadioActive && !PlaylistIsSource
+                ? radioAction(Playlist, PlaylistRadioAction.Add) : Task.CompletedTask,
+            () => !_isDisposed && TrackCount > 0 && RadioActive && !PlaylistIsSource);
+        RemoveRadioSourceCommand = new AsyncRelayCommand(
+            () => !_isDisposed && CanRemoveRadioSources
+                ? radioAction(Playlist, PlaylistRadioAction.Remove) : Task.CompletedTask,
+            () => !_isDisposed && CanRemoveRadioSources);
 
         PlayCommand = new AsyncRelayCommand(async () =>
         {
@@ -528,6 +572,8 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
             _isDisposed = true;
 
             _playerControl.PlaybackPurityChanged -= OnPlaybackPurityChanged;
+            _playerControl.RadioChanged -= RefreshRadioMenu;
+            _playerControl.QueueChanged -= RefreshRadioMenu;
             _auth.OnAuthStateChanged -= _authChangedHandler;
             LocalizationService.Instance.LanguageChanged -= _languageChangedHandler;
         }

@@ -245,6 +245,40 @@ public static class LibraryRegressionTests
         TestAssert.Equal(legacy.Name, (await playlists.GetByIdAsync(legacy.Id, "guest"))!.Name);
     });
 
+    [TestMethod(TestCategory.Unit, "Playlist reads: owner-scoped rows, paging, counts and guest aliases", Group = TestGroups.Playlists)]
+    public static Task TestPlaylistOwnerScopedReadsAsync() => WithDatabaseAsync(async factory =>
+    {
+        var repo = new PlaylistRepository(factory);
+        var tracks = new TrackRepository(factory);
+        string[] aIds = ["yt_s06", "yt_s07", "yt_s08", "yt_s09", "yt_s10", "yt_s11"];
+        foreach (string id in aIds.Concat(["yt_s13", "yt_s16", "yt_s17"]))
+            await tracks.UpsertAsync(new TrackInfo { Id = id });
+
+        async Task Add(string id, string owner, params string[] members) =>
+            await repo.SaveImportedAsync(new Playlist { Id = id, Name = id, OwnerId = owner, TrackIds = [.. members] }, null);
+        await Add("a-list", "A", aIds);
+        await Add("b-list", "B", "yt_s13");
+        await Add("legacy-list", string.Empty, "yt_s16");
+        await Add("guest-list", "guest", "yt_s17");
+
+        async Task CheckReads(string id, string owner, params string[] expected)
+        {
+            TestAssert.True((await repo.GetTrackIdsAsync(id, owner)).SequenceEqual(expected));
+            TestAssert.True((await repo.GetTrackIdsAsync(id, owner, 2)).SequenceEqual(expected.Take(2)));
+            TestAssert.Equal(expected.Length, await repo.GetTrackCountAsync(id, owner));
+        }
+
+        await CheckReads("a-list", "A", aIds);
+        TestAssert.True((await repo.GetTrackIdsAsync("a-list", "A", 2, 1)).SequenceEqual(["yt_s07", "yt_s08"]));
+        await CheckReads("b-list", "A");
+        await CheckReads("a-list", "B");
+        await CheckReads("b-list", "B", "yt_s13");
+        await CheckReads("legacy-list", "guest", "yt_s16");
+        await CheckReads("guest-list", string.Empty, "yt_s17");
+        await CheckReads("legacy-list", "A");
+        await CheckReads("a-list", "guest");
+    });
+
     private static Playlist Incoming(string name, params string[] tracks) => new()
     {
         Id = "yt_remote", Name = name, YoutubeId = "remote", SyncMode = PlaylistSyncMode.TwoWaySync,

@@ -49,14 +49,47 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         int PauseEpoch = -1,
         int PreservePrefixCount = 0,
         PlaySource Source = PlaySource.Unknown,
-        string? SourceId = null) : IEngineCommand;
+        string? SourceId = null,
+        long RadioEpoch = 0, RadioSession? Station = null,
+        RadioQueueCommit? RadioCommit = null, CancellationToken RadioCancellation = default,
+        RadioStartSnapshot? RadioAdmission = null, TrackRegistry.OwnerScope? PlaylistOwner = null) : IEngineCommand;
+
+    internal readonly record struct RadioStartSnapshot(long Epoch, long ReplaceSequence, int Session, int PauseEpoch,
+        RadioSession? Station, string? TrackId);
+
+    /// <summary>Cancellation can win before admission; after admission only the actor completes the queue commit.</summary>
+    internal sealed class RadioQueueCommit(Func<bool>? isOwnerCurrent = null)
+    {
+        private readonly TaskCompletionSource<bool> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _state;
+        internal Task<bool> Completion => _completion.Task;
+        internal bool TryBeginCommit()
+        {
+            // The controller supplies a non-dispatching owner check, not a radio-gate callback.
+            if (isOwnerCurrent?.Invoke() == false)
+            {
+                Cancel();
+                return false;
+            }
+            return Interlocked.CompareExchange(ref _state, 1, 0) == 0;
+        }
+        internal void Cancel()
+        {
+            if (Interlocked.CompareExchange(ref _state, 2, 0) == 0) _completion.TrySetResult(false);
+        }
+        internal void Complete(bool committed)
+        {
+            if (Interlocked.Exchange(ref _state, 2) != 2) _completion.TrySetResult(committed);
+        }
+    }
 
     /// <summary>Reorders the active queue with filtered priority tracks first without resetting queue source.</summary>
     private sealed record ReorderQueueAndPlayCommand(
         IReadOnlyList<TrackInfo> PriorityPrefix,
         TrackInfo StartTrack,
         int Session,
-        int PauseEpoch = -1) : IEngineCommand;
+        int PauseEpoch = -1,
+        Guid? RadioStationId = null, RadioOwnerContext? RadioOwner = null, long ReplaceSequence = 0) : IEngineCommand;
 
     /// <summary>Play the current queue index; when StartPlaying = false, the track is loaded in a paused state.</summary>
     private sealed record PlayCurrentIndexCommand(
@@ -65,6 +98,12 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         int PauseEpoch = -1,
         PlayStartReason StartReason = PlayStartReason.Restored,
         PlayEndReason PreviousEndReason = PlayEndReason.UserSwitch) : IEngineCommand;
+
+    private sealed record WaitingRadioAdvanceCommand(RadioExcludedTrack Waiting, bool StartPlaying,
+        int Session, long ReplaceSequence, int PauseEpoch) : IEngineCommand;
+
+    private sealed record CurrentRadioExclusionCommand(RadioExclusionTicket Ticket, Func<bool> IsOwnerCurrent,
+        TaskCompletionSource<RadioCurrentExclusionResult> Completion) : IEngineCommand;
 
     /// <summary>Navigate forward/backward.</summary>
     /// <param name="Forward">Navigation direction.</param>
@@ -565,7 +604,9 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
             UseNullBackend = false,
             OnPipelineConfiguring = ConfigurePipelineBeforeStart,
             OnIntegratedLufsResolved = CommitIntegratedLufs,
-            ShouldFastReplay = () => RepeatMode == RepeatMode.One,
+            ShouldFastReplay = () => CanFastReplayRadioAware(RepeatMode,
+                Volatile.Read(ref _radioWaitingAfterExclusion) != null,
+                Volatile.Read(ref _radioPendingAdvance) != null),
             OnStarvationDetected = NotifyNetworkStarvation
         });
 
@@ -592,7 +633,7 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
             {
                 SingleReader = true,
                 FullMode = BoundedChannelFullMode.DropOldest
-            });
+            }, HandleDroppedEngineCommand);
 
         _lifecycleEvents = Channel.CreateUnbounded<PlaybackLifecycleEvent>(
             new UnboundedChannelOptions
@@ -782,6 +823,34 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
 
     #endregion
 
+    internal static bool CanFastReplayRadioAware(RepeatMode mode, bool waitingForRadioSuccessor, bool radioAdvancePending) =>
+        mode == RepeatMode.One && !waitingForRadioSuccessor && !radioAdvancePending;
+    internal static bool ClearDroppedRadioIntent<T>(ref T? pending, T dropped) where T : class =>
+        ReferenceEquals(Interlocked.CompareExchange(ref pending, null, dropped), dropped);
+
+    internal static void CompleteDroppedCurrentRadioExclusion(ref RadioExclusionTicket? pending, RadioExclusionTicket ticket,
+        TaskCompletionSource<RadioCurrentExclusionResult> completion)
+    {
+        ClearDroppedRadioIntent(ref pending, ticket);
+        completion.TrySetResult(default);
+    }
+    private void HandleDroppedEngineCommand(IEngineCommand dropped)
+    {
+        // Channel invokes this on a producer. Never take the queue or transport locks here;
+        // compare exact references so an older dropped intent cannot clear a newer one.
+        switch (dropped)
+        {
+            case StartQueueCommand { RadioCommit: { } commit }:
+                commit.Cancel();
+                break;
+            case CurrentRadioExclusionCommand exclusion:
+                CompleteDroppedCurrentRadioExclusion(ref _pendingCurrentRadioExclusion, exclusion.Ticket, exclusion.Completion);
+                break;
+            case WaitingRadioAdvanceCommand advance:
+                ClearDroppedRadioIntent(ref _pendingWaitingRadioAdvance, advance);
+                break;
+        }
+    }
     #region Playback Control API
 
     public Task PlayTrackAsync(TrackInfo track, PlaySource source = PlaySource.Unknown, string? sourceId = null)
@@ -811,6 +880,9 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         return Task.CompletedTask;
     }
 
+    internal static bool CanStartPlaylistQueue(TrackRegistry registry, TrackRegistry.OwnerScope? owner) =>
+        owner == null || registry.IsOwnerScopeCurrent(owner);
+
     public Task StartQueueAsync(
         IEnumerable<TrackInfo> tracks,
         TrackInfo startTrack,
@@ -818,14 +890,25 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         string? playlistName = null,
         int preservePrefixCount = 0,
         PlaySource source = PlaySource.Unknown,
-        string? sourceId = null)
-    {
-        ResetSealedFailedTrack();
+        string? sourceId = null, RadioSession? station = null) =>
+        StartQueueAsync(null, tracks, startTrack, playlistId, playlistName, preservePrefixCount, source, sourceId, station);
 
+    internal Task StartQueueAsync(
+        TrackRegistry.OwnerScope? playlistOwner,
+        IEnumerable<TrackInfo> tracks,
+        TrackInfo startTrack,
+        string? playlistId = null,
+        string? playlistName = null,
+        int preservePrefixCount = 0,
+        PlaySource source = PlaySource.Unknown,
+        string? sourceId = null, RadioSession? station = null)
+    {
         int session;
         int pauseEpoch;
         lock (_playerDispatchLock)
         {
+            if (!CanStartPlaylistQueue(_trackRegistry, playlistOwner)) return Task.CompletedTask;
+            ResetSealedFailedTrack();
             _playIntent = true;
             Interlocked.Increment(ref _queueReplaceSeq);
             pauseEpoch = Volatile.Read(ref _pauseEpoch);
@@ -841,8 +924,48 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
             PauseEpoch: pauseEpoch,
             PreservePrefixCount: preservePrefixCount,
             Source: source,
-            SourceId: sourceId));
+            SourceId: sourceId,
+            RadioEpoch: Volatile.Read(ref _radioEpoch), Station: station, PlaylistOwner: playlistOwner));
         return Task.CompletedTask;
+    }
+
+    internal int PauseEpoch => Volatile.Read(ref _pauseEpoch);
+
+    /// <summary>Queues a cancellable radio start without changing the existing playback session before admission.</summary>
+    internal Task<bool> StartRadioQueueAsync(IReadOnlyList<TrackInfo> tracks, TrackInfo startTrack,
+        int preservePrefixCount, RadioSession station, long expectedSequence, RadioSession? expectedStation,
+        string? expectedTrackId, CancellationToken ct, Func<bool>? isOwnerCurrent = null, int? expectedPauseEpoch = null)
+    {
+        if (ct.IsCancellationRequested || _lifetimeCts.IsCancellationRequested)
+            return Task.FromResult(false);
+
+        var completion = new RadioQueueCommit(isOwnerCurrent);
+        lock (_playerDispatchLock)
+        {
+            int pauseEpoch = PauseEpoch;
+            if (ct.IsCancellationRequested || _lifetimeCts.IsCancellationRequested || expectedSequence != ReplaceSequence ||
+                (expectedPauseEpoch is int expectedPause && expectedPause != pauseEpoch))
+                return Task.FromResult(false);
+
+            // Unlike ordinary playback commands, reserving radio work does not stop or invalidate the old stream.
+            var admission = new RadioStartSnapshot(Volatile.Read(ref _radioEpoch), expectedSequence, _session.Current,
+                pauseEpoch, expectedStation, expectedTrackId);
+            if (!_commandQueue.Writer.TryWrite(new StartQueueCommand(
+                tracks, startTrack, admission.Session, PlaylistName: station.Title, PauseEpoch: admission.PauseEpoch,
+                PreservePrefixCount: preservePrefixCount, Source: PlaySource.Radio, RadioEpoch: admission.Epoch,
+                Station: station, RadioCommit: completion, RadioCancellation: ct, RadioAdmission: admission)))
+                completion.Cancel();
+        }
+
+        return WaitForRadioCommitAsync(completion, ct, _lifetimeCts.Token);
+    }
+
+    internal static async Task<bool> WaitForRadioCommitAsync(RadioQueueCommit completion,
+        CancellationToken ct, CancellationToken lifetime)
+    {
+        using var requestRegistration = ct.UnsafeRegister(static state => ((RadioQueueCommit)state!).Cancel(), completion);
+        using var lifetimeRegistration = lifetime.UnsafeRegister(static state => ((RadioQueueCommit)state!).Cancel(), completion);
+        return await completion.Completion.ConfigureAwait(false);
     }
 
     /// <summary>
@@ -853,60 +976,67 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
     public Task ReorderQueueAndPlayAsync(IReadOnlyList<TrackInfo> priorityPrefix, TrackInfo startTrack)
     {
         if (startTrack == null) return Task.CompletedTask;
-        ResetSealedFailedTrack();
 
         int session;
         int pauseEpoch;
+        long replaceSequence;
+        RadioSession? expectedStation;
         lock (_playerDispatchLock)
         {
+            lock (_queueLock)
+            {
+                expectedStation = _station;
+                if (expectedStation != null && FindTrackIndexById(_queue, startTrack.Id) < 0) return Task.CompletedTask;
+                replaceSequence = Interlocked.Increment(ref _queueReplaceSeq);
+            }
+            ResetSealedFailedTrack();
             _playIntent = true;
-            Interlocked.Increment(ref _queueReplaceSeq);
             pauseEpoch = Volatile.Read(ref _pauseEpoch);
             session = BeginNewSession();
         }
 
-        EnqueueCommand(new ReorderQueueAndPlayCommand(priorityPrefix, startTrack, session, PauseEpoch: pauseEpoch));
+        EnqueueCommand(new ReorderQueueAndPlayCommand(priorityPrefix, startTrack, session, PauseEpoch: pauseEpoch,
+            RadioStationId: expectedStation?.StationId, RadioOwner: expectedStation?.Owner, ReplaceSequence: replaceSequence));
         return Task.CompletedTask;
     }
-
     /// <summary>
     /// Starts or resumes playback idempotently and records user playback intent.
     /// </summary>
     public Task PlayAsync()
     {
         bool notifyManualLoadingPlay = false;
-
+        bool waitingHandled;
         lock (_playerDispatchLock)
         {
-            _playIntent = true;
-
-            var state = _player.State;
-            if (state is PlaybackState.Stopped or PlaybackState.Error)
+            waitingHandled = TryAdvanceWaitingRadioExclusionLocked(startPlaying: true);
+            if (!waitingHandled)
             {
-                if (Volatile.Read(ref _manualLoadingFlag) == 0 && CurrentTrack != null)
+                _playIntent = true;
+                var state = _player.State;
+                if (state is PlaybackState.Stopped or PlaybackState.Error)
                 {
-                    ResetSealedFailedTrack();
-                    int pauseEpoch = Volatile.Read(ref _pauseEpoch);
-                    int session = BeginNewSession();
-                    EnqueueCommand(new PlayCurrentIndexCommand(session, StartPlaying: true, PauseEpoch: pauseEpoch));
+                    if (Volatile.Read(ref _manualLoadingFlag) == 0 && CurrentTrack != null)
+                    {
+                        ResetSealedFailedTrack();
+                        int pauseEpoch = Volatile.Read(ref _pauseEpoch);
+                        int session = BeginNewSession();
+                        EnqueueCommand(new PlayCurrentIndexCommand(session, StartPlaying: true, PauseEpoch: pauseEpoch));
+                    }
+                    else if (Volatile.Read(ref _manualLoadingFlag) != 0)
+                    {
+                        notifyManualLoadingPlay = true;
+                    }
                 }
-                else if (Volatile.Read(ref _manualLoadingFlag) != 0)
+                else
                 {
-                    notifyManualLoadingPlay = true;
+                    _player.Resume();
                 }
-            }
-            else
-            {
-                _player.Resume();
             }
         }
 
-        if (notifyManualLoadingPlay)
-            RaiseOnUI(_raiseManualLoadingChangedOnUIDelegate);
-
+        if (notifyManualLoadingPlay) RaiseOnUI(_raiseManualLoadingChangedOnUIDelegate);
         return Task.CompletedTask;
     }
-
     /// <summary>
     /// Pauses playback idempotently and records user pause intent.
     /// </summary>
@@ -966,15 +1096,22 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         StopCore(clearTrackAndSource: true);
     }
 
-    private void StopCore(bool clearTrackAndSource)
+    // A natural stop with an intact radio queue invalidates old playback commands,
+    // but does not replace the queue that an in-flight radio request was admitted against.
+    internal static void AdvanceStopEpochs(ref int pauseEpoch, ref long queueReplaceSequence, bool preserveQueueSequence)
+    {
+        Interlocked.Increment(ref pauseEpoch);
+        if (!preserveQueueSequence) Interlocked.Increment(ref queueReplaceSequence);
+    }
+
+    private void StopCore(bool clearTrackAndSource, bool preserveQueueSequence = false)
     {
         lock (_playerDispatchLock)
         {
             EndPlaybackSessionLocked(TrackEndReason.Stopped, PlayEndReason.UserStop);
 
             _playIntent = false;
-            Interlocked.Increment(ref _pauseEpoch);
-            Interlocked.Increment(ref _queueReplaceSeq);
+            AdvanceStopEpochs(ref _pauseEpoch, ref _queueReplaceSeq, preserveQueueSequence);
             BeginNewSession();
             _player.Stop();
         }
@@ -1014,19 +1151,24 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
 
     public Task PlayNextAsync(bool startPlaying = true)
     {
-        ResetSealedFailedTrack();
-        long replaceSeq;
-        int pauseEpoch;
+        long replaceSeq = 0;
+        int pauseEpoch = -1;
+        bool waitingHandled;
         lock (_playerDispatchLock)
         {
-            replaceSeq = Volatile.Read(ref _queueReplaceSeq);
-            pauseEpoch = startPlaying ? Volatile.Read(ref _pauseEpoch) : -1;
+            waitingHandled = TryAdvanceWaitingRadioExclusionLocked(startPlaying);
+            if (!waitingHandled)
+            {
+                ResetSealedFailedTrack();
+                Interlocked.Increment(ref _radioEpoch);
+                replaceSeq = Volatile.Read(ref _queueReplaceSeq);
+                pauseEpoch = startPlaying ? Volatile.Read(ref _pauseEpoch) : -1;
+            }
         }
-
-        EnqueueCommand(new NavigateCommand(true, true, startPlaying, ReplaceSeq: replaceSeq, PauseEpoch: pauseEpoch));
+        if (!waitingHandled)
+            EnqueueCommand(new NavigateCommand(true, true, startPlaying, ReplaceSeq: replaceSeq, PauseEpoch: pauseEpoch));
         return Task.CompletedTask;
     }
-
     public Task PlayPreviousAsync(bool startPlaying = true)
     {
         ResetSealedFailedTrack();
@@ -1034,6 +1176,9 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         int pauseEpoch;
         lock (_playerDispatchLock)
         {
+            lock (_queueLock)
+                if (IsPendingRadioAdvanceLocked() || IsPendingWaitingRadioAdvanceLocked()) return Task.CompletedTask;
+            Interlocked.Increment(ref _radioEpoch);
             replaceSeq = Volatile.Read(ref _queueReplaceSeq);
             pauseEpoch = startPlaying ? Volatile.Read(ref _pauseEpoch) : -1;
         }

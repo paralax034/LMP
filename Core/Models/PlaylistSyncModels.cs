@@ -174,6 +174,8 @@ public sealed class PlaylistSyncPreview
     public int CloudRemovedTrackCount { get; init; }
 
     public string? YoutubePlaylistId { get; init; }
+    internal string? LocalPlaylistId { get; init; }
+    internal TrackRegistry.OwnerScope? SourceOwnerScope { get; init; }
 
     /// <summary>
     /// Full YouTube Music data snapshot used to build the diff.

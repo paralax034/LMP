@@ -188,10 +188,13 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
     /// </summary>
     internal void EnqueueCreatePlaylist(Playlist playlist, IReadOnlyList<string>? initialTrackIds = null)
     {
-        if (_disposed || !_auth.IsAuthenticated)
-            return;
+        if (_disposed || !_auth.IsAuthenticated) return;
+        EnqueueCreatePlaylistForOwner(CurrentOwnerId, playlist, initialTrackIds);
+    }
 
-        var ownerId = CurrentOwnerId;
+    private void EnqueueCreatePlaylistForOwner(string ownerId, Playlist playlist, IReadOnlyList<string>? initialTrackIds)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(ownerId) || ownerId == "guest" || playlist.OwnerId != ownerId) return;
         CloudPlaylistOutboxState snapshot;
 
         lock (_outboxLock)
@@ -239,7 +242,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
 
         Log.Debug($"[PlaylistOutbox] Enqueued CreatePlaylist for '{playlist.Name}' ({playlist.Id}), tracks={snapshot.PendingAddTrackIds.Count}, thumb={snapshot.HasPendingThumbnail}");
         PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, snapshot, shouldDelete: false);
-        SyncTaskNotificationForState(snapshot);
+        if (ownerId == CurrentOwnerId) SyncTaskNotificationForState(snapshot);
         SignalWorker();
     }
 
@@ -250,10 +253,13 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
     /// </summary>
     public void EnqueueDeletePlaylist(Playlist playlist)
     {
-        if (_disposed || !_auth.IsAuthenticated)
-            return;
+        if (_disposed || !_auth.IsAuthenticated) return;
+        EnqueueDeletePlaylistForOwner(CurrentOwnerId, playlist);
+    }
 
-        var ownerId = CurrentOwnerId;
+    internal void EnqueueDeletePlaylistForOwner(string ownerId, Playlist playlist)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(ownerId) || ownerId == "guest" || playlist.OwnerId != ownerId) return;
         CloudPlaylistOutboxState? snapshot = null;
         bool annihilated = false;
 
@@ -284,13 +290,13 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         {
             Log.Debug($"[PlaylistOutbox] Annihilated Create+Delete for unsynced playlist '{playlist.Name}' ({playlist.Id}) -> 0 network requests");
             PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, null, shouldDelete: true);
-            _notifications.CompleteTaskNotification(GetTaskKey(playlist.Id), removeIfAnnihilated: true);
+            if (ownerId == CurrentOwnerId) _notifications.CompleteTaskNotification(GetTaskKey(playlist.Id), removeIfAnnihilated: true);
         }
         else if (snapshot != null)
         {
             Log.Debug($"[PlaylistOutbox] Enqueued DeletePlaylist for '{playlist.Name}' (YT: {snapshot.YoutubePlaylistId ?? "<in-flight create>"})");
             PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, snapshot, shouldDelete: false);
-            SyncTaskNotificationForState(snapshot);
+            if (ownerId == CurrentOwnerId) SyncTaskNotificationForState(snapshot);
             SignalWorker();
         }
     }
@@ -304,56 +310,59 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             _library?.Settings.LikeSyncMode == LikeSyncMode.LocalOnly)
             return;
 
-        var normId = trackId.StartsWith("yt_", StringComparison.Ordinal) ? trackId : "yt_" + trackId;
-        var ownerId = CurrentOwnerId;
-        CloudPlaylistOutboxState? snapshotToPersist = null;
-        bool shouldDeleteRow = false;
-        bool wasAnnihilated;
-
-        lock (_outboxLock)
-        {
-            var state = GetOrCreateStateUnderLock(ownerId, LikesOutboxTargetId, null, SL["CloudTask_LikesTitle"]);
-            bool isInFlight = string.Equals(_inFlightLikeTrackId, normId, StringComparison.Ordinal) &&
-                              IsTargetInFlightUnderLock(ownerId, LikesOutboxTargetId);
-
-            wasAnnihilated = CloudOutboxCoalescer.ApplyLike(state, normId, targetLiked, baselineLiked, isInFlight);
-            TouchTimestampsUnderLock(state);
-
-            if (state.IsEmpty)
-            {
-                _outboxByKey.Remove((ownerId, LikesOutboxTargetId));
-                shouldDeleteRow = true;
-            }
-            else
-            {
-                snapshotToPersist = CloneStateUnderLock(state);
-            }
-        }
-
-        if (shouldDeleteRow)
-        {
-            Log.Debug($"[PlaylistOutbox] Like mutation for '{normId}' annihilated (returned to baseline). Pending likes=0");
-            PersistOrDeleteAsyncFireAndForget(ownerId, LikesOutboxTargetId, null, shouldDelete: true);
-            _notifications.CompleteTaskNotification(GetTaskKey(LikesOutboxTargetId), removeIfAnnihilated: true);
-        }
-        else if (snapshotToPersist != null)
-        {
-            Log.Debug($"[PlaylistOutbox] {(wasAnnihilated ? "Annihilated single like" : $"Enqueued Like={targetLiked}")} for '{normId}'. Total pending likes={snapshotToPersist.PendingLikes.Count}");
-            PersistOrDeleteAsyncFireAndForget(ownerId, LikesOutboxTargetId, snapshotToPersist, shouldDelete: false);
-            SyncTaskNotificationForState(snapshotToPersist);
-            SignalWorker();
-        }
+        EnqueueLikeMutationForOwner(CurrentOwnerId, trackId, targetLiked, baselineLiked);
     }
 
+    /// <summary>Persists an already accepted mutation under its original owner key.</summary>
+    internal void EnqueueLikeMutationForOwner(string ownerId, string trackId, bool targetLiked, bool? baselineLiked = null) =>
+        AdmitLikeMutationForOwner(ownerId, trackId, targetLiked, baselineLiked)?.Invoke();
+
+    // Synchronous admission can run under the registry gate, so this method touches only the
+    // outbox's own lock and value state. Notifications/persistence occur in the returned action
+    // after the registry gate is released. The worker never takes the registry lock under
+    // _outboxLock. This preserves acceptance ordering across controller and playlist callers.
+    internal Action? AdmitLikeMutationForOwner(string ownerId, string trackId, bool targetLiked, bool? baselineLiked = null)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(ownerId) || ownerId == "guest" || string.IsNullOrWhiteSpace(trackId)) return null;
+        var normId = trackId.StartsWith("yt_", StringComparison.Ordinal) ? trackId : "yt_" + trackId;
+        lock (_outboxLock)
+        {
+            var state = GetOrCreateStateUnderLock(ownerId, LikesOutboxTargetId, null);
+            bool isInFlight = string.Equals(_inFlightLikeTrackId, normId, StringComparison.Ordinal) &&
+                              IsTargetInFlightUnderLock(ownerId, LikesOutboxTargetId);
+            CloudOutboxCoalescer.ApplyLike(state, normId, targetLiked, baselineLiked, isInFlight);
+            TouchTimestampsUnderLock(state);
+            if (state.IsEmpty) _outboxByKey.Remove((ownerId, LikesOutboxTargetId));
+        }
+        return () => PublishLikeMutationForOwner(ownerId);
+    }
+
+    private void PublishLikeMutationForOwner(string ownerId)
+    {
+        // Another accepted click may have superseded our mutation before this callback runs;
+        // the persistence pump and notification read the latest coalesced state, not old payload.
+        var latest = GetPendingStateSnapshot(LikesOutboxTargetId, ownerId);
+        PersistOrDeleteAsyncFireAndForget(ownerId, LikesOutboxTargetId, latest, shouldDelete: latest == null);
+        if (ownerId == CurrentOwnerId)
+        {
+            if (latest == null) _notifications.CompleteTaskNotification(GetTaskKey(LikesOutboxTargetId), removeIfAnnihilated: true);
+            else SyncTaskNotificationForState(latest);
+        }
+        SignalWorker();
+    }
     /// <summary>
     /// Queues batch addition of tracks to a cloud playlist, annihilating tracks previously deleted within the same window.
     /// </summary>
     public void EnqueueAddTracks(Playlist playlist, IReadOnlyList<string> trackIds)
     {
-        if (_disposed || !_auth.IsAuthenticated || !playlist.IsFromAccount || !playlist.IsEditable || trackIds.Count == 0)
-            return;
+        if (_disposed || !_auth.IsAuthenticated) return;
+        EnqueueAddTracksForOwner(CurrentOwnerId, playlist, trackIds);
+    }
 
-        var ownerId = CurrentOwnerId;
+    internal void EnqueueAddTracksForOwner(string ownerId, Playlist playlist, IReadOnlyList<string> trackIds)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(ownerId) || ownerId == "guest" ||
+            playlist.OwnerId != ownerId || !playlist.IsFromAccount || !playlist.IsEditable || trackIds.Count == 0) return;
         CloudPlaylistOutboxState? snapshotToPersist = null;
         bool shouldDeleteRow = false;
         List<(string TrackId, string SetVideoId)>? restoredSetVideoIds;
@@ -386,13 +395,13 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         {
             Log.Debug($"[PlaylistOutbox] AddTracks for '{playlist.Name}' annihilated pending removes -> 0 network requests");
             PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, null, shouldDelete: true);
-            _notifications.CompleteTaskNotification(GetTaskKey(playlist.Id), removeIfAnnihilated: true);
+            if (ownerId == CurrentOwnerId) _notifications.CompleteTaskNotification(GetTaskKey(playlist.Id), removeIfAnnihilated: true);
         }
         else if (snapshotToPersist != null)
         {
             Log.Debug($"[PlaylistOutbox] Enqueued +{trackIds.Count} track(s) for '{playlist.Name}' (pending adds={snapshotToPersist.PendingAddTrackIds.Count}, removes={snapshotToPersist.PendingRemoveTracks.Count})");
             PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, snapshotToPersist, shouldDelete: false);
-            SyncTaskNotificationForState(snapshotToPersist);
+            if (ownerId == CurrentOwnerId) SyncTaskNotificationForState(snapshotToPersist);
             SignalWorker();
         }
     }
@@ -417,10 +426,15 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         Playlist playlist,
         IReadOnlyList<(string TrackId, string? SetVideoId)> removedTracks)
     {
-        if (_disposed || !_auth.IsAuthenticated || !playlist.IsFromAccount || !playlist.IsEditable || removedTracks.Count == 0)
-            return;
+        if (_disposed || !_auth.IsAuthenticated) return;
+        EnqueueRemoveTracksForOwner(CurrentOwnerId, playlist, removedTracks);
+    }
 
-        var ownerId = CurrentOwnerId;
+    internal void EnqueueRemoveTracksForOwner(string ownerId, Playlist playlist,
+        IReadOnlyList<(string TrackId, string? SetVideoId)> removedTracks)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(ownerId) || ownerId == "guest" ||
+            playlist.OwnerId != ownerId || !playlist.IsFromAccount || !playlist.IsEditable || removedTracks.Count == 0) return;
         CloudPlaylistOutboxState? snapshotToPersist = null;
         bool shouldDeleteRow = false;
 
@@ -447,13 +461,13 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         {
             Log.Debug($"[PlaylistOutbox] RemoveTracks for '{playlist.Name}' annihilated pending adds -> 0 network requests");
             PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, null, shouldDelete: true);
-            _notifications.CompleteTaskNotification(GetTaskKey(playlist.Id), removeIfAnnihilated: true);
+            if (ownerId == CurrentOwnerId) _notifications.CompleteTaskNotification(GetTaskKey(playlist.Id), removeIfAnnihilated: true);
         }
         else if (snapshotToPersist != null)
         {
             Log.Debug($"[PlaylistOutbox] Enqueued -{removedTracks.Count} track(s) for '{playlist.Name}' (pending removes={snapshotToPersist.PendingRemoveTracks.Count}, adds={snapshotToPersist.PendingAddTrackIds.Count})");
             PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, snapshotToPersist, shouldDelete: false);
-            SyncTaskNotificationForState(snapshotToPersist);
+            if (ownerId == CurrentOwnerId) SyncTaskNotificationForState(snapshotToPersist);
             SignalWorker();
         }
     }
@@ -466,10 +480,15 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         IReadOnlyList<string> baselineOrder,
         IReadOnlyList<string> newOrder)
     {
-        if (_disposed || !_auth.IsAuthenticated || !playlist.IsFromAccount || !playlist.IsEditable || newOrder.Count <= 1)
-            return;
+        if (_disposed || !_auth.IsAuthenticated) return;
+        EnqueueReorderTracksForOwner(CurrentOwnerId, playlist, baselineOrder, newOrder);
+    }
 
-        var ownerId = CurrentOwnerId;
+    internal void EnqueueReorderTracksForOwner(string ownerId, Playlist playlist,
+        IReadOnlyList<string> baselineOrder, IReadOnlyList<string> newOrder)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(ownerId) || ownerId == "guest" || playlist.OwnerId != ownerId ||
+            !playlist.IsFromAccount || !playlist.IsEditable || newOrder.Count <= 1) return;
         CloudPlaylistOutboxState? snapshotToPersist = null;
         bool shouldDeleteRow = false;
 
@@ -495,13 +514,13 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         {
             Log.Debug($"[PlaylistOutbox] Reorder for '{playlist.Name}' returned to baseline order -> annihilated (0 requests)");
             PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, null, shouldDelete: true);
-            _notifications.CompleteTaskNotification(GetTaskKey(playlist.Id), removeIfAnnihilated: true);
+            if (ownerId == CurrentOwnerId) _notifications.CompleteTaskNotification(GetTaskKey(playlist.Id), removeIfAnnihilated: true);
         }
         else if (snapshotToPersist != null)
         {
             Log.Debug($"[PlaylistOutbox] Coalesced track reorder for '{playlist.Name}' (hasReorder={snapshotToPersist.HasPendingReorder}, pendingAdds={snapshotToPersist.PendingAddTrackIds.Count})");
             PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, snapshotToPersist, shouldDelete: false);
-            SyncTaskNotificationForState(snapshotToPersist);
+            if (ownerId == CurrentOwnerId) SyncTaskNotificationForState(snapshotToPersist);
             SignalWorker();
         }
     }
@@ -518,10 +537,17 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         string? newThumbnailUrl = null,
         bool thumbnailChanged = false)
     {
-        if (_disposed || !_auth.IsAuthenticated || !playlist.IsFromAccount || !playlist.IsEditable)
-            return;
+        if (_disposed || !_auth.IsAuthenticated) return;
+        EnqueueMetadataUpdateForOwner(CurrentOwnerId, playlist, newName, baselineName, newDescription,
+            baselineDescription, newThumbnailUrl, thumbnailChanged);
+    }
 
-        var ownerId = CurrentOwnerId;
+    internal void EnqueueMetadataUpdateForOwner(string ownerId, Playlist playlist,
+        string? newName = null, string? baselineName = null, string? newDescription = null,
+        string? baselineDescription = null, string? newThumbnailUrl = null, bool thumbnailChanged = false)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(ownerId) || ownerId == "guest" || playlist.OwnerId != ownerId ||
+            !playlist.IsFromAccount || !playlist.IsEditable) return;
         CloudPlaylistOutboxState? snapshotToPersist = null;
         bool shouldDeleteRow = false;
 
@@ -601,13 +627,13 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         {
             Log.Debug($"[PlaylistOutbox] Metadata edit for '{playlist.Name}' annihilated back to baseline");
             PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, null, shouldDelete: true);
-            _notifications.CompleteTaskNotification(GetTaskKey(playlist.Id), removeIfAnnihilated: true);
+            if (ownerId == CurrentOwnerId) _notifications.CompleteTaskNotification(GetTaskKey(playlist.Id), removeIfAnnihilated: true);
         }
         else if (snapshotToPersist != null)
         {
             Log.Debug($"[PlaylistOutbox] Enqueued LWW metadata for '{playlist.Name}' (name={snapshotToPersist.HasPendingName}, desc={snapshotToPersist.HasPendingDescription}, thumb={snapshotToPersist.HasPendingThumbnail})");
             PersistOrDeleteAsyncFireAndForget(ownerId, playlist.Id, snapshotToPersist, shouldDelete: false);
-            SyncTaskNotificationForState(snapshotToPersist);
+            if (ownerId == CurrentOwnerId) SyncTaskNotificationForState(snapshotToPersist);
             SignalWorker();
         }
     }
@@ -718,9 +744,12 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
     /// <summary>
     /// Forces an immediate flush of all accumulated mutations for a specific playlist or likes.
     /// </summary>
-    internal async Task FlushPlaylistAsync(string playlistId, CancellationToken ct = default)
+    internal Task FlushPlaylistAsync(string playlistId, CancellationToken ct = default) =>
+        FlushPlaylistAsync(playlistId, _registry.CaptureOwnerScope(), ct);
+
+    private async Task FlushPlaylistAsync(string playlistId, TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
-        if (_disposed || !_auth.IsAuthenticated || string.IsNullOrEmpty(playlistId))
+        if (_disposed || !IsCloudOwnerCurrent(scope, scope.OwnerId, ct) || string.IsNullOrEmpty(playlistId))
             return;
 
         await EnsureOutboxHydratedAsync(ct).ConfigureAwait(false);
@@ -728,7 +757,8 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         await _flushLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var ownerId = CurrentOwnerId;
+            if (!IsCloudOwnerCurrent(scope, scope.OwnerId, ct)) return;
+            var ownerId = scope.OwnerId;
             CloudPlaylistOutboxState? snapshot;
             lock (_outboxLock)
             {
@@ -737,7 +767,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                 snapshot = CloneStateUnderLock(state);
             }
 
-            await ProcessTargetStateAsync(snapshot, ct).ConfigureAwait(false);
+            await ProcessTargetStateAsync(snapshot, ct, scope).ConfigureAwait(false);
         }
         finally
         {
@@ -1112,9 +1142,10 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         await Task.WhenAny(wakeTask, delayTask).ConfigureAwait(false);
     }
 
-    private async Task ProcessTargetStateAsync(CloudPlaylistOutboxState requested, CancellationToken ct)
+    private async Task ProcessTargetStateAsync(CloudPlaylistOutboxState requested, CancellationToken ct, TrackRegistry.OwnerScope? expectedScope = null)
     {
-        if (!_auth.IsAuthenticated)
+        var scope = expectedScope ?? _registry.CaptureOwnerScope();
+        if (!IsCloudOwnerCurrent(scope, requested.OwnerId, ct))
             return;
 
         // Snapshot is re-taken under the lock: a stale FlushAll snapshot could send mutations that were already annihilated
@@ -1122,28 +1153,44 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         if (snapshot == null)
             return;
 
+        using var ownerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        void RevokeOwner()
+        {
+            if (IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
+            try { ownerCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+        _auth.OnAuthStateChanged += RevokeOwner;
         try
         {
+            RevokeOwner();
+            var ownerToken = ownerCts.Token;
+            if (ownerToken.IsCancellationRequested) return;
             var sw = Stopwatch.StartNew();
             string opsSummary = BuildOperationsSummary(snapshot);
             SyncTaskNotificationForState(snapshot, isSendingNow: true);
 
             if (string.Equals(snapshot.TargetId, LikesOutboxTargetId, StringComparison.Ordinal))
             {
-                await ProcessLikesOutboxAsync(snapshot, opsSummary, sw, ct).ConfigureAwait(false);
+                await ProcessLikesOutboxAsync(snapshot, opsSummary, sw, scope, ownerToken).ConfigureAwait(false);
                 return;
             }
 
             if (snapshot.PendingDeletePlaylist)
             {
-                await ProcessDeletePlaylistAsync(snapshot, sw, ct).ConfigureAwait(false);
+                await ProcessDeletePlaylistAsync(snapshot, sw, scope, ownerToken).ConfigureAwait(false);
                 return;
             }
 
-            await ProcessPlaylistMutationsAsync(snapshot, opsSummary, sw, ct).ConfigureAwait(false);
+            await ProcessPlaylistMutationsAsync(snapshot, opsSummary, sw, scope, ownerToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ownerCts.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            // Keep the original-owner entry; owner switch is not a permanent mutation failure.
         }
         finally
         {
+            _auth.OnAuthStateChanged -= RevokeOwner;
             EndFlight(snapshot);
         }
     }
@@ -1216,18 +1263,22 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         string.Equals(_inFlightTargetId, targetId, StringComparison.Ordinal) &&
         string.Equals(_inFlightOwnerId, ownerId, StringComparison.Ordinal);
 
-    private async Task ProcessDeletePlaylistAsync(CloudPlaylistOutboxState snapshot, Stopwatch sw, CancellationToken ct)
+    private async Task ProcessDeletePlaylistAsync(CloudPlaylistOutboxState snapshot, Stopwatch sw, TrackRegistry.OwnerScope scope,
+        CancellationToken ct)
     {
+        if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
         var youtubeId = snapshot.YoutubePlaylistId;
         if (!string.IsNullOrEmpty(youtubeId))
         {
             try
             {
-                await _youtube.DeletePlaylistAsync(youtubeId).ConfigureAwait(false);
+                await _youtube.DeletePlaylistAsync(youtubeId, ct).ConfigureAwait(false);
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 Log.Info($"[PlaylistOutbox] Flushed DeletePlaylist for '{snapshot.PlaylistDisplayName ?? snapshot.TargetId}' (YT: {youtubeId}) in {sw.ElapsedMilliseconds}ms");
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 var kind = ClassifyFlushFailure(ex, ct, snapshot.RetryCount);
                 if (kind == CloudOutboxFailureKind.NotFound)
                 {
@@ -1251,6 +1302,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             RememberDeletedPlaylist(snapshot.OwnerId, youtubeId);
         }
 
+        if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
         DiscardPlaylistOutbox(snapshot.TargetId, snapshot.OwnerId);
         _notifications.CompleteTaskNotification(
             GetTaskKey(snapshot.TargetId),
@@ -1262,12 +1314,14 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         CloudPlaylistOutboxState snapshot,
         string opsSummary,
         Stopwatch sw,
+        TrackRegistry.OwnerScope scope,
         CancellationToken ct)
     {
         Playlist? playlist = null;
         try
         {
             playlist = await _playlists.GetByIdAsync(snapshot.TargetId, snapshot.OwnerId, ct).ConfigureAwait(false);
+            if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
             if (playlist == null || !playlist.IsFromAccount || !playlist.IsEditable)
             {
                 DiscardPlaylistOutbox(snapshot.TargetId, snapshot.OwnerId);
@@ -1289,12 +1343,14 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             {
                 string createdName = playlist.Name;
                 string createdDescription = playlist.Description?.Trim() ?? string.Empty;
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 var createdYtId = await _youtube.CreatePlaylistAsync(
                     createdName,
                     videoIds: null,
                     description: createdDescription,
                     ct).ConfigureAwait(false);
 
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 if (string.IsNullOrEmpty(createdYtId))
                     throw new YoutubeExplodeException("YouTube returned empty playlistId on Phase 0 creation.");
 
@@ -1314,6 +1370,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                 }
             }
 
+            if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
             var youtubeId = playlist.YoutubeId!;
 
             // ═══ PHASE 1: Video deletion (ACTION_REMOVE_VIDEO) ═══
@@ -1322,6 +1379,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                 var setVideoIdsToRemove = await ResolveSetVideoIdsForRemovalAsync(
                     playlist, snapshot.PendingRemoveTracks, ct).ConfigureAwait(false);
 
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 if (!playlist.CanSyncToCloud)
                 {
                     DiscardPlaylistOutbox(playlist.Id, snapshot.OwnerId);
@@ -1336,16 +1394,19 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                     (rejectedPhaseKeys ??= []).Add("CloudTask_RemoveTracks");
                 }
 
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 CommitCompletedRemovePhase(snapshot.OwnerId, playlist.Id, snapshot.PendingRemoveTracks);
             }
 
             // ═══ PHASE 2: Batch video addition (ACTION_ADD_VIDEO) ═══
             if (addIds.Count > 0)
             {
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 var returnedSetVideoIds = await _youtube.MutationsClientAddTracksAsync(youtubeId, addIds, ct)
                     .ConfigureAwait(false);
 
                 // Response is aligned by videoId; to_be_updated_by_client placeholders are not persisted to the DB
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 var mappings = CloudOutboxCoalescer.MapAddedSetVideoIds(addIds, returnedSetVideoIds);
                 if (mappings.Count > 0)
                 {
@@ -1366,6 +1427,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                     (rejectedPhaseKeys ??= []).Add("CloudTask_Reorder");
                 }
 
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 CommitCompletedReorderPhase(snapshot.OwnerId, playlist.Id, snapshot.TargetTrackOrder);
             }
 
@@ -1377,12 +1439,14 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             if (sendName || sendDescription)
             {
                 // Title and description are dispatched in a single edit_playlist with two actions
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 await _youtube.EditPlaylistDetailsAsync(
                     youtubeId,
                     sendName ? snapshot.TargetName : null,
                     sendDescription ? snapshot.TargetDescription!.Trim() : null,
                     ct).ConfigureAwait(false);
 
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 if (sendName)
                     CommitCompletedNamePhase(snapshot.OwnerId, playlist.Id, snapshot.TargetName!);
                 if (sendDescription)
@@ -1393,8 +1457,10 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             {
                 await WaitForAudioBufferingQuietWindowAsync(ct).ConfigureAwait(false);
 
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 bool uploaded = await UploadThumbnailToYoutubeAsync(youtubeId, snapshot.TargetThumbnailUrl!, ct)
                     .ConfigureAwait(false);
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 if (uploaded)
                 {
                     playlist.ETag = ThumbnailComparer.Normalize(snapshot.TargetThumbnailUrl);
@@ -1404,6 +1470,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             }
 
             // Point update instead of a full Upsert: does not resurrect a deleted row or overwrite concurrent edits
+            if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
             playlist.LastSyncedAtUtc = DateTime.UtcNow;
             playlist.IsCloudUnavailable = false;
             await _playlists.UpdateCloudLinkStateAsync(
@@ -1442,7 +1509,8 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            await HandlePlaylistFlushFailureAsync(snapshot, playlist, ex, ct).ConfigureAwait(false);
+            if (IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct))
+                await HandlePlaylistFlushFailureAsync(snapshot, playlist, ex, ct).ConfigureAwait(false);
         }
     }
 
@@ -1479,7 +1547,8 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         {
             Log.Warn($"[PlaylistOutbox] Phase 0: playlist '{playlist.Id}' was deleted or unlinked during creation -> removing orphan cloud playlist {createdYtId}");
             DiscardPlaylistOutbox(snapshot.TargetId, snapshot.OwnerId);
-            await TryDeleteOrphanCloudPlaylistAsync(snapshot.OwnerId, createdYtId).ConfigureAwait(false);
+            if (!ct.IsCancellationRequested && snapshot.OwnerId == CurrentOwnerId)
+                await TryDeleteOrphanCloudPlaylistAsync(snapshot.OwnerId, createdYtId, ct).ConfigureAwait(false);
             return false;
         }
 
@@ -1515,12 +1584,14 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         return result;
     }
 
-    private async Task TryDeleteOrphanCloudPlaylistAsync(string ownerId, string youtubeId)
+    private async Task TryDeleteOrphanCloudPlaylistAsync(string ownerId, string youtubeId, CancellationToken ct)
     {
         try
         {
-            await _youtube.DeletePlaylistAsync(youtubeId).ConfigureAwait(false);
-            RememberDeletedPlaylist(ownerId, youtubeId);
+            ct.ThrowIfCancellationRequested();
+            if (ownerId != CurrentOwnerId) return;
+            await _youtube.DeletePlaylistAsync(youtubeId, ct).ConfigureAwait(false);
+            if (!ct.IsCancellationRequested && ownerId == CurrentOwnerId) RememberDeletedPlaylist(ownerId, youtubeId);
         }
         catch (Exception ex)
         {
@@ -1566,10 +1637,14 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         MarkRetryNeeded(snapshot.OwnerId, snapshot.TargetId, ex.Message, kind);
     }
 
+    private bool IsCloudOwnerCurrent(TrackRegistry.OwnerScope scope, string ownerId, CancellationToken ct) =>
+        _auth.IsAuthenticated && scope.OwnerId == ownerId && ownerId == CurrentOwnerId &&
+        _registry.IsOwnerScopeCurrent(scope, ct);
     private async Task ProcessLikesOutboxAsync(
         CloudPlaylistOutboxState snapshot,
         string opsSummary,
         Stopwatch sw,
+        TrackRegistry.OwnerScope scope,
         CancellationToken ct)
     {
         _ = opsSummary;
@@ -1580,6 +1655,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         for (int i = 0; i < snapshot.PendingLikes.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
+            if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
             var trackId = snapshot.PendingLikes[i].TrackId;
             bool targetLiked;
 
@@ -1597,19 +1673,20 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
 
             try
             {
-                await _youtube.LikeTrackAsync(trackId, targetLiked).ConfigureAwait(false);
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
+                await _youtube.LikeTrackAsync(trackId, targetLiked, ct).ConfigureAwait(false);
 
-                if (!_auth.IsAuthenticated)
-                {
-                    MarkRetryNeeded(snapshot.OwnerId, LikesOutboxTargetId, "Session lost during like flush", CloudOutboxFailureKind.AuthRequired);
-                    return;
-                }
+                // Transport may have raced an account change. Do not mark the old entry sent
+                // or dispatch any remaining snapshot entries on a new owner; idempotent retry
+                // remains in the original bucket when that owner returns.
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
 
                 CommitCompletedLikeEntry(snapshot.OwnerId, trackId, targetLiked);
                 flushedCount++;
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
+                if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
                 var kind = ClassifyFlushFailure(ex, ct, snapshot.RetryCount);
                 if (kind is CloudOutboxFailureKind.Permanent or CloudOutboxFailureKind.Forbidden or CloudOutboxFailureKind.NotFound)
                 {
@@ -1630,6 +1707,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             }
         }
 
+        if (!IsCloudOwnerCurrent(scope, snapshot.OwnerId, ct)) return;
         sw.Stop();
         Log.Info($"[PlaylistOutbox] Flushed {flushedCount} like mutation(s) in {sw.ElapsedMilliseconds}ms");
 
@@ -1665,7 +1743,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             await _youtube.MutationsClientRemoveTracksAsync(youtubeId, setVideoIds, ct).ConfigureAwait(false);
             return true;
         }
-        catch (Exception ex) when (CloudOutboxCoalescer.IsRejectedEdit(ex) && _auth.IsAuthenticated)
+        catch (Exception ex) when (!ct.IsCancellationRequested && CloudOutboxCoalescer.IsRejectedEdit(ex) && _auth.IsAuthenticated)
         {
             Log.Warn($"[PlaylistOutbox] Cloud rejected removal of {setVideoIds.Count} track(s) in '{playlist.Name}' " +
                      $"({DescribeRejection(ex)}) -> rebasing on cloud state");
@@ -1694,7 +1772,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                      $"{rebasedIds.Count} of {setVideoIds.Count} track(s)");
             return true;
         }
-        catch (Exception ex) when (CloudOutboxCoalescer.IsRejectedEdit(ex) && _auth.IsAuthenticated)
+        catch (Exception ex) when (!ct.IsCancellationRequested && CloudOutboxCoalescer.IsRejectedEdit(ex) && _auth.IsAuthenticated)
         {
             Log.Warn($"[PlaylistOutbox] Cloud rejected rebased removal in '{playlist.Name}' " +
                      $"({DescribeRejection(ex)}) -> phase skipped");
@@ -1908,7 +1986,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             await _youtube.MoveTracksInPlaylistAsync(playlist.YoutubeId!, moves, ct).ConfigureAwait(false);
             return true;
         }
-        catch (Exception ex) when (CloudOutboxCoalescer.IsRejectedEdit(ex) && _auth.IsAuthenticated)
+        catch (Exception ex) when (!ct.IsCancellationRequested && CloudOutboxCoalescer.IsRejectedEdit(ex) && _auth.IsAuthenticated)
         {
             Log.Warn($"[PlaylistOutbox] Cloud rejected reorder of '{playlist.Name}' " +
                      $"({DescribeRejection(ex)}) -> rebasing on cloud state");
@@ -1931,7 +2009,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             Log.Info($"[PlaylistOutbox] Rebased reorder succeeded for '{playlist.Name}': {rebasedMoves.Count} move(s)");
             return true;
         }
-        catch (Exception ex) when (CloudOutboxCoalescer.IsRejectedEdit(ex) && _auth.IsAuthenticated)
+        catch (Exception ex) when (!ct.IsCancellationRequested && CloudOutboxCoalescer.IsRejectedEdit(ex) && _auth.IsAuthenticated)
         {
             Log.Warn($"[PlaylistOutbox] Cloud rejected rebased reorder of '{playlist.Name}' " +
                      $"({DescribeRejection(ex)}) -> phase skipped");
@@ -2738,11 +2816,14 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
     /// <summary>
     /// Optimistically switches the playlist to two-way sync mode and queues Phase 0 creation into the Outbox (0 ms, non-blocking UI).
     /// </summary>
-    public async Task<bool> LinkToCloudAsync(Playlist playlist, CancellationToken ct = default)
+    public Task<bool> LinkToCloudAsync(Playlist playlist, CancellationToken ct = default) =>
+        LinkToCloudAsync(playlist, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<bool> LinkToCloudAsync(Playlist playlist, TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(playlist);
 
-        if (!_auth.IsAuthenticated) return false;
+        if (playlist.OwnerId != scope.OwnerId || !IsCloudOwnerCurrent(scope, scope.OwnerId, ct)) return false;
 
         try
         {
@@ -2751,8 +2832,8 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             playlist.UpdatedAt = DateTime.Now;
             await _playlists.UpsertAsync(playlist, ct).ConfigureAwait(false);
 
-            var trackIds = await _playlists.GetTrackIdsAsync(playlist.Id, CurrentOwnerId, ct).ConfigureAwait(false);
-            EnqueueCreatePlaylist(playlist, trackIds);
+            var trackIds = await _playlists.GetTrackIdsAsync(playlist.Id, scope.OwnerId, ct).ConfigureAwait(false);
+            EnqueueCreatePlaylistForOwner(scope.OwnerId, playlist, trackIds);
             return true;
         }
         catch (Exception ex)
@@ -2766,33 +2847,41 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
     /// Creates a diff snapshot between the local playlist and the remote YouTube representation.
     /// Force-flushes pending Outbox mutations for this playlist beforehand.
     /// </summary>
-    public async Task<PlaylistSyncPreview?> BuildPreviewAsync(Playlist playlist, CancellationToken ct = default)
+    public Task<PlaylistSyncPreview?> BuildPreviewAsync(Playlist playlist, CancellationToken ct = default) =>
+        BuildPreviewAsync(playlist, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<PlaylistSyncPreview?> BuildPreviewAsync(Playlist playlist, TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(playlist);
 
-        if (string.IsNullOrEmpty(playlist.YoutubeId))
+        if (!IsPlaylistOwnerCurrent(_registry, playlist, scope, ct) || string.IsNullOrEmpty(playlist.YoutubeId))
             return null;
 
+        var localId = playlist.Id;
+        var youtubeId = playlist.YoutubeId;
         try
         {
             VideoController.ThrowIfInCooldown();
 
             // First, flush all pending local Outbox mutations for this playlist
-            await FlushPlaylistAsync(playlist.Id, ct).ConfigureAwait(false);
+            await FlushPlaylistAsync(localId, scope, ct).ConfigureAwait(false);
 
-            var refreshedPlaylist = await _playlists.GetByIdAsync(playlist.Id, CurrentOwnerId, ct).ConfigureAwait(false);
+            if (!IsPlaylistOwnerCurrent(_registry, playlist, scope, ct) || playlist.Id != localId || playlist.YoutubeId != youtubeId) return null;
+            var refreshedPlaylist = await _playlists.GetByIdAsync(localId, scope.OwnerId, ct).ConfigureAwait(false);
+            if (!IsPlaylistOwnerCurrent(_registry, playlist, scope, ct) || playlist.Id != localId || playlist.YoutubeId != youtubeId) return null;
             if (refreshedPlaylist != null)
             {
                 playlist.Ownership = refreshedPlaylist.Ownership;
                 playlist.SyncMode = refreshedPlaylist.SyncMode;
                 playlist.YoutubeId = refreshedPlaylist.YoutubeId;
-                if (string.IsNullOrEmpty(playlist.YoutubeId))
+                youtubeId = playlist.YoutubeId;
+                if (string.IsNullOrEmpty(youtubeId))
                     return null;
             }
 
-            var fullDataTask = _youtube.GetFullPlaylistDataAsync(playlist.YoutubeId, ct);
-            var localTrackIdsTask = _playlists.GetTrackIdsAsync(playlist.Id, CurrentOwnerId, ct);
-            var localLinksTask = _playlists.GetTracksWithSetVideoIdsAsync(playlist.Id, ct);
+            var fullDataTask = _youtube.GetFullPlaylistDataAsync(youtubeId!, ct);
+            var localTrackIdsTask = _playlists.GetTrackIdsAsync(localId, scope.OwnerId, ct);
+            var localLinksTask = _playlists.GetTracksWithSetVideoIdsAsync(localId, ct);
 
             await Task.WhenAll(fullDataTask, localTrackIdsTask, localLinksTask).ConfigureAwait(false);
 
@@ -2800,6 +2889,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             var localTrackIds = await localTrackIdsTask.ConfigureAwait(false);
             var localLinks = await localLinksTask.ConfigureAwait(false);
 
+            if (!IsPlaylistOwnerCurrent(_registry, playlist, scope, ct) || playlist.Id != localId || playlist.YoutubeId != youtubeId) return null;
             if (fullData == null)
             {
                 playlist.IsCloudUnavailable = true;
@@ -2925,7 +3015,9 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                 CloudOnlyTrackCount = cloudOnlyCount,
                 CommonTrackCount = commonCount,
                 CloudRemovedTrackCount = cloudRemovedCount,
-                YoutubePlaylistId = playlist.YoutubeId,
+                YoutubePlaylistId = youtubeId,
+                LocalPlaylistId = localId,
+                SourceOwnerScope = scope,
                 CachedCloudData = fullData
             };
 
@@ -2946,13 +3038,14 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                      $"thumb={preview.ThumbnailDiffers}, +local={localOnlyCount}, +cloud={cloudOnlyCount}, -cloud={cloudRemovedCount}, common={commonCount}), " +
                      $"ownership={playlist.Ownership}, canSyncToCloud={playlist.CanSyncToCloud}");
 
-            return preview;
+            return IsPlaylistOwnerCurrent(_registry, playlist, scope, ct) && playlist.Id == localId && playlist.YoutubeId == youtubeId ? preview : null;
         }
         catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
             Log.Warn(
                 $"[PlaylistSync] Playlist '{playlist.Name}' ({playlist.YoutubeId}) returned 404 Not Found. Downgrading to LocalOnly...");
-            DiscardPlaylistOutbox(playlist.Id);
+            if (!IsPlaylistOwnerCurrent(_registry, playlist, scope, ct) || playlist.Id != localId || playlist.YoutubeId != youtubeId) return null;
+            DiscardPlaylistOutbox(playlist.Id, scope.OwnerId);
             await DowngradeDeadCloudPlaylistAsync(playlist, ct).ConfigureAwait(false);
             return null;
         }
@@ -2960,14 +3053,15 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         {
             Log.Warn(
                 $"[PlaylistSync] Playlist '{playlist.Name}' ({playlist.YoutubeId}) is unavailable. Downgrading to LocalOnly...");
-            DiscardPlaylistOutbox(playlist.Id);
+            if (!IsPlaylistOwnerCurrent(_registry, playlist, scope, ct) || playlist.Id != localId || playlist.YoutubeId != youtubeId) return null;
+            DiscardPlaylistOutbox(playlist.Id, scope.OwnerId);
             await DowngradeDeadCloudPlaylistAsync(playlist, ct).ConfigureAwait(false);
             return null;
         }
         catch (Exception ex)
         {
             Log.Error($"[PlaylistSync] Preview failed: {ex.Message}");
-            if (ex is HttpRequestException)
+            if (ex is HttpRequestException && IsPlaylistOwnerCurrent(_registry, playlist, scope, ct) && playlist.Id == localId && playlist.YoutubeId == youtubeId)
             {
                 playlist.IsCloudUnavailable = true;
                 try
@@ -2986,39 +3080,45 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
     /// <summary>
     /// Applies the selected synchronization parameters to the local and cloud playlists.
     /// </summary>
-    public async Task<PlaylistSyncResult> ApplySyncAsync(
-        Playlist playlist,
-        PlaylistSyncPreview preview,
-        PlaylistSyncOptions options,
-        CancellationToken ct = default)
+    public Task<PlaylistSyncResult> ApplySyncAsync(Playlist playlist, PlaylistSyncPreview preview,
+        PlaylistSyncOptions options, CancellationToken ct = default) =>
+        ApplySyncAsync(playlist, preview, options, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<PlaylistSyncResult> ApplySyncAsync(Playlist playlist, PlaylistSyncPreview preview,
+        PlaylistSyncOptions options, TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(playlist);
         ArgumentNullException.ThrowIfNull(preview);
         ArgumentNullException.ThrowIfNull(options);
 
+        if (!IsPreviewTargetCurrent(_registry, playlist, preview, scope, ct))
+            return PlaylistSyncResult.Fail("Playlist preview expired.");
         try
         {
-            DiscardPlaylistOutbox(playlist.Id);
+            DiscardPlaylistOutbox(playlist.Id, scope.OwnerId);
 
-            bool metadataChanged = await SyncMetadataAsync(playlist, preview, options, ct).ConfigureAwait(false);
+            bool metadataChanged = await SyncMetadataAsync(playlist, preview, options, scope, ct).ConfigureAwait(false);
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
             int addedLocally = 0, addedToCloud = 0, removedLocally = 0, removedFromCloud = 0;
 
             var cloudData = preview.CachedCloudData
-                            ?? await _youtube.GetFullPlaylistDataAsync(playlist.YoutubeId!, ct).ConfigureAwait(false);
+                            ?? await _youtube.GetFullPlaylistDataAsync(preview.YoutubePlaylistId!, ct).ConfigureAwait(false);
 
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
             if (options.SyncTracks && cloudData != null)
             {
                 (addedLocally, addedToCloud, removedLocally, removedFromCloud) = options.Strategy switch
                 {
-                    PlaylistSyncStrategy.ReplaceLocal => await ReplaceLocalTracksAsync(playlist, cloudData, ct)
+                    PlaylistSyncStrategy.ReplaceLocal => await ReplaceLocalTracksAsync(playlist, cloudData, preview, scope, ct)
                         .ConfigureAwait(false),
-                    PlaylistSyncStrategy.ReplaceCloud => await ReplaceCloudTracksAsync(playlist, cloudData, ct)
+                    PlaylistSyncStrategy.ReplaceCloud => await ReplaceCloudTracksAsync(playlist, cloudData, preview, scope, ct)
                         .ConfigureAwait(false),
-                    PlaylistSyncStrategy.Merge => await MergeTracksAsync(playlist, cloudData, ct).ConfigureAwait(false),
+                    PlaylistSyncStrategy.Merge => await MergeTracksAsync(playlist, cloudData, preview, scope, ct).ConfigureAwait(false),
                     _ => (0, 0, 0, 0)
                 };
             }
 
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
             if (cloudData != null)
             {
                 if (ShouldUpdateViewCount(playlist.ViewCount, cloudData.ViewCount))
@@ -3064,7 +3164,9 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             playlist.IsCloudUnavailable = false;
             playlist.UpdatedAt = DateTime.Now;
 
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
             await _playlists.UpsertAsync(playlist, ct).ConfigureAwait(false);
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
 
             var syncResult = new PlaylistSyncResult
             {
@@ -3092,84 +3194,57 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
     /// <summary>
     /// Performs direct playlist synchronization without showing a preliminary UI dialog.
     /// </summary>
-    public async Task<PlaylistSyncResult> SyncDirectAsync(
-        Playlist playlist,
-        PlaylistSyncOptions options,
-        CancellationToken ct = default)
+    public Task<PlaylistSyncResult> SyncDirectAsync(Playlist playlist, PlaylistSyncOptions options,
+        CancellationToken ct = default) => SyncDirectAsync(playlist, options, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<PlaylistSyncResult> SyncDirectAsync(Playlist playlist, PlaylistSyncOptions options,
+        TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
-        var preview = await BuildPreviewAsync(playlist, ct).ConfigureAwait(false);
+        var preview = await BuildPreviewAsync(playlist, scope, ct).ConfigureAwait(false);
         if (preview == null)
             return PlaylistSyncResult.Fail("Failed to generate preview from YouTube");
 
-        return await ApplySyncAsync(playlist, preview, options, ct).ConfigureAwait(false);
+        return await ApplySyncAsync(playlist, preview, options, scope, ct).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Synchronizes the current account's Liked songs with YouTube Music.
     /// Flushes all pending local like mutations from the Outbox beforehand.
     /// </summary>
-    public async Task SyncLikedTracksAsync(CancellationToken ct = default)
-    {
-        if (!_auth.IsAuthenticated) return;
+    public Task SyncLikedTracksAsync(CancellationToken ct = default) => SyncLikedTracksAsync(_registry.CaptureOwnerScope(), ct);
 
+    internal async Task SyncLikedTracksAsync(TrackRegistry.OwnerScope scope, CancellationToken ct)
+    {
+        if (!IsCloudOwnerCurrent(scope, scope.OwnerId, ct)) return;
+        using var ownerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        void RevokeOwner()
+        {
+            if (IsCloudOwnerCurrent(scope, scope.OwnerId, ct)) return;
+            try { ownerCts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+        _auth.OnAuthStateChanged += RevokeOwner;
+        var ownerToken = ownerCts.Token;
         try
         {
-            await FlushLikesAsync(ct).ConfigureAwait(false);
+            RevokeOwner();
+            await FlushPlaylistAsync(LikesOutboxTargetId, scope, ownerToken).ConfigureAwait(false);
+            if (!IsCloudOwnerCurrent(scope, scope.OwnerId, ownerToken)) return;
+            long revision = _registry.AcceptedLikeRevision;
 
             Log.Info("[PlaylistSync] Starting liked videos sync from YouTube...");
-            var likedTracks = await _ytUser.GetLikedTracksAsync(_youtube, ct: ct).ConfigureAwait(false);
-            ct.ThrowIfCancellationRequested();
-            if (likedTracks.Count == 0) return;
+            var likedTracks = await _ytUser.GetLikedTracksAsync(_youtube, ct: ownerToken).ConfigureAwait(false);
+            if (!IsCloudOwnerCurrent(scope, scope.OwnerId, ownerToken) || likedTracks.Count == 0) return;
 
-            var ownerId = CurrentOwnerId;
-
-            // Pending and recently sent likes take precedence over cloud fetch, which lags behind writes
-            Dictionary<string, bool>? overrides;
-            lock (_outboxLock)
+            // Capture pending and recently sent likes only inside the same admission gate as local writes.
+            await ApplyFetchedLikesAsync(_registry, _tracks, scope, revision, likedTracks, () =>
             {
-                overrides = CollectLikeOverridesUnderLock(ownerId);
-            }
-
-            var filteredTracks = new List<TrackInfo>(likedTracks.Count);
-            var trackIds = new List<string>(likedTracks.Count);
-            var seen = new HashSet<string>(likedTracks.Count, StringComparer.Ordinal);
-            for (int i = 0; i < likedTracks.Count; i++)
-            {
-                var t = likedTracks[i];
-                if (overrides != null && overrides.TryGetValue(t.Id, out bool targetLiked) && !targetLiked)
-                    continue;
-
-                if (!seen.Add(t.Id))
-                    continue;
-
-                t.SetLikedState(true);
-                _registry.RegisterOrUpdate(t, hasUserContext: true);
-                filteredTracks.Add(t);
-                trackIds.Add(t.Id);
-            }
-
-            if (overrides != null)
-            {
-                foreach (var kvp in overrides)
-                {
-                    if (kvp.Value && seen.Add(kvp.Key))
-                        trackIds.Insert(0, kvp.Key);
-                }
-            }
-
-            // Re-synchronization without changes must not rewrite the entire likes list in SQLite
-            var localPrefix = await _tracks.GetLikedTrackIdsAsync(ownerId, limit: trackIds.Count, offset: 0, ct)
-                .ConfigureAwait(false);
-            if (CloudOutboxCoalescer.SequenceEqualOrdinal(localPrefix, trackIds))
-            {
-                Log.Info($"[PlaylistSync] Liked sync complete. {trackIds.Count} tracks already up to date.");
-                return;
-            }
-
-            await _tracks.UpsertBatchAsync(filteredTracks, ct).ConfigureAwait(false);
-            await _tracks.SetLikedBatchAsync(trackIds, ownerId, preserveOrder: true, ct).ConfigureAwait(false);
-
-            Log.Info($"[PlaylistSync] Liked sync complete. Processed {trackIds.Count} tracks.");
+                lock (_outboxLock) return CollectLikeOverridesUnderLock(scope.OwnerId);
+            }, ownerToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && ownerToken.IsCancellationRequested)
+        {
+            Log.Info("[PlaylistSync] Liked tracks sync discarded after owner change.");
         }
         catch (OperationCanceledException)
         {
@@ -3179,6 +3254,61 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         catch (Exception ex)
         {
             Log.Error($"[PlaylistSync] Liked tracks sync failed: {ex.Message}");
+        }
+        finally
+        {
+            _auth.OnAuthStateChanged -= RevokeOwner;
+        }
+    }
+
+    // No network operation runs under this gate. A new accepted local decision makes an older
+    // cloud snapshot stale; a queued local click runs after the import and therefore wins.
+    internal static async Task<bool> ApplyFetchedLikesAsync(TrackRegistry registry, ITrackRepository tracks,
+        TrackRegistry.OwnerScope scope, long revision, IReadOnlyList<TrackInfo> likedTracks,
+        Func<Dictionary<string, bool>?> getOverrides, CancellationToken ct)
+    {
+        bool IsCurrent() => registry.IsOwnerScopeCurrent(scope, ct) && registry.AcceptedLikeRevision == revision;
+        if (!IsCurrent()) return false;
+        await registry.LikeWriteGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!IsCurrent()) return false;
+            var overrides = getOverrides();
+            var filteredTracks = new List<TrackInfo>(likedTracks.Count);
+            var trackIds = new List<string>(likedTracks.Count);
+            var seen = new HashSet<string>(likedTracks.Count, StringComparer.Ordinal);
+            for (int i = 0; i < likedTracks.Count; i++)
+            {
+                var t = likedTracks[i];
+                if (overrides != null && overrides.TryGetValue(t.Id, out bool targetLiked) && !targetLiked) continue;
+                if (!seen.Add(t.Id)) continue;
+                filteredTracks.Add(t);
+                trackIds.Add(t.Id);
+            }
+            if (overrides != null)
+                foreach (var kvp in overrides)
+                    if (kvp.Value && seen.Add(kvp.Key)) trackIds.Insert(0, kvp.Key);
+
+            if (!IsCurrent()) return false;
+            var localPrefix = await tracks.GetLikedTrackIdsAsync(scope.OwnerId, limit: trackIds.Count, offset: 0, ct)
+                .ConfigureAwait(false);
+            if (!IsCurrent()) return false;
+            if (!CloudOutboxCoalescer.SequenceEqualOrdinal(localPrefix, trackIds))
+            {
+                await tracks.UpsertBatchAsync(filteredTracks, ct).ConfigureAwait(false);
+                if (!IsCurrent()) return false;
+                await tracks.SetLikedBatchAsync(trackIds, scope.OwnerId, preserveOrder: true, ct).ConfigureAwait(false);
+            }
+            // Only after durability, publish owner-specific state into the exact generation.
+            if (!IsCurrent()) return false;
+            for (int i = 0; i < filteredTracks.Count; i++)
+                if (!registry.TryPublishImportedLike(filteredTracks[i], scope, revision, ct)) return false;
+            Log.Info($"[PlaylistSync] Liked sync complete. Processed {trackIds.Count} tracks.");
+            return true;
+        }
+        finally
+        {
+            registry.LikeWriteGate.Release();
         }
     }
 
@@ -3245,15 +3375,33 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             ct: ct).ConfigureAwait(false);
     }
 
+    internal static bool IsPlaylistOwnerCurrent(TrackRegistry registry, Playlist playlist, TrackRegistry.OwnerScope scope, CancellationToken ct) =>
+        registry.IsOwnerScopeCurrent(scope, ct) && (playlist.OwnerId == scope.OwnerId ||
+            (scope.OwnerId == "guest" && string.IsNullOrEmpty(playlist.OwnerId)));
+
+    internal static bool IsPreviewTargetCurrent(TrackRegistry registry, Playlist playlist, PlaylistSyncPreview preview,
+        TrackRegistry.OwnerScope scope, CancellationToken ct) =>
+        IsPlaylistOwnerCurrent(registry, playlist, scope, ct) && ReferenceEquals(preview.SourceOwnerScope, scope) &&
+        playlist.Id == preview.LocalPlaylistId && !string.IsNullOrEmpty(preview.YoutubePlaylistId) &&
+        string.Equals(playlist.YoutubeId, preview.YoutubePlaylistId, StringComparison.Ordinal);
+
+    private void EnsurePreviewTargetCurrent(Playlist playlist, PlaylistSyncPreview preview,
+        TrackRegistry.OwnerScope scope, CancellationToken ct)
+    {
+        if (!IsPreviewTargetCurrent(_registry, playlist, preview, scope, ct))
+            throw new OperationCanceledException("Playlist preview expired.", ct);
+    }
+
     private async Task<bool> SyncMetadataAsync(
         Playlist playlist,
         PlaylistSyncPreview preview,
-        PlaylistSyncOptions options,
+        PlaylistSyncOptions options, TrackRegistry.OwnerScope scope,
         CancellationToken ct)
     {
         bool changed = false;
         bool isCloudSource = options.Strategy == PlaylistSyncStrategy.ReplaceLocal || !playlist.CanSyncToCloud;
 
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
         if (options.SyncName && preview.NameDiffers)
         {
             if (isCloudSource)
@@ -3265,9 +3413,9 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             {
                 try
                 {
-                    await _youtube.RenamePlaylistAsync(playlist.YoutubeId!, playlist.Name).ConfigureAwait(false);
+                    await _youtube.RenamePlaylistAsync(preview.YoutubePlaylistId!, playlist.Name).ConfigureAwait(false);
                 }
-                catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden && IsPreviewTargetCurrent(_registry, playlist, preview, scope, ct))
                 {
                     Log.Warn($"[PlaylistSync] 403 Forbidden on rename for '{playlist.YoutubeId}'. Reverting to Foreign read-only.");
                     playlist.Ownership = PlaylistOwnership.Foreign;
@@ -3275,13 +3423,14 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                     isCloudSource = true;
                     changed = true;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (IsPreviewTargetCurrent(_registry, playlist, preview, scope, ct))
                 {
                     Log.Error($"[PlaylistSync] Rename on YouTube failed: {ex.Message}");
                 }
             }
         }
 
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
         if (options.SyncDescription && preview.DescriptionDiffers)
         {
             if (isCloudSource)
@@ -3294,9 +3443,9 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                 try
                 {
                     var targetDesc = playlist.Description?.Trim() ?? string.Empty;
-                    await _youtube.EditPlaylistDescriptionAsync(playlist.YoutubeId!, targetDesc).ConfigureAwait(false);
+                    await _youtube.EditPlaylistDescriptionAsync(preview.YoutubePlaylistId!, targetDesc).ConfigureAwait(false);
                 }
-                catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden && IsPreviewTargetCurrent(_registry, playlist, preview, scope, ct))
                 {
                     Log.Warn($"[PlaylistSync] 403 Forbidden on description edit for '{playlist.YoutubeId}'. Reverting to Foreign read-only.");
                     playlist.Ownership = PlaylistOwnership.Foreign;
@@ -3304,13 +3453,14 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                     isCloudSource = true;
                     changed = true;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (IsPreviewTargetCurrent(_registry, playlist, preview, scope, ct))
                 {
                     Log.Error($"[PlaylistSync] Description update on YouTube failed: {ex.Message}");
                 }
             }
         }
 
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
         if (options.SyncThumbnail && preview.ThumbnailDiffers)
         {
             if (isCloudSource || string.IsNullOrEmpty(playlist.ThumbnailUrl) || ThumbnailComparer.IsYoutubeHosted(playlist.ThumbnailUrl))
@@ -3327,15 +3477,16 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             {
                 try
                 {
-                    var uploaded = await UploadThumbnailToYoutubeAsync(playlist.YoutubeId!, playlist.ThumbnailUrl, ct)
+                    var uploaded = await UploadThumbnailToYoutubeAsync(preview.YoutubePlaylistId!, playlist.ThumbnailUrl, ct)
                         .ConfigureAwait(false);
+                    EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
                     if (uploaded)
                     {
                         playlist.ETag = ThumbnailComparer.Normalize(playlist.ThumbnailUrl);
                         changed = true;
                     }
                 }
-                catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden)
+                catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden && IsPreviewTargetCurrent(_registry, playlist, preview, scope, ct))
                 {
                     Log.Warn($"[PlaylistSync] 403 Forbidden on thumbnail upload for '{playlist.YoutubeId}'. Reverting to Foreign read-only.");
                     playlist.Ownership = PlaylistOwnership.Foreign;
@@ -3347,32 +3498,31 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
                     }
                     changed = true;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (IsPreviewTargetCurrent(_registry, playlist, preview, scope, ct))
                 {
                     Log.Error($"[PlaylistSync] Thumbnail upload failed: {ex.Message}");
                 }
             }
         }
 
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
         return changed;
     }
 
     private async Task<(int AddedLocally, int AddedToCloud, int RemovedLocally, int RemovedFromCloud)>
-        ReplaceLocalTracksAsync(Playlist playlist, FullPlaylistSyncData fullData, CancellationToken ct)
+        ReplaceLocalTracksAsync(Playlist playlist, FullPlaylistSyncData fullData, PlaylistSyncPreview preview, TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
-        var localTrackIds = await _playlists.GetTrackIdsAsync(playlist.Id, CurrentOwnerId, ct).ConfigureAwait(false);
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
+        var localTrackIds = await _playlists.GetTrackIdsAsync(playlist.Id, scope.OwnerId, ct).ConfigureAwait(false);
 
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
         int removedLocally = 0;
         if (localTrackIds.Count > 0)
         {
-            removedLocally = await _playlists.RemoveTracksAsync(playlist.Id, localTrackIds, CurrentOwnerId, ct).ConfigureAwait(false);
+            removedLocally = await _playlists.RemoveTracksAsync(playlist.Id, localTrackIds, scope.OwnerId, ct).ConfigureAwait(false);
             for (int i = 0; i < localTrackIds.Count; i++)
             {
-                if (_registry.TryGet(localTrackIds[i]) is { } existingTrack)
-                {
-                    existingTrack.RemovePlaylistMembership(playlist.Id);
-                    _registry.UpdatePinStatus(existingTrack);
-                }
+                _registry.TrySetPlaylistMembership(localTrackIds[i], playlist.Id, false, scope, ct);
             }
         }
 
@@ -3384,9 +3534,10 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         {
             var remote = fullData.Tracks[i];
             var track = CreateTrackInfo(remote);
-            var canonical = _registry.RegisterOrUpdate(track);
-            canonical.AddPlaylistMembership(playlist.Id);
-            _registry.UpdatePinStatus(canonical);
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
+            var canonical = _registry.TryPublish(track, scope, ct, hasUserContext: false)
+                ?? throw new OperationCanceledException("Playlist owner changed", ct);
+            _registry.TrySetPlaylistMembership(canonical.Id, playlist.Id, true, scope, ct);
 
             canonicalTracks.Add(canonical);
             newTrackIds.Add(canonical.Id);
@@ -3397,10 +3548,13 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
 
         if (canonicalTracks.Count > 0)
         {
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
             await _tracks.UpsertBatchAsync(canonicalTracks, ct).ConfigureAwait(false);
-            await _playlists.AddTracksAsync(playlist.Id, newTrackIds, CurrentOwnerId, ct).ConfigureAwait(false);
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
+            await _playlists.AddTracksAsync(playlist.Id, newTrackIds, scope.OwnerId, ct).ConfigureAwait(false);
         }
 
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
         if (mappings.Count > 0)
             await _playlists.UpdateSetVideoIdsAsync(playlist.Id, mappings, ct).ConfigureAwait(false);
 
@@ -3408,10 +3562,11 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
     }
 
     private async Task<(int AddedLocally, int AddedToCloud, int RemovedLocally, int RemovedFromCloud)>
-        ReplaceCloudTracksAsync(Playlist playlist, FullPlaylistSyncData fullData, CancellationToken ct)
+        ReplaceCloudTracksAsync(Playlist playlist, FullPlaylistSyncData fullData, PlaylistSyncPreview preview, TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
-        var youtubeId = playlist.YoutubeId!;
-        var localTrackIds = await _playlists.GetTrackIdsAsync(playlist.Id, CurrentOwnerId, ct).ConfigureAwait(false);
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
+        var youtubeId = preview.YoutubePlaylistId!;
+        var localTrackIds = await _playlists.GetTrackIdsAsync(playlist.Id, scope.OwnerId, ct).ConfigureAwait(false);
 
         var localRawIdMap = new Dictionary<string, string>(localTrackIds.Count, StringComparer.Ordinal);
         for (int i = 0; i < localTrackIds.Count; i++)
@@ -3459,6 +3614,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         int removedFromCloud = 0;
         if (toRemoveSetVideoIds.Count > 0)
         {
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
             await _youtube.RemoveTracksFromPlaylistAsync(youtubeId, toRemoveSetVideoIds).ConfigureAwait(false);
             removedFromCloud = toRemoveSetVideoIds.Count;
         }
@@ -3478,6 +3634,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         int addedToCloud = 0;
         if (toUpload.Count > 0)
         {
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
             var newSetVideoIds = await _youtube.AddTracksToPlaylistAsync(youtubeId, toUpload).ConfigureAwait(false);
             addedToCloud = toUpload.Count;
 
@@ -3488,6 +3645,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             }
         }
 
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
         if (trackToSetVideoId.Count > 0)
         {
             var mappings = new List<(string TrackId, string SetVideoId)>(trackToSetVideoId.Count);
@@ -3521,17 +3679,20 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         var reorderMoves = BuildMinimalReorderMoves(simulatedCloudOrder, desiredOrder);
         if (reorderMoves.Count > 0)
         {
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
             await _youtube.MoveTracksInPlaylistAsync(youtubeId, reorderMoves, ct).ConfigureAwait(false);
         }
 
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
         return (0, addedToCloud, 0, removedFromCloud);
     }
 
     private async Task<(int AddedLocally, int AddedToCloud, int RemovedLocally, int RemovedFromCloud)>
-        MergeTracksAsync(Playlist playlist, FullPlaylistSyncData fullData, CancellationToken ct)
+        MergeTracksAsync(Playlist playlist, FullPlaylistSyncData fullData, PlaylistSyncPreview preview, TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
-        var youtubeId = playlist.YoutubeId!;
-        var localTrackIds = await _playlists.GetTrackIdsAsync(playlist.Id, CurrentOwnerId, ct).ConfigureAwait(false);
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
+        var youtubeId = preview.YoutubePlaylistId!;
+        var localTrackIds = await _playlists.GetTrackIdsAsync(playlist.Id, scope.OwnerId, ct).ConfigureAwait(false);
 
         var localIdSet = new HashSet<string>(localTrackIds, StringComparer.Ordinal);
         var cloudIdSet = new HashSet<string>(fullData.Tracks.Count, StringComparer.Ordinal);
@@ -3539,10 +3700,11 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             cloudIdSet.Add("yt_" + fullData.Tracks[i].VideoId);
 
         // Tracks deleted in the cloud on another device are removed locally rather than uploaded again
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
         var cloudDeleted = await SelectCloudDeletedLocalTracksAsync(playlist, cloudIdSet, ct).ConfigureAwait(false);
         int removedLocally = 0;
         if (cloudDeleted is { Count: > 0 })
-            removedLocally = await RemoveCloudDeletedLocalTracksAsync(playlist, cloudDeleted, ct).ConfigureAwait(false);
+            removedLocally = await RemoveCloudDeletedLocalTracksAsync(playlist, cloudDeleted, preview, scope, ct).ConfigureAwait(false);
 
         int addedLocally = 0;
         var setVideoIdMappings = new List<(string TrackId, string SetVideoId)>(fullData.Tracks.Count);
@@ -3558,11 +3720,13 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             if (!localIdSet.Contains(fullId))
             {
                 var track = CreateTrackInfo(remote);
-                var canonical = _registry.RegisterOrUpdate(track);
-                canonical.AddPlaylistMembership(playlist.Id);
-                _registry.UpdatePinStatus(canonical);
+                EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
+                var canonical = _registry.TryPublish(track, scope, ct, hasUserContext: false)
+                    ?? throw new OperationCanceledException("Playlist owner changed", ct);
+                _registry.TrySetPlaylistMembership(canonical.Id, playlist.Id, true, scope, ct);
                 await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
-                await _playlists.AddTrackAsync(playlist.Id, canonical.Id, CurrentOwnerId, null, ct)
+                EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
+                await _playlists.AddTrackAsync(playlist.Id, canonical.Id, scope.OwnerId, null, ct)
                     .ConfigureAwait(false);
                 addedLocally++;
             }
@@ -3582,6 +3746,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
         int addedToCloud = 0;
         if (toUpload.Count > 0)
         {
+            EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
             var newSetVideoIds = await _youtube.AddTracksToPlaylistAsync(youtubeId, toUpload).ConfigureAwait(false);
             addedToCloud = toUpload.Count;
 
@@ -3592,6 +3757,7 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
             }
         }
 
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
         if (setVideoIdMappings.Count > 0)
             await _playlists.UpdateSetVideoIdsAsync(playlist.Id, setVideoIdMappings, ct).ConfigureAwait(false);
 
@@ -3623,17 +3789,14 @@ public sealed class PlaylistSyncService : IDisposable, IAsyncDisposable
     private async Task<int> RemoveCloudDeletedLocalTracksAsync(
         Playlist playlist,
         HashSet<string> trackIds,
-        CancellationToken ct)
+        PlaylistSyncPreview preview, TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
-        int removed = await _playlists.RemoveTracksAsync(playlist.Id, trackIds, CurrentOwnerId, ct)
+        EnsurePreviewTargetCurrent(playlist, preview, scope, ct);
+        int removed = await _playlists.RemoveTracksAsync(playlist.Id, trackIds, scope.OwnerId, ct)
             .ConfigureAwait(false);
         foreach (var trackId in trackIds)
         {
-            if (_registry.TryGet(trackId) is { } existingTrack)
-            {
-                existingTrack.RemovePlaylistMembership(playlist.Id);
-                _registry.UpdatePinStatus(existingTrack);
-            }
+            _registry.TrySetPlaylistMembership(trackId, playlist.Id, false, scope, ct);
         }
 
         return removed;

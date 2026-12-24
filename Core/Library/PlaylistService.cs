@@ -13,6 +13,7 @@ public sealed class PlaylistService
     private readonly TrackRegistry _registry;
     private readonly CookieAuthService _auth;
     private readonly PlaylistSyncService _syncService;
+    private readonly LibraryService? _library;
 
     private readonly Dictionary<string, HashSet<string>> _playlistTrackIndex = new(StringComparer.Ordinal);
     private readonly Lock _indexLock = new();
@@ -24,6 +25,9 @@ public sealed class PlaylistService
     public event Action<string, IReadOnlyList<string>>? OnTracksAddedToPlaylist;
 
     private string CurrentOwnerId => _auth.State.DisplayId;
+    internal TrackRegistry.OwnerScope CaptureOwnerScope() => _registry.CaptureOwnerScope();
+    internal bool IsOwnerScopeCurrent(TrackRegistry.OwnerScope scope, CancellationToken ct = default) =>
+        _registry.IsOwnerScopeCurrent(scope, ct);
 
     private static Playlist CreateLikedPlaylist(string ownerId, int trackCount) => new()
     {
@@ -41,7 +45,8 @@ public sealed class PlaylistService
         ITrackRepository tracks,
         TrackRegistry registry,
         CookieAuthService auth,
-        PlaylistSyncService syncService)
+        PlaylistSyncService syncService,
+        LibraryService? library = null)
     {
         ArgumentNullException.ThrowIfNull(playlists);
         ArgumentNullException.ThrowIfNull(tracks);
@@ -54,6 +59,7 @@ public sealed class PlaylistService
         _registry = registry;
         _auth = auth;
         _syncService = syncService;
+        _library = library;
 
         _auth.OnAuthStateChanged += InvalidateIndex;
         _syncService.OnCloudPlaylistStateChanged += playlist => OnPlaylistChanged?.Invoke(playlist);
@@ -61,39 +67,47 @@ public sealed class PlaylistService
 
     #region Read API
 
-    public async Task<Playlist?> GetPlaylistAsync(string id, CancellationToken ct = default)
+    public Task<Playlist?> GetPlaylistAsync(string id, CancellationToken ct = default) =>
+        GetPlaylistAsync(id, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<Playlist?> GetPlaylistAsync(string id, TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return null;
         if (id == LibraryService.LikedPlaylistId)
         {
-            int count = await _tracks.CountLikedAsync(CurrentOwnerId, ct).ConfigureAwait(false);
-            return CreateLikedPlaylist(CurrentOwnerId, count);
+            int count = await _tracks.CountLikedAsync(scope.OwnerId, ct).ConfigureAwait(false);
+            return _registry.IsOwnerScopeCurrent(scope, ct) ? CreateLikedPlaylist(scope.OwnerId, count) : null;
         }
 
-        return await _playlists.GetByIdAsync(id, CurrentOwnerId, ct).ConfigureAwait(false);
+        var playlist = await _playlists.GetByIdAsync(id, scope.OwnerId, ct).ConfigureAwait(false);
+        return _registry.IsOwnerScopeCurrent(scope, ct) ? playlist : null;
     }
 
     public async Task<(Playlist Playlist, int TrackCount)?> GetPlaylistWithCountAsync(string playlistId, CancellationToken ct = default)
     {
+        var scope = _registry.CaptureOwnerScope();
         if (playlistId == LibraryService.LikedPlaylistId)
         {
-            var pl = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
+            var pl = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
             if (pl == null) return null;
             return (pl, pl.TrackCount);
         }
 
-        var playlist = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
+        var playlist = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
         if (playlist == null) return null;
-
-        var count = await _playlists.GetTrackCountAsync(playlistId, CurrentOwnerId, ct).ConfigureAwait(false);
-        return (playlist, count);
+        var count = await _playlists.GetTrackCountAsync(playlistId, scope.OwnerId, ct).ConfigureAwait(false);
+        return _registry.IsOwnerScopeCurrent(scope, ct) ? (playlist, count) : null;
     }
 
     public async Task<List<(Playlist Playlist, int TrackCount)>> GetAllPlaylistsWithCountsAsync(CancellationToken ct = default)
     {
-        var localList = await _playlists.GetAllWithCountsAsync(CurrentOwnerId, ct).ConfigureAwait(false);
-        int likedCount = await _tracks.CountLikedAsync(CurrentOwnerId, ct).ConfigureAwait(false);
+        var scope = _registry.CaptureOwnerScope();
+        var localList = await _playlists.GetAllWithCountsAsync(scope.OwnerId, ct).ConfigureAwait(false);
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return [];
+        int likedCount = await _tracks.CountLikedAsync(scope.OwnerId, ct).ConfigureAwait(false);
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return [];
 
-        var likedPlaylist = CreateLikedPlaylist(CurrentOwnerId, likedCount);
+        var likedPlaylist = CreateLikedPlaylist(scope.OwnerId, likedCount);
 
         var result = new List<(Playlist Playlist, int TrackCount)>(localList.Count + 1)
         {
@@ -101,7 +115,7 @@ public sealed class PlaylistService
         };
         result.AddRange(localList);
 
-        return result;
+        return _registry.IsOwnerScopeCurrent(scope, ct) ? result : [];
     }
 
     public async Task<List<Playlist>> GetAllPlaylistsAsync(CancellationToken ct = default)
@@ -117,37 +131,54 @@ public sealed class PlaylistService
         return result;
     }
 
-    public async Task<List<string>> GetPlaylistTrackIdsAsync(string playlistId, CancellationToken ct = default)
-    {
-        if (playlistId == LibraryService.LikedPlaylistId)
-        {
-            return await _tracks.GetLikedTrackIdsAsync(CurrentOwnerId, 10000, 0, ct).ConfigureAwait(false);
-        }
+    public Task<List<string>> GetPlaylistTrackIdsAsync(string playlistId, CancellationToken ct = default) =>
+        GetPlaylistTrackIdsAsync(playlistId, _registry.CaptureOwnerScope(), ct);
 
-        return await _playlists.GetTrackIdsAsync(playlistId, CurrentOwnerId, ct).ConfigureAwait(false);
+    internal async Task<List<string>> GetPlaylistTrackIdsAsync(string playlistId, TrackRegistry.OwnerScope scope,
+        CancellationToken ct)
+    {
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return [];
+        var ids = playlistId == LibraryService.LikedPlaylistId
+            ? await _tracks.GetLikedTrackIdsAsync(scope.OwnerId, 10000, 0, ct).ConfigureAwait(false)
+            : await _playlists.GetTrackIdsAsync(playlistId, scope.OwnerId, ct).ConfigureAwait(false);
+        return _registry.IsOwnerScopeCurrent(scope, ct) ? ids : [];
     }
 
     public Task<List<TrackInfo>> GetPlaylistTracksAsync(string playlistId, CancellationToken ct = default) =>
             GetPlaylistTracksAsync(playlistId, limit: 10000, offset: 0, ct);
 
-    public async Task<List<TrackInfo>> GetPlaylistTracksAsync(string playlistId, int limit, int offset = 0, CancellationToken ct = default)
+    public Task<List<TrackInfo>> GetPlaylistTracksAsync(string playlistId, int limit, int offset = 0, CancellationToken ct = default) =>
+        GetPlaylistTracksAsync(playlistId, _registry.CaptureOwnerScope(), ct, limit, offset);
+
+    internal Task<List<TrackInfo>> GetPlaylistTracksAsync(string playlistId, TrackRegistry.OwnerScope scope,
+        CancellationToken ct, int limit = 10000, int offset = 0)
     {
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return Task.FromResult<List<TrackInfo>>([]);
         if (playlistId == LibraryService.LikedPlaylistId)
-        {
-            var liked = await _tracks.GetLikedAsync(CurrentOwnerId, limit, offset, ct).ConfigureAwait(false);
-            for (int i = 0; i < liked.Count; i++)
-            {
-                var canonical = _registry.RegisterOrUpdate(liked[i]);
-                canonical.IsLiked = true;
-                liked[i] = canonical;
-            }
-            return liked;
-        }
+            return ReadLikedPlaylistAsync(_registry, scope, _tracks.GetLikedAsync(scope.OwnerId, limit, offset, ct),
+                _playlists.GetPlaylistsForTracksAsync, ct);
 
-        var trackIds = await _playlists.GetTrackIdsAsync(playlistId, CurrentOwnerId, limit, offset, ct).ConfigureAwait(false);
-        if (trackIds.Count == 0) return [];
+        return ReadPlaylistIdsAsync(_registry, scope,
+            _playlists.GetTrackIdsAsync(playlistId, scope.OwnerId, limit, offset, ct), ct);
+    }
 
-        return await _registry.PreloadAndReturnAsync(trackIds, ct).ConfigureAwait(false);
+    internal static async Task<List<TrackInfo>> ReadLikedPlaylistAsync(TrackRegistry registry,
+        TrackRegistry.OwnerScope scope, Task<List<TrackInfo>> read, LibraryService.ReadMemberships readMemberships,
+        CancellationToken ct)
+    {
+        var liked = await LibraryService.PublishOwnerPageAsync(registry, scope, new(read), readMemberships, ct)
+            .ConfigureAwait(false);
+        // A local unlike might have won since the rows were read.
+        liked.RemoveAll(static track => !track.IsLiked);
+        return registry.IsOwnerScopeCurrent(scope, ct) ? liked : [];
+    }
+
+    internal static async Task<List<TrackInfo>> ReadPlaylistIdsAsync(TrackRegistry registry,
+        TrackRegistry.OwnerScope scope, Task<List<string>> read, CancellationToken ct)
+    {
+        var ids = await read.ConfigureAwait(false);
+        if (!registry.IsOwnerScopeCurrent(scope, ct)) return [];
+        return await registry.PreloadAndReturnAsync(ids, scope, ct).ConfigureAwait(false);
     }
 
     public async Task<TimeSpan> GetPlaylistTotalDurationAsync(string playlistId, CancellationToken ct = default)
@@ -188,13 +219,14 @@ public sealed class PlaylistService
         {
             if (_isIndexInitialized) return;
 
-            var ownerId = CurrentOwnerId;
-            var playlists = await _playlists.GetAllAsync(ownerId, ct).ConfigureAwait(false);
-            var batchTrackIdsMap = await _playlists.GetAllPlaylistTrackIdsAsync(ownerId, ct).ConfigureAwait(false);
+            var scope = _registry.CaptureOwnerScope();
+            var playlists = await _playlists.GetAllAsync(scope.OwnerId, ct).ConfigureAwait(false);
+            if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
+            var batchTrackIdsMap = await _playlists.GetAllPlaylistTrackIdsAsync(scope.OwnerId, ct).ConfigureAwait(false);
 
             lock (_indexLock)
             {
-                if (!string.Equals(CurrentOwnerId, ownerId, StringComparison.Ordinal))
+                if (!_registry.IsOwnerScopeCurrent(scope, ct))
                     return;
 
                 for (int i = 0; i < playlists.Count; i++)
@@ -267,21 +299,24 @@ public sealed class PlaylistService
         return (PlaylistMembershipState.Indeterminate, matchCount, targets.Count);
     }
 
-    public async Task<PlaylistMembershipState> ToggleTracksMembershipAsync(
-        string playlistId,
-        IReadOnlyList<TrackInfo> targets,
-        CancellationToken ct = default)
+    public Task<PlaylistMembershipState> ToggleTracksMembershipAsync(string playlistId,
+        IReadOnlyList<TrackInfo> targets, CancellationToken ct = default) =>
+        ToggleTracksMembershipAsync(playlistId, targets, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<PlaylistMembershipState> ToggleTracksMembershipAsync(
+        string playlistId, IReadOnlyList<TrackInfo> targets, TrackRegistry.OwnerScope scope, CancellationToken ct = default)
     {
-        if (targets.Count == 0)
+        if (targets.Count == 0 || !_registry.IsOwnerScopeCurrent(scope, ct))
             return PlaylistMembershipState.None;
 
         await EnsureIndexInitializedAsync(ct).ConfigureAwait(false);
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return PlaylistMembershipState.None;
 
         var (state, _, _) = GetMembershipStatus(playlistId, targets);
 
         if (state == PlaylistMembershipState.All)
         {
-            await RemoveTracksFromPlaylistAsync(playlistId, targets, ct).ConfigureAwait(false);
+            await RemoveTracksFromPlaylistAsync(playlistId, targets, scope, ct).ConfigureAwait(false);
             return PlaylistMembershipState.None;
         }
         else
@@ -301,7 +336,7 @@ public sealed class PlaylistService
 
             if (toAdd.Count > 0)
             {
-                await AddTracksToPlaylistAsync(playlistId, toAdd, ct).ConfigureAwait(false);
+                await AddTracksToPlaylistAsync(playlistId, toAdd, scope, ct).ConfigureAwait(false);
             }
 
             return PlaylistMembershipState.All;
@@ -321,8 +356,14 @@ public sealed class PlaylistService
         string? thumbnailUrl = null,
         string? customColor = null,
         string? computedColor = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        await CreatePlaylistForOwnerAsync(name, description, thumbnailUrl, customColor, computedColor,
+            _registry.CaptureOwnerScope(), ct).ConfigureAwait(false) ?? throw new OperationCanceledException("Playlist owner changed", ct);
+
+    internal async Task<Playlist?> CreatePlaylistForOwnerAsync(string name, string? description, string? thumbnailUrl,
+        string? customColor, string? computedColor, TrackRegistry.OwnerScope scope, CancellationToken ct = default)
     {
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return null;
         var playlist = new Playlist
         {
             Name = name,
@@ -332,25 +373,37 @@ public sealed class PlaylistService
             ComputedColor = computedColor,
             SyncMode = PlaylistSyncMode.LocalOnly,
             Ownership = PlaylistOwnership.Mine,
-            OwnerId = CurrentOwnerId,
+            OwnerId = scope.OwnerId,
             CreatedAt = DateTime.Now,
             UpdatedAt = DateTime.Now
         };
 
         await _playlists.UpsertAsync(playlist, ct).ConfigureAwait(false);
 
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return null;
         lock (_indexLock)
         {
+            if (!_registry.IsOwnerScopeCurrent(scope, ct)) return null;
             _playlistTrackIndex[playlist.Id] = new HashSet<string>(StringComparer.Ordinal);
         }
 
-        OnPlaylistChanged?.Invoke(playlist);
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(playlist);
         return playlist;
     }
 
-    public async Task<Playlist> CreateCopyAsync(string sourcePlaylistId, string copyName, string? description, string? customColor, string? computedColor, string? thumbnailUrl, CancellationToken ct = default)
+    public async Task<Playlist> CreateCopyAsync(string sourcePlaylistId, string copyName, string? description,
+        string? customColor, string? computedColor, string? thumbnailUrl, CancellationToken ct = default) =>
+        await CreateCopyAsync(sourcePlaylistId, copyName, description, customColor, computedColor, thumbnailUrl,
+            _registry.CaptureOwnerScope(), ct).ConfigureAwait(false) ?? throw new OperationCanceledException("Playlist owner changed", ct);
+
+    internal async Task<Playlist?> CreateCopyAsync(string sourcePlaylistId, string copyName, string? description,
+        string? customColor, string? computedColor, string? thumbnailUrl, TrackRegistry.OwnerScope scope, CancellationToken ct = default)
     {
-        var originalTrackIds = await GetPlaylistTrackIdsAsync(sourcePlaylistId, ct).ConfigureAwait(false);
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return null;
+        var source = await GetPlaylistAsync(sourcePlaylistId, scope, ct).ConfigureAwait(false);
+        if (source == null || source.OwnerId != scope.OwnerId) return null;
+        var originalTrackIds = await GetPlaylistTrackIdsAsync(sourcePlaylistId, scope, ct).ConfigureAwait(false);
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return null;
 
         var copy = new Playlist
         {
@@ -362,27 +415,30 @@ public sealed class PlaylistService
             SyncMode = PlaylistSyncMode.LocalOnly,
             YoutubeId = null,
             TrackIds = [.. originalTrackIds],
-            OwnerId = CurrentOwnerId,
+            OwnerId = scope.OwnerId,
             CreatedAt = DateTime.Now,
             UpdatedAt = DateTime.Now
         };
 
-        await AddOrUpdatePlaylistAsync(copy, ct).ConfigureAwait(false);
-        return copy;
+        if (!await AddOrUpdatePlaylistAsync(copy, scope, ct).ConfigureAwait(false)) return null;
+        return _registry.IsOwnerScopeCurrent(scope, ct) ? copy : null;
     }
 
     /// <summary>
     /// Creates a remote playlist counterpart on YouTube Music and switches it to two-way synchronization mode.
     /// </summary>
-    public async Task<bool> LinkToCloudAsync(string playlistId, CancellationToken ct = default)
+    public Task<bool> LinkToCloudAsync(string playlistId, CancellationToken ct = default) =>
+        LinkToCloudAsync(playlistId, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<bool> LinkToCloudAsync(string playlistId, TrackRegistry.OwnerScope scope, CancellationToken ct = default)
     {
         try
         {
-            var playlist = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
-            if (playlist == null) return false;
+            var playlist = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
+            if (playlist == null || !_registry.IsOwnerScopeCurrent(scope, ct)) return false;
 
-            bool linked = await _syncService.LinkToCloudAsync(playlist, ct).ConfigureAwait(false);
-            if (linked)
+            bool linked = await _syncService.LinkToCloudAsync(playlist, scope, ct).ConfigureAwait(false);
+            if (linked && _registry.IsOwnerScopeCurrent(scope, ct))
                 OnPlaylistChanged?.Invoke(playlist);
 
             return linked;
@@ -394,19 +450,22 @@ public sealed class PlaylistService
         }
     }
 
-    public async Task UnlinkFromCloudAsync(string playlistId, CancellationToken ct = default)
+    public Task UnlinkFromCloudAsync(string playlistId, CancellationToken ct = default) =>
+        UnlinkFromCloudAsync(playlistId, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<bool> UnlinkFromCloudAsync(string playlistId, TrackRegistry.OwnerScope scope, CancellationToken ct = default)
     {
-        var playlist = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
-        if (playlist == null) return;
+        var playlist = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
+        if (playlist == null || playlist.OwnerId != scope.OwnerId || !_registry.IsOwnerScopeCurrent(scope, ct)) return false;
 
-        _syncService.DiscardPlaylistOutbox(playlistId);
-
+        _syncService.DiscardPlaylistOutbox(playlistId, scope.OwnerId);
         playlist.SyncMode = PlaylistSyncMode.LocalOnly;
         playlist.YoutubeId = null;
         playlist.UpdatedAt = DateTime.Now;
 
         await _playlists.UpsertAsync(playlist, ct).ConfigureAwait(false);
-        OnPlaylistChanged?.Invoke(playlist);
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(playlist);
+        return true;
     }
 
     /// <summary>Persists an import under its captured owner before publishing it to the current view.</summary>
@@ -422,31 +481,32 @@ public sealed class PlaylistService
         OnPlaylistChanged?.Invoke(playlist);
     }
 
-    public async Task AddOrUpdatePlaylistAsync(Playlist playlist, CancellationToken ct = default)
+    public Task AddOrUpdatePlaylistAsync(Playlist playlist, CancellationToken ct = default) =>
+        AddOrUpdatePlaylistAsync(playlist, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<bool> AddOrUpdatePlaylistAsync(Playlist playlist, TrackRegistry.OwnerScope scope, CancellationToken ct = default)
     {
-        playlist.OwnerId = CurrentOwnerId;
+        // The entity already belongs to its captured owner. Never assign the current owner to a retained edit.
+        if (playlist.OwnerId != scope.OwnerId || !_registry.IsOwnerScopeCurrent(scope, ct)) return false;
         await _playlists.UpsertAsync(playlist, ct).ConfigureAwait(false);
 
         if (playlist.TrackIds.Count > 0)
         {
-            var existingTrackIds = await _playlists.GetTrackIdsAsync(playlist.Id, CurrentOwnerId, ct).ConfigureAwait(false);
+            var existingTrackIds = await _playlists.GetTrackIdsAsync(playlist.Id, scope.OwnerId, ct).ConfigureAwait(false);
             var existingSet = new HashSet<string>(existingTrackIds, StringComparer.Ordinal);
-
             var newTrackIds = new List<string>(playlist.TrackIds.Count);
             for (int i = 0; i < playlist.TrackIds.Count; i++)
             {
                 var id = playlist.TrackIds[i];
-                if (existingSet.Add(id))
-                    newTrackIds.Add(id);
+                if (existingSet.Add(id)) newTrackIds.Add(id);
             }
 
             if (newTrackIds.Count > 0)
-            {
-                await _playlists.AddTracksAsync(playlist.Id, newTrackIds, CurrentOwnerId, ct).ConfigureAwait(false);
-            }
+                await _playlists.AddTracksAsync(playlist.Id, newTrackIds, scope.OwnerId, ct).ConfigureAwait(false);
 
             lock (_indexLock)
             {
+                if (!_registry.IsOwnerScopeCurrent(scope, ct)) return true;
                 _playlistTrackIndex[playlist.Id] = existingSet;
             }
         }
@@ -454,47 +514,48 @@ public sealed class PlaylistService
         {
             lock (_indexLock)
             {
+                if (!_registry.IsOwnerScopeCurrent(scope, ct)) return true;
                 if (!_playlistTrackIndex.ContainsKey(playlist.Id))
                     _playlistTrackIndex[playlist.Id] = new HashSet<string>(StringComparer.Ordinal);
             }
         }
 
-        OnPlaylistChanged?.Invoke(playlist);
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(playlist);
+        return true;
     }
 
-    public async Task RenamePlaylistAsync(string playlistId, string newName, CancellationToken ct = default)
+    public Task RenamePlaylistAsync(string playlistId, string newName, CancellationToken ct = default) =>
+        RenamePlaylistAsync(playlistId, newName, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task RenamePlaylistAsync(string playlistId, string newName, TrackRegistry.OwnerScope scope,
+        CancellationToken ct = default)
     {
-        if (playlistId == LibraryService.LikedPlaylistId) return;
-
-        var existing = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
-        if (existing == null) return;
-
+        if (playlistId == LibraryService.LikedPlaylistId || !_registry.IsOwnerScopeCurrent(scope, ct)) return;
+        bool syncToCloud = _auth.IsAuthenticated;
+        var existing = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
+        if (existing == null || existing.OwnerId != scope.OwnerId || !_registry.IsOwnerScopeCurrent(scope, ct)) return;
         var baselineName = existing.Name;
         await _playlists.RenameAsync(playlistId, newName, ct).ConfigureAwait(false);
+        existing.Name = newName;
 
-        var updated = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
-        if (updated != null)
-        {
-            if (updated.IsCloudBound)
-            {
-                _syncService.EnqueueMetadataUpdate(updated, newName: newName, baselineName: baselineName);
-            }
-
-            OnPlaylistChanged?.Invoke(updated);
-        }
+        if (syncToCloud && existing.IsCloudBound)
+            _syncService.EnqueueMetadataUpdateForOwner(scope.OwnerId, existing, newName: newName, baselineName: baselineName);
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(existing);
     }
 
     /// <summary>
     /// Persists the computed dominant header color for a playlist without raising <see cref="OnPlaylistChanged"/>.
     /// </summary>
-    public async Task UpdateComputedColorAsync(string playlistId, string computedColor, CancellationToken ct = default)
-    {
-        if (string.IsNullOrEmpty(playlistId) || playlistId == LibraryService.LikedPlaylistId)
-            return;
+    public Task UpdateComputedColorAsync(string playlistId, string computedColor, CancellationToken ct = default) =>
+        UpdateComputedColorAsync(playlistId, computedColor, _registry.CaptureOwnerScope(), ct);
 
-        var existing = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
-        if (existing == null || string.Equals(existing.ComputedColor, computedColor, StringComparison.OrdinalIgnoreCase))
-            return;
+    internal async Task UpdateComputedColorAsync(string playlistId, string computedColor, TrackRegistry.OwnerScope scope,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(playlistId) || playlistId == LibraryService.LikedPlaylistId) return;
+        var existing = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
+        if (existing == null || existing.OwnerId != scope.OwnerId || !_registry.IsOwnerScopeCurrent(scope, ct) ||
+            string.Equals(existing.ComputedColor, computedColor, StringComparison.OrdinalIgnoreCase)) return;
 
         existing.ComputedColor = computedColor;
         await _playlists.UpsertAsync(existing, ct).ConfigureAwait(false);
@@ -528,14 +589,20 @@ public sealed class PlaylistService
         string? newThumbnailUrl = null,
         bool thumbnailChanged = false)
     {
-        _syncService.EnqueueMetadataUpdate(
-            playlist,
-            newName,
-            baselineName,
-            newDescription,
-            baselineDescription,
-            newThumbnailUrl,
-            thumbnailChanged);
+        var scope = _registry.CaptureOwnerScope();
+        if (!_auth.IsAuthenticated || !_registry.IsOwnerScopeCurrent(scope)) return;
+        EnqueueCloudMetadataUpdate(playlist, scope, newName, baselineName, newDescription, baselineDescription,
+            newThumbnailUrl, thumbnailChanged);
+    }
+
+    // Only call after a successful local metadata edit admitted under this scope.
+    internal void EnqueueCloudMetadataUpdate(Playlist playlist, TrackRegistry.OwnerScope scope,
+        string? newName = null, string? baselineName = null, string? newDescription = null,
+        string? baselineDescription = null, string? newThumbnailUrl = null, bool thumbnailChanged = false)
+    {
+        if (playlist.OwnerId != scope.OwnerId || !playlist.IsCloudBound) return;
+        _syncService.EnqueueMetadataUpdateForOwner(scope.OwnerId, playlist, newName, baselineName,
+            newDescription, baselineDescription, newThumbnailUrl, thumbnailChanged);
     }
 
     /// <summary>
@@ -545,33 +612,42 @@ public sealed class PlaylistService
     /// <param name="deleteFromCloud">Flag indicating whether to delete the playlist from YouTube Music cloud.</param>
     /// <param name="ct">Cancellation token to cancel the asynchronous operation.</param>
     /// <returns>A task representing the asynchronous delete operation.</returns>
-    public async Task DeletePlaylistAsync(string playlistId, bool deleteFromCloud = false, CancellationToken ct = default)
+    public Task DeletePlaylistAsync(string playlistId, bool deleteFromCloud = false, CancellationToken ct = default) =>
+        DeletePlaylistAsync(playlistId, deleteFromCloud, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task DeletePlaylistAsync(string playlistId, bool deleteFromCloud,
+        TrackRegistry.OwnerScope scope, CancellationToken ct = default)
     {
-        if (playlistId == LibraryService.LikedPlaylistId) return;
-
-        var playlist = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
-        if (playlist == null) return;
-
-        foreach (var track in _registry.GetPinnedTracks())
-            track.RemovePlaylistMembership(playlistId);
-
-        lock (_indexLock)
-        {
-            _playlistTrackIndex.Remove(playlistId);
-        }
+        if (playlistId == LibraryService.LikedPlaylistId || !_registry.IsOwnerScopeCurrent(scope, ct)) return;
+        bool syncToCloud = _auth.IsAuthenticated;
+        var playlist = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
+        if (playlist == null || playlist.OwnerId != scope.OwnerId || !_registry.IsOwnerScopeCurrent(scope, ct)) return;
 
         await _playlists.DeleteAsync(playlistId, ct).ConfigureAwait(false);
 
-        if (deleteFromCloud && playlist.SyncMode == PlaylistSyncMode.TwoWaySync)
-        {
-            _syncService.EnqueueDeletePlaylist(playlist);
-        }
+        // A committed deletion belongs to the owner that admitted it, even after an account switch.
+        if (deleteFromCloud && syncToCloud && playlist.SyncMode == PlaylistSyncMode.TwoWaySync)
+            _syncService.EnqueueDeletePlaylistForOwner(scope.OwnerId, playlist);
         else
+            _syncService.DiscardPlaylistOutbox(playlistId, scope.OwnerId);
+
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
+        // Concurrent dictionary enumeration is safe; each mutation independently validates the exact owner
+        // and recomputes pin status under the registry gate, so no B track is changed if A is revoked.
+        foreach (var track in _registry.GetPinnedTracks())
         {
-            _syncService.DiscardPlaylistOutbox(playlistId);
+            if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
+            if (track.InPlaylists.Contains(playlistId))
+                _registry.TrySetPlaylistMembership(track.Id, playlistId, false, scope, ct);
         }
 
-        OnPlaylistRemoved?.Invoke(playlistId);
+        lock (_indexLock)
+        {
+            if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
+            _playlistTrackIndex.Remove(playlistId);
+        }
+
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistRemoved?.Invoke(playlistId);
     }
 
     /// <summary>
@@ -583,53 +659,48 @@ public sealed class PlaylistService
     /// <summary>
     /// Batch-adds a set of tracks to the local playlist followed by cloud mutation synchronization.
     /// </summary>
-    public async Task AddTracksToPlaylistAsync(string playlistId, IReadOnlyList<TrackInfo> tracks, CancellationToken ct = default)
-    {
-        if (tracks.Count == 0) return;
+    public Task AddTracksToPlaylistAsync(string playlistId, IReadOnlyList<TrackInfo> tracks, CancellationToken ct = default) =>
+        AddTracksToPlaylistAsync(playlistId, tracks, _registry.CaptureOwnerScope(), ct);
 
+    internal async Task AddTracksToPlaylistAsync(string playlistId, IReadOnlyList<TrackInfo> tracks,
+        TrackRegistry.OwnerScope scope, CancellationToken ct)
+    {
+        if (tracks.Count == 0 || !_registry.IsOwnerScopeCurrent(scope, ct)) return;
         if (playlistId == LibraryService.LikedPlaylistId)
         {
-            string ownerId = CurrentOwnerId;
-            var likedTrackIds = new List<string>(tracks.Count);
-
-            for (int i = 0; i < tracks.Count; i++)
-            {
-                var canonical = _registry.RegisterOrUpdate(tracks[i]);
-                bool wasLiked = canonical.IsLiked;
-                await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
-                await _tracks.SetLikedAsync(canonical.Id, ownerId, true, ct: ct).ConfigureAwait(false);
-
-                canonical.SetLikedState(true);
-                canonical.AddPlaylistMembership(LibraryService.LikedPlaylistId);
-                _registry.UpdatePinStatus(canonical);
-                likedTrackIds.Add(canonical.Id);
-
-                _syncService.EnqueueLikeMutation(canonical.Id, targetLiked: true, baselineLiked: wasLiked);
-            }
-
-            OnTracksAddedToPlaylist?.Invoke(playlistId, likedTrackIds);
-
-            var likedPlaylist = await GetPlaylistAsync(LibraryService.LikedPlaylistId, ct).ConfigureAwait(false);
-            if (likedPlaylist != null)
-                OnPlaylistChanged?.Invoke(likedPlaylist);
+            await SetLikedPlaylistTracksAsync(tracks, true, scope, ct).ConfigureAwait(false);
             return;
         }
 
-        var playlist = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
+        bool syncToCloud = _auth.IsAuthenticated;
+        var playlist = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
         if (playlist == null || !playlist.CanEditTracks) return;
 
         var trackIds = new List<string>(tracks.Count);
+        var canonicalTracks = new List<TrackInfo>(tracks.Count);
         for (int i = 0; i < tracks.Count; i++)
         {
-            var canonical = _registry.RegisterOrUpdate(tracks[i]);
+            var canonical = _registry.TryPublish(tracks[i], scope, ct, hasUserContext: false);
+            if (canonical == null) return;
             await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
+            if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
             trackIds.Add(canonical.Id);
-            canonical.AddPlaylistMembership(playlistId);
-            _registry.UpdatePinStatus(canonical);
+            canonicalTracks.Add(canonical);
         }
+
+        await _playlists.AddTracksAsync(playlistId, trackIds, scope.OwnerId, ct).ConfigureAwait(false);
+
+        // A committed local edit retains its original outbox owner.
+        if (syncToCloud && playlist.IsCloudBound)
+            _syncService.EnqueueAddTracksForOwner(scope.OwnerId, playlist, trackIds);
+
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
+        for (int i = 0; i < canonicalTracks.Count; i++)
+            _registry.TrySetPlaylistMembership(canonicalTracks[i].Id, playlistId, true, scope, ct);
 
         lock (_indexLock)
         {
+            if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
             if (!_playlistTrackIndex.TryGetValue(playlistId, out var set))
             {
                 set = new HashSet<string>(StringComparer.Ordinal);
@@ -639,16 +710,56 @@ public sealed class PlaylistService
                 set.Add(trackIds[i]);
         }
 
-        await _playlists.AddTracksAsync(playlistId, trackIds, CurrentOwnerId, ct).ConfigureAwait(false);
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
+        OnTracksAddedToPlaylist?.Invoke(playlistId, trackIds);
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(playlist);
+    }
 
-        // IsCloudBound instead of CanSyncToCloud: edits to a playlist pending creation must not be lost
-        if (playlist.IsCloudBound)
+    private async Task SetLikedPlaylistTracksAsync(IReadOnlyList<TrackInfo> tracks, bool liked,
+        TrackRegistry.OwnerScope scope, CancellationToken ct)
+    {
+        bool syncToCloud = _auth.IsAuthenticated && _library?.Settings.LikeSyncMode != LikeSyncMode.LocalOnly;
+        var affected = new List<string>(tracks.Count);
+        for (int i = 0; i < tracks.Count; i++)
         {
-            _syncService.EnqueueAddTracks(playlist, trackIds);
+            var canonical = await _registry.ResolveLikeStateAsync(tracks[i], scope, ct).ConfigureAwait(false);
+            if (canonical == null) return;
+            bool baseline = canonical.IsLiked;
+            if (baseline == liked) continue;
+
+            Func<TrackInfo, bool, Action?>? admit = syncToCloud
+                ? (actual, previous) => _syncService.AdmitLikeMutationForOwner(scope.OwnerId, actual.Id, liked, previous)
+                : null;
+            if (_library != null)
+            {
+                if (!await _library.SetLikeStateAsync(canonical, liked, scope, ct, admit).ConfigureAwait(false)) return;
+            }
+            else
+            {
+                // The standalone path uses the same admission and durable-write gate as the library.
+                await _registry.LikeWriteGate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    if (_registry.TrySetLikeState(canonical, scope, liked, ct, admit,
+                        out var afterAdmission, out bool writeRequired) == null) return;
+                    afterAdmission?.Invoke();
+                    if (writeRequired)
+                        await LibraryService.PersistAcceptedLikeAsync(_tracks, canonical, scope, liked).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _registry.LikeWriteGate.Release();
+                }
+            }
+
+            affected.Add(canonical.Id);
+            if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
         }
 
-        OnTracksAddedToPlaylist?.Invoke(playlistId, trackIds);
-        OnPlaylistChanged?.Invoke(playlist);
+        if (affected.Count == 0 || !_registry.IsOwnerScopeCurrent(scope, ct)) return;
+        if (liked) OnTracksAddedToPlaylist?.Invoke(LibraryService.LikedPlaylistId, affected);
+        var playlist = await GetPlaylistAsync(LibraryService.LikedPlaylistId, scope, ct).ConfigureAwait(false);
+        if (playlist != null && _registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(playlist);
     }
 
     /// <summary>
@@ -668,66 +779,34 @@ public sealed class PlaylistService
     /// Batch-removes a collection of tracks from the local playlist and non-blockingly enqueues the removal into the cloud Outbox queue.
     /// Extracts preserved <c>SetVideoId</c> values before deleting entries from the <c>PlaylistTracks</c> table.
     /// </summary>
-    public async Task RemoveTracksFromPlaylistAsync(string playlistId, IReadOnlyList<TrackInfo> tracks, CancellationToken ct = default)
-    {
-        if (tracks.Count == 0) return;
+    public Task RemoveTracksFromPlaylistAsync(string playlistId, IReadOnlyList<TrackInfo> tracks, CancellationToken ct = default) =>
+        RemoveTracksFromPlaylistAsync(playlistId, tracks, _registry.CaptureOwnerScope(), ct);
 
+    internal async Task RemoveTracksFromPlaylistAsync(string playlistId, IReadOnlyList<TrackInfo> tracks,
+        TrackRegistry.OwnerScope scope, CancellationToken ct)
+    {
+        if (tracks.Count == 0 || !_registry.IsOwnerScopeCurrent(scope, ct)) return;
         if (playlistId == LibraryService.LikedPlaylistId)
         {
-            string ownerId = CurrentOwnerId;
-            for (int i = 0; i < tracks.Count; i++)
-            {
-                var canonical = _registry.RegisterOrUpdate(tracks[i]);
-                bool wasLiked = canonical.IsLiked;
-                canonical.SetLikedState(false);
-
-                await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
-                await _tracks.SetLikedAsync(canonical.Id, ownerId, false, ct: ct).ConfigureAwait(false);
-                canonical.RemovePlaylistMembership(LibraryService.LikedPlaylistId);
-                _registry.UpdatePinStatus(canonical);
-
-                _syncService.EnqueueLikeMutation(canonical.Id, targetLiked: false, baselineLiked: wasLiked);
-            }
-
-            var likedPlaylist = await GetPlaylistAsync(LibraryService.LikedPlaylistId, ct).ConfigureAwait(false);
-            if (likedPlaylist != null)
-                OnPlaylistChanged?.Invoke(likedPlaylist);
-
+            await SetLikedPlaylistTracksAsync(tracks, false, scope, ct).ConfigureAwait(false);
             return;
         }
 
-        var playlist = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
+        bool syncToCloud = _auth.IsAuthenticated;
+        var playlist = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
         if (playlist == null || !playlist.CanEditTracks) return;
 
         var trackIds = new List<string>(tracks.Count);
-        for (int i = 0; i < tracks.Count; i++)
-        {
-            var id = tracks[i].Id;
-            trackIds.Add(id);
+        for (int i = 0; i < tracks.Count; i++) trackIds.Add(tracks[i].Id);
 
-            var track = _registry.TryGet(id) ?? tracks[i];
-            track.RemovePlaylistMembership(playlistId);
-            _registry.UpdatePinStatus(track);
-        }
-
-        lock (_indexLock)
-        {
-            if (_playlistTrackIndex.TryGetValue(playlistId, out var set))
-            {
-                for (int i = 0; i < trackIds.Count; i++)
-                    set.Remove(trackIds[i]);
-            }
-        }
-
-        // Extract SetVideoId from the DB BEFORE deleting rows from PlaylistTracks
-        bool isCloudBound = playlist.IsCloudBound;
+        // Extract SetVideoId before deleting rows, for the captured owner only.
+        bool isCloudBound = syncToCloud && playlist.IsCloudBound;
         Dictionary<string, string?>? existingSetVideoIds = null;
         if (isCloudBound)
-        {
             existingSetVideoIds = await _playlists.GetSetVideoIdsAsync(playlistId, trackIds, ct).ConfigureAwait(false);
-        }
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
 
-        await _playlists.RemoveTracksAsync(playlistId, trackIds, CurrentOwnerId, ct).ConfigureAwait(false);
+        await _playlists.RemoveTracksAsync(playlistId, trackIds, scope.OwnerId, ct).ConfigureAwait(false);
 
         if (isCloudBound)
         {
@@ -739,27 +818,42 @@ public sealed class PlaylistService
                 existingSetVideoIds?.TryGetValue(tId, out svId);
                 removedEntries.Add((tId, svId));
             }
-
-            _syncService.EnqueueRemoveTracks(playlist, removedEntries);
+            _syncService.EnqueueRemoveTracksForOwner(scope.OwnerId, playlist, removedEntries);
         }
 
-        OnPlaylistChanged?.Invoke(playlist);
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
+        for (int i = 0; i < trackIds.Count; i++)
+            _registry.TrySetPlaylistMembership(trackIds[i], playlistId, false, scope, ct);
+        lock (_indexLock)
+        {
+            if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
+            if (_playlistTrackIndex.TryGetValue(playlistId, out var set))
+            {
+                for (int i = 0; i < trackIds.Count; i++) set.Remove(trackIds[i]);
+            }
+        }
+
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(playlist);
     }
 
     /// <summary>
     /// Changes a track index in the local playlist and enqueues the compacted reorder mutation into the cloud Outbox queue.
     /// </summary>
-    public async Task MovePlaylistTrackAsync(string playlistId, int oldIndex, int newIndex, CancellationToken ct = default)
+    public Task MovePlaylistTrackAsync(string playlistId, int oldIndex, int newIndex, CancellationToken ct = default) =>
+        MovePlaylistTrackAsync(playlistId, oldIndex, newIndex, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task MovePlaylistTrackAsync(string playlistId, int oldIndex, int newIndex,
+        TrackRegistry.OwnerScope scope, CancellationToken ct = default)
     {
-        if (playlistId == LibraryService.LikedPlaylistId || oldIndex == newIndex) return;
+        if (playlistId == LibraryService.LikedPlaylistId || oldIndex == newIndex ||
+            !_registry.IsOwnerScopeCurrent(scope, ct)) return;
+        bool syncToCloud = _auth.IsAuthenticated;
+        var playlist = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
+        if (playlist == null || playlist.OwnerId != scope.OwnerId || !playlist.CanEditTracks) return;
 
-        var playlist = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
-        if (playlist == null || !playlist.CanEditTracks) return;
-
-        var trackIds = await _playlists.GetTrackIdsAsync(playlistId, CurrentOwnerId, ct).ConfigureAwait(false);
-
-        if (oldIndex < 0 || oldIndex >= trackIds.Count || newIndex < 0 || newIndex >= trackIds.Count)
-            return;
+        var trackIds = await _playlists.GetTrackIdsAsync(playlistId, scope.OwnerId, ct).ConfigureAwait(false);
+        if (!_registry.IsOwnerScopeCurrent(scope, ct) ||
+            oldIndex < 0 || oldIndex >= trackIds.Count || newIndex < 0 || newIndex >= trackIds.Count) return;
 
         var baselineOrder = new List<string>(trackIds);
         var movingTrackId = trackIds[oldIndex];
@@ -768,11 +862,10 @@ public sealed class PlaylistService
         trackIds.RemoveAt(oldIndex);
         trackIds.Insert(newIndex, movingTrackId);
 
-        if (playlist.IsCloudBound)
-        {
-            _syncService.EnqueueReorderTracks(playlist, baselineOrder, trackIds);
-        }
-        OnPlaylistChanged?.Invoke(playlist);
+        if (syncToCloud && playlist.IsCloudBound)
+            _syncService.EnqueueReorderTracksForOwner(scope.OwnerId, playlist, baselineOrder, trackIds);
+
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(playlist);
     }
 
     #endregion
@@ -782,67 +875,77 @@ public sealed class PlaylistService
     /// <summary>
     /// Forwards the diff snapshot generation request to the synchronization service.
     /// </summary>
-    public async Task<PlaylistSyncPreview?> BuildPreviewAsync(string playlistId, CancellationToken ct = default)
+    public Task<PlaylistSyncPreview?> BuildPreviewAsync(string playlistId, CancellationToken ct = default) =>
+        BuildPreviewAsync(playlistId, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<PlaylistSyncPreview?> BuildPreviewAsync(string playlistId, TrackRegistry.OwnerScope scope,
+        CancellationToken ct = default)
     {
-        var playlist = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
-        return playlist == null ? null : await _syncService.BuildPreviewAsync(playlist, ct).ConfigureAwait(false);
+        var playlist = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
+        if (playlist == null || playlist.OwnerId != scope.OwnerId || !_registry.IsOwnerScopeCurrent(scope, ct)) return null;
+        var preview = await _syncService.BuildPreviewAsync(playlist, scope, ct).ConfigureAwait(false);
+        return _registry.IsOwnerScopeCurrent(scope, ct) ? preview : null;
     }
 
     /// <summary>
     /// Forwards the sync settings application request to the synchronization service.
     /// </summary>
-    public async Task<PlaylistSyncResult> ApplySyncAsync(
-        string playlistId,
-        PlaylistSyncPreview preview,
-        PlaylistSyncOptions options,
-        CancellationToken ct = default)
-    {
-        var playlist = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
-        if (playlist == null) return PlaylistSyncResult.Fail("Playlist not found");
+    public Task<PlaylistSyncResult> ApplySyncAsync(string playlistId, PlaylistSyncPreview preview,
+        PlaylistSyncOptions options, CancellationToken ct = default) =>
+        ApplySyncAsync(playlistId, preview, options, _registry.CaptureOwnerScope(), ct);
 
-        var result = await _syncService.ApplySyncAsync(playlist, preview, options, ct).ConfigureAwait(false);
-        if (result.Success)
+    internal async Task<PlaylistSyncResult> ApplySyncAsync(string playlistId, PlaylistSyncPreview preview,
+        PlaylistSyncOptions options, TrackRegistry.OwnerScope scope, CancellationToken ct = default)
+    {
+        var playlist = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
+        if (playlist == null || playlist.OwnerId != scope.OwnerId || !_registry.IsOwnerScopeCurrent(scope, ct))
+            return PlaylistSyncResult.Fail("Playlist not found");
+
+        var result = await _syncService.ApplySyncAsync(playlist, preview, options, scope, ct).ConfigureAwait(false);
+        if (result.Success && _registry.IsOwnerScopeCurrent(scope, ct))
         {
             InvalidateIndex();
-            var updated = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false) ?? playlist;
-            OnPlaylistChanged?.Invoke(updated);
+            var updated = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false) ?? playlist;
+            if (_registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(updated);
         }
-
         return result;
     }
 
     /// <summary>
     /// Delegates direct playlist synchronization to the synchronization service.
     /// </summary>
-    public async Task<PlaylistSyncResult> SyncDirectAsync(
-        string playlistId,
-        PlaylistSyncOptions options,
-        CancellationToken ct = default)
-    {
-        var playlist = await GetPlaylistAsync(playlistId, ct).ConfigureAwait(false);
-        if (playlist == null) return PlaylistSyncResult.Fail("Playlist not found");
+    public Task<PlaylistSyncResult> SyncDirectAsync(string playlistId, PlaylistSyncOptions options,
+        CancellationToken ct = default) =>
+        SyncDirectAsync(playlistId, options, _registry.CaptureOwnerScope(), ct);
 
-        var result = await _syncService.SyncDirectAsync(playlist, options, ct).ConfigureAwait(false);
-        if (result.Success)
+    internal async Task<PlaylistSyncResult> SyncDirectAsync(string playlistId, PlaylistSyncOptions options,
+        TrackRegistry.OwnerScope scope, CancellationToken ct = default)
+    {
+        var playlist = await GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
+        if (playlist == null || playlist.OwnerId != scope.OwnerId || !_registry.IsOwnerScopeCurrent(scope, ct))
+            return PlaylistSyncResult.Fail("Playlist not found");
+
+        var result = await _syncService.SyncDirectAsync(playlist, options, scope, ct).ConfigureAwait(false);
+        if (result.Success && _registry.IsOwnerScopeCurrent(scope, ct))
         {
             InvalidateIndex();
-            OnPlaylistChanged?.Invoke(playlist);
+            if (_registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(playlist);
         }
-
         return result;
     }
 
     /// <summary>
     /// Delegates liked tracks synchronization to the synchronization service.
     /// </summary>
-    public async Task SyncLikedTracksAsync(CancellationToken ct = default)
+    public Task SyncLikedTracksAsync(CancellationToken ct = default) =>
+        SyncLikedTracksAsync(_registry.CaptureOwnerScope(), ct);
+
+    internal async Task SyncLikedTracksAsync(TrackRegistry.OwnerScope scope, CancellationToken ct = default)
     {
-        await _syncService.SyncLikedTracksAsync(ct).ConfigureAwait(false);
-        var liked = await GetPlaylistAsync(LibraryService.LikedPlaylistId, ct).ConfigureAwait(false);
-        if (liked != null)
-        {
-            OnPlaylistChanged?.Invoke(liked);
-        }
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return;
+        await _syncService.SyncLikedTracksAsync(scope, ct).ConfigureAwait(false);
+        var liked = await GetPlaylistAsync(LibraryService.LikedPlaylistId, scope, ct).ConfigureAwait(false);
+        if (liked != null && _registry.IsOwnerScopeCurrent(scope, ct)) OnPlaylistChanged?.Invoke(liked);
     }
 
     #endregion

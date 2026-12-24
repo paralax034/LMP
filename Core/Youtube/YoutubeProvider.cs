@@ -260,13 +260,13 @@ public partial class YoutubeProvider : IDisposable
     /// <summary>
     /// Sets the "Liked" status for a track on YouTube Music.
     /// </summary>
-    public async Task LikeTrackAsync(string trackId, bool like)
+    public async Task LikeTrackAsync(string trackId, bool like, CancellationToken ct = default)
     {
         if (AuthService?.IsAuthenticated != true) return;
         try
         {
             var rawId = YoutubeIdHelper.ExtractRawId(trackId);
-            await GetClient().Music.LikeTrackAsync(rawId, like);
+            await GetClient().Music.LikeTrackAsync(rawId, like, ct);
             Log.Info($"[Music] Like={like} for {rawId}");
         }
         catch (Exception ex)
@@ -505,13 +505,13 @@ public partial class YoutubeProvider : IDisposable
     /// <summary>
     /// Deletes a cloud playlist from the YouTube account.
     /// </summary>
-    public async Task DeletePlaylistAsync(string playlistId)
+    public async Task DeletePlaylistAsync(string playlistId, CancellationToken ct = default)
     {
         EnsureCanMutatePlaylist(playlistId);
 
         try
         {
-            await GetClient().Mutations.DeletePlaylistAsync(playlistId);
+            await GetClient().Mutations.DeletePlaylistAsync(playlistId, ct);
             Log.Info($"[Music] Deleted playlist {playlistId} from YouTube");
         }
         catch (BotDetectionException) { throw; }

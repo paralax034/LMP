@@ -8,6 +8,14 @@ using MemoryPack;
 
 namespace LMP.Core.Models;
 
+/// <summary>Runtime-only evidence of a name and canonical channel reported by the same music artist run.</summary>
+internal sealed record RadioArtistEvidence(string? Author, string? ChannelId)
+{
+    internal static RadioArtistEvidence Unverified { get; } = new(null, null);
+    internal bool Matches(string? author, string? channelId) =>
+        Author != null && ChannelId != null && Author == author && ChannelId == channelId;
+}
+
 /// <summary>
 /// Represents a music track.
 /// String interning for IDs, allocations minimized.
@@ -94,6 +102,12 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
     /// </summary>
     [ObservableProperty] public partial string Author { get; set; } = string.Empty;
 
+    // Virtualized filtered lists subscribe once, not once per offscreen track.
+    internal static event Action<TrackInfo, bool>? SearchTextChanged;
+    partial void OnTitleChanged(string value) => SearchTextChanged?.Invoke(this, false);
+    partial void OnAuthorChanged(string value) => SearchTextChanged?.Invoke(this, false);
+    internal void NotifySearchProjectionPublished() => SearchTextChanged?.Invoke(this, true);
+
     /// <summary>
     /// YouTube channel ID.
     /// </summary>
@@ -124,6 +138,12 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
     /// </summary>
     public bool IsMusic { get; set; }
 
+    // Not persisted: legacy cached metadata can contain an independently inferred channel and author.
+    // Null means no artist observation; Unverified means a fresh music lookup had no matching pair.
+    [JsonIgnore]
+    [MemoryPackIgnore]
+    internal RadioArtistEvidence? ArtistEvidence { get; set; }
+
     [JsonIgnore]
     [MemoryPackIgnore]
     public bool IsExplicitVideoClip => IsOfficialArtist && !IsMusic;
@@ -135,6 +155,84 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
     #endregion
 
     #region User State
+
+    // Runtime-only provenance. A cold metadata-only hit is not a known unlike.
+    // The registry supplies a generation object, never a user ID or a persisted flag.
+    [Flags]
+    internal enum KnownOwnerState : int { None = 0, Likes = 1, Memberships = 2, All = Likes | Memberships }
+
+    [JsonIgnore]
+    [MemoryPackIgnore]
+    private object? _ownerStateScope;
+
+    [JsonIgnore]
+    [MemoryPackIgnore]
+    private int _knownOwnerState;
+
+    internal void AttachOwnerStateScope(object scope)
+    {
+        if (ReferenceEquals(_ownerStateScope, scope)) return;
+        Volatile.Write(ref _knownOwnerState, 0);
+        Volatile.Write(ref _ownerStateScope, scope);
+    }
+
+    internal bool HasForeignOwnerScope(object scope)
+    {
+        var attached = Volatile.Read(ref _ownerStateScope);
+        return attached != null && !ReferenceEquals(attached, scope);
+    }
+
+    // Never rebind an observable instance retained by another account. Copy only device-wide data.
+    internal TrackInfo CopyWithoutOwnerState() => new()
+    {
+        Id = Id,
+        Title = Title,
+        Author = Author,
+        ChannelId = ChannelId,
+        Url = Url,
+        Duration = Duration,
+        ThumbnailUrl = ThumbnailUrl,
+        IsOfficialArtist = IsOfficialArtist,
+        IsMusic = IsMusic,
+        ArtistEvidence = ArtistEvidence,
+        IsDisliked = IsDisliked,
+        IsDownloaded = IsDownloaded,
+        IsCached = IsCached,
+        LocalPath = LocalPath,
+        PreferredFormat = PreferredFormat,
+        PreferredBitrate = PreferredBitrate,
+        EqualizerPresetId = EqualizerPresetId,
+        RadioSeedId = RadioSeedId,
+        TransientFormat = TransientFormat,
+        TransientBitrate = TransientBitrate,
+        IntegratedLufs = IntegratedLufs,
+        IntegratedLufsSource = IntegratedLufsSource
+    };
+
+    // The current canonical may be newer than a detached reference. Enrich missing device data
+    // without replacing its existing device settings or any owner-specific fields.
+    internal void EnrichDeviceMetadata(TrackInfo fresh)
+    {
+        // A detached device flag must not reverse the current canonical's explicit like.
+        if (!IsLiked && fresh.IsDisliked && !IsDisliked) IsDisliked = true;
+        if (fresh.IsDownloaded && !IsDownloaded) IsDownloaded = true;
+        if (fresh.IsCached && !IsCached) IsCached = true;
+        if (string.IsNullOrEmpty(LocalPath) && !string.IsNullOrEmpty(fresh.LocalPath))
+            LocalPath = fresh.LocalPath;
+        if (EqualizerPresetId == null && fresh.EqualizerPresetId != null)
+            EqualizerPresetId = fresh.EqualizerPresetId;
+        if (PreferredFormat == null && fresh.PreferredFormat != null)
+            PreferredFormat = fresh.PreferredFormat;
+        if (PreferredBitrate <= 0 && fresh.PreferredBitrate > 0)
+            PreferredBitrate = fresh.PreferredBitrate;
+    }
+
+    internal KnownOwnerState GetKnownOwnerState(object scope) =>
+        ReferenceEquals(scope, Volatile.Read(ref _ownerStateScope))
+            ? (KnownOwnerState)Volatile.Read(ref _knownOwnerState) : KnownOwnerState.None;
+
+    internal void MarkKnownOwnerState(KnownOwnerState state) =>
+        Interlocked.Or(ref _knownOwnerState, (int)state);
 
     [ObservableProperty] public partial bool IsLiked { get; set; }
     [ObservableProperty] public partial bool IsDisliked { get; set; }
@@ -166,7 +264,10 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
         {
             var next = value ?? new HashSet<string>(StringComparer.Ordinal);
             lock (_playlistsLock)
+            {
+                MarkKnownOwnerState(KnownOwnerState.Memberships);
                 Volatile.Write(ref _inPlaylists, next);
+            }
         }
     }
 
@@ -185,6 +286,7 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
 
         lock (_playlistsLock)
         {
+            if (playlistId != LibraryService.LikedPlaylistId) MarkKnownOwnerState(KnownOwnerState.Memberships);
             var current = Volatile.Read(ref _inPlaylists);
             if (current != null && current.Contains(playlistId))
                 return false;
@@ -207,6 +309,7 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
 
         lock (_playlistsLock)
         {
+            if (playlistId != LibraryService.LikedPlaylistId) MarkKnownOwnerState(KnownOwnerState.Memberships);
             var current = Volatile.Read(ref _inPlaylists);
             if (current == null || !current.Contains(playlistId))
                 return false;
@@ -228,6 +331,7 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
         lock (_playlistsLock)
         {
             var next = new HashSet<string>(playlistIds, StringComparer.Ordinal);
+            MarkKnownOwnerState(KnownOwnerState.Memberships);
             Volatile.Write(ref _inPlaylists, next);
         }
     }
@@ -347,7 +451,14 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
     /// <param name="fresh">A fresh track instance containing updated metadata.</param>
     /// <param name="includeUserState">Specifies whether the incoming object contains authorized user context (likes, local path, download status).</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void UpdateMetadata(TrackInfo fresh, bool includeUserState = false)
+    public void UpdateMetadata(TrackInfo fresh, bool includeUserState = false) =>
+        UpdateMetadataCore(fresh, includeUserState, preserveUserState: false);
+
+    /// <summary>Merges descriptive fields without changing any live user decision, including an explicit unlike.</summary>
+    internal void UpdateDescriptiveMetadata(TrackInfo fresh) =>
+        UpdateMetadataCore(fresh, includeUserState: false, preserveUserState: true);
+
+    private void UpdateMetadataCore(TrackInfo fresh, bool includeUserState, bool preserveUserState)
     {
         if (!string.IsNullOrEmpty(fresh.Title) && fresh.Title != Title)
             Title = fresh.Title;
@@ -373,33 +484,21 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
         if (!string.IsNullOrEmpty(fresh.ChannelId) && fresh.ChannelId != ChannelId)
             ChannelId = fresh.ChannelId;
 
+        if (fresh.ArtistEvidence is { } observed)
+        {
+            ArtistEvidence = observed.Matches(fresh.Author, fresh.ChannelId) && observed.Matches(Author, ChannelId)
+                ? observed : RadioArtistEvidence.Unverified;
+        }
+        else if (ArtistEvidence is { } prior && !prior.Matches(Author, ChannelId))
+        {
+            ArtistEvidence = RadioArtistEvidence.Unverified;
+        }
+
         if (includeUserState)
         {
-            if (IsLiked != fresh.IsLiked)
-                IsLiked = fresh.IsLiked;
-
-            if (IsDisliked != fresh.IsDisliked)
-                IsDisliked = fresh.IsDisliked;
-
-            if (IsDownloaded != fresh.IsDownloaded)
-                IsDownloaded = fresh.IsDownloaded;
-
-            if (!string.IsNullOrEmpty(fresh.LocalPath) && fresh.LocalPath != LocalPath)
-                LocalPath = fresh.LocalPath;
-
-            var freshPlaylists = fresh.InPlaylists;
-            if (!InPlaylists.SetEquals(freshPlaylists))
-            {
-                ReplacePlaylistMemberships(freshPlaylists);
-            }
-
-            if (fresh.IsCached && !IsCached)
-                IsCached = true;
-
-            if (EqualizerPresetId != fresh.EqualizerPresetId)
-                EqualizerPresetId = fresh.EqualizerPresetId;
+            ApplyOwnerSnapshot(fresh, KnownOwnerState.None);
         }
-        else
+        else if (!preserveUserState)
         {
             if (fresh.IsLiked && !IsLiked)
                 IsLiked = true;
@@ -425,6 +524,34 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
             TransientBitrate = fresh.TransientBitrate;
     }
 
+    // Called after descriptive change notifications so the registry can recheck known state.
+    internal void ApplyOwnerSnapshot(TrackInfo fresh, KnownOwnerState known)
+    {
+        if ((known & KnownOwnerState.Likes) == 0)
+        {
+            if (IsLiked != fresh.IsLiked) IsLiked = fresh.IsLiked;
+            if (IsDisliked != fresh.IsDisliked) IsDisliked = fresh.IsDisliked;
+        }
+
+        if (IsDownloaded != fresh.IsDownloaded)
+            IsDownloaded = fresh.IsDownloaded;
+
+        if (!string.IsNullOrEmpty(fresh.LocalPath) && fresh.LocalPath != LocalPath)
+            LocalPath = fresh.LocalPath;
+
+        if ((known & KnownOwnerState.Memberships) == 0)
+        {
+            var freshPlaylists = fresh.InPlaylists;
+            if (!InPlaylists.SetEquals(freshPlaylists)) ReplacePlaylistMemberships(freshPlaylists);
+        }
+
+        if (fresh.IsCached && !IsCached)
+            IsCached = true;
+
+        if (EqualizerPresetId != fresh.EqualizerPresetId)
+            EqualizerPresetId = fresh.EqualizerPresetId;
+    }
+
     /// <summary>
     /// Forcibly sets the like status for the canonical instance.
     /// </summary>
@@ -432,6 +559,7 @@ public sealed partial class TrackInfo : ObservableObject, IBatchItem, ISearchRes
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void SetLikedState(bool isLiked)
     {
+        MarkKnownOwnerState(KnownOwnerState.Likes);
         if (IsLiked == isLiked) return;
 
         IsLiked = isLiked;

@@ -1,4 +1,4 @@
-﻿using LMP.UI.Features.Shared;
+using LMP.UI.Features.Shared;
 
 namespace LMP.UI.Services;
 
@@ -33,29 +33,47 @@ public sealed class TrackViewModelFactory
     public TrackInfo GetCanonicalTrack(TrackInfo track) =>
         _registry.RegisterOrUpdate(track);
 
-    public TrackItemViewModel GetOrCreate(TrackInfo track, Action<TrackInfo>? playAction = null)
+    internal TrackRegistry.OwnerScope CaptureOwnerProjection() => _registry.CaptureOwnerScope();
+    internal bool IsOwnerProjectionCurrent(TrackRegistry.OwnerScope scope) => _registry.IsOwnerScopeCurrent(scope);
+    internal event Action? OwnerProjectionChanged
     {
-        var canonical = _registry.RegisterOrUpdate(track);
-        return CreateVmInstance(canonical, playAction);
+        add { _playerControl?.OwnerProjectionChanged += value; }
+        remove { _playerControl?.OwnerProjectionChanged -= value; }
     }
+
+    internal TrackInfo? TryGetSearchProjection(string id, TrackRegistry.OwnerScope scope)
+    {
+        if (!_registry.IsOwnerScopeCurrent(scope)) return null;
+        var canonical = _registry.TryGet(id);
+        return _registry.IsOwnerScopeCurrent(scope) ? canonical : null;
+    }
+
+    public TrackItemViewModel GetOrCreate(TrackInfo track, Action<TrackInfo>? playAction = null) =>
+        CreateVmInstance(track, playAction);
 
     public TrackItemViewModel CreateForQueue(TrackInfo track, Action<TrackInfo>? playAction = null)
     {
-        var canonical = _registry.RegisterOrUpdate(track);
-        var vm = CreateVmInstance(canonical, playAction);
+        var vm = CreateVmInstance(track, playAction);
         vm.IsQueueContext = true;
         return vm;
     }
 
     private TrackItemViewModel CreateVmInstance(TrackInfo track, Action<TrackInfo>? playAction)
     {
+        var scope = _registry.CaptureOwnerScope();
+        // An existing B projection is authoritative over stale descriptive A queue metadata.
+        var existing = track.HasForeignOwnerScope(scope) ? TryGetSearchProjection(track.Id, scope) : null;
+        var canonical = existing ?? _registry.TryPublish(track, scope, CancellationToken.None, hasUserContext: false) ?? track;
         return new TrackItemViewModel(
-            track,
+            canonical,
             _playerControl,
             _playlistService,
             _downloads,
             _dialog,
             _library,
-            playAction);
+            playAction)
+        {
+            OwnerProjectionScope = scope
+        };
     }
 }

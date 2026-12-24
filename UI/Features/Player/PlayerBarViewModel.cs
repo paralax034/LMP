@@ -63,6 +63,9 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
     private DispatcherTimer? _shuffleAnimationTimer;
 
     private TrackInfo? _observedTrack;
+    private TrackInfo? _observedLikeTrack;
+    private TrackRegistry.OwnerScope? _likeProjectionScope;
+    private long _likeProjectionRevision;
 
     private bool _isSeeking;
     private bool _isFormatsFlyoutOpen;
@@ -436,14 +439,22 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
 
         ToggleLikeCommand = new AsyncRelayCommand(async () =>
         {
-            if (CurrentTrack != null)
+            var raw = CurrentTrack;
+            var scope = _likeProjectionScope;
+            if (raw != null && scope != null && _playerControl.IsOwnerProjectionCurrent(scope))
             {
-                await _playerControl.ToggleLikeAsync(CurrentTrack);
-                IsLiked = CurrentTrack.IsLiked;
+                bool wasLiked = IsLiked;
+                await _playerControl.ToggleLikesAsync([raw], scope);
+                if (!_playerControl.IsOwnerProjectionCurrent(scope) || CurrentTrack?.Id != raw.Id) return;
+                var canonical = _library.GetTrack(raw.Id);
+                if (canonical == null || !_playerControl.IsOwnerProjectionCurrent(scope)) return;
+                AttachObservedLikeTrack(canonical, scope);
+                IsLiked = canonical.IsLiked;
                 OnPropertyChanged(nameof(LikeTooltip));
-                _ = ShowHintAsync(
-                    v => IsLikeHintVisible = v,
-                    () => LikeHintText = IsLiked ? SL["Track_Added"] : SL["Track_Removed"]);
+                if (wasLiked != IsLiked)
+                    _ = ShowHintAsync(
+                        v => IsLikeHintVisible = v,
+                        () => LikeHintText = IsLiked ? SL["Track_Added"] : SL["Track_Removed"]);
             }
         }, () => HasTrack);
 
@@ -468,6 +479,7 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
         _playerControl.IsPlayingChanged += OnPlayerControlIsPlayingChanged;
         _playerControl.IsPausedChanged += OnPlayerControlIsPausedChanged;
         _playerControl.CurrentTrackChanged += HandleTrackChanged;
+        _playerControl.OwnerProjectionChanged += RefreshOwnerLikeProjection;
         _playerControl.RepeatModeChanged += OnPlayerControlRepeatModeChanged;
         _playerControl.ShuffleEnabledChanged += OnPlayerControlShuffleEnabledChanged;
         _playerControl.IsLoadingChanged += OnPlayerControlIsLoadingChanged;
@@ -598,23 +610,20 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
 
     private void OnLibraryTrackUpdated(TrackInfo t)
     {
-        if (CurrentTrack != null && t.Id == CurrentTrack.Id && !ReferenceEquals(t, CurrentTrack))
+        if (CurrentTrack?.Id != t.Id) return;
+        void SyncUpdatedTrack()
         {
-            void SyncUpdatedTrack()
-            {
-                if (CurrentTrack == null || t.Id != CurrentTrack.Id) return;
-                IsLiked = t.IsLiked;
-                CurrentTrack.IsLiked = t.IsLiked;
-                OnPropertyChanged(nameof(LikeTooltip));
-            }
-
-            if (Dispatcher.UIThread.CheckAccess())
-                SyncUpdatedTrack();
-            else
-                Dispatcher.UIThread.Post(SyncUpdatedTrack);
+            var scope = _likeProjectionScope;
+            if (_disposed || CurrentTrack?.Id != t.Id || scope == null || !_playerControl.IsOwnerProjectionCurrent(scope) ||
+                !ReferenceEquals(_library.GetTrack(t.Id), t)) return;
+            AttachObservedLikeTrack(t, scope);
+            IsLiked = t.IsLiked;
+            OnPropertyChanged(nameof(LikeTooltip));
         }
-    }
 
+        if (Dispatcher.UIThread.CheckAccess()) SyncUpdatedTrack();
+        else Dispatcher.UIThread.Post(SyncUpdatedTrack);
+    }
     private void OnFormatCachedHandler(string trackId, AudioFormat format, int bitrate, bool downloaded)
     {
         OnFormatCached(trackId, format, bitrate, downloaded);
@@ -932,22 +941,73 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
             else
                 Dispatcher.UIThread.Post(RaiseTrackInfoChanged);
         }
-        else if (e.PropertyName == nameof(TrackInfo.IsLiked))
-        {
-            void SyncLiked()
-            {
-                if (!ReferenceEquals(track, CurrentTrack)) return;
-                IsLiked = track.IsLiked;
-                OnPropertyChanged(nameof(LikeTooltip));
-            }
 
-            if (Dispatcher.UIThread.CheckAccess())
-                SyncLiked();
-            else
-                Dispatcher.UIThread.Post(SyncLiked);
-        }
     }
 
+    private void AttachObservedLikeTrack(TrackInfo? track, TrackRegistry.OwnerScope? scope)
+    {
+        if (!ReferenceEquals(_observedLikeTrack, track))
+        {
+            _observedLikeTrack?.PropertyChanged -= OnObservedLikePropertyChanged;
+            _observedLikeTrack = track;
+            track?.PropertyChanged += OnObservedLikePropertyChanged;
+        }
+        _likeProjectionScope = scope;
+    }
+
+    private void OnObservedLikePropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(TrackInfo.IsLiked) || sender is not TrackInfo track) return;
+        void SyncLiked()
+        {
+            if (_disposed || !ReferenceEquals(_observedLikeTrack, track) || CurrentTrack?.Id != track.Id ||
+                !_playerControl.IsOwnerProjectionCurrent(_likeProjectionScope)) return;
+            IsLiked = track.IsLiked;
+            OnPropertyChanged(nameof(LikeTooltip));
+        }
+        if (Dispatcher.UIThread.CheckAccess()) SyncLiked();
+        else Dispatcher.UIThread.Post(SyncLiked);
+    }
+
+    private void RefreshOwnerLikeProjection()
+    {
+        if (_disposed) return;
+        var raw = CurrentTrack;
+        var scope = _playerControl.CaptureOwnerProjection();
+        long revision = ++_likeProjectionRevision;
+        AttachObservedLikeTrack(null, scope);
+        IsLiked = false;
+        OnPropertyChanged(nameof(LikeTooltip));
+        if (raw == null || scope == null || !_playerControl.IsOwnerProjectionCurrent(scope)) return;
+        var canonical = _library.GetTrack(raw.Id) ?? _playerControl.GetOwnerProjection(raw, scope);
+        if (canonical == null || !_playerControl.IsOwnerProjectionCurrent(scope)) return;
+        AttachObservedLikeTrack(canonical, scope);
+        IsLiked = canonical.IsLiked;
+        OnPropertyChanged(nameof(LikeTooltip));
+        if ((canonical.GetKnownOwnerState(scope) & TrackInfo.KnownOwnerState.Likes) == 0)
+            _ = FinishOwnerLikeProjectionAsync(canonical, scope, revision);
+    }
+
+    private async Task FinishOwnerLikeProjectionAsync(TrackInfo track, TrackRegistry.OwnerScope scope, long revision)
+    {
+        try
+        {
+            var canonical = await _playerControl.ResolveOwnerLikeProjectionAsync(track, scope).ConfigureAwait(false);
+            if (canonical == null) return;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_disposed || revision != _likeProjectionRevision || CurrentTrack?.Id != canonical.Id ||
+                    !_playerControl.IsOwnerProjectionCurrent(scope)) return;
+                AttachObservedLikeTrack(canonical, scope);
+                IsLiked = canonical.IsLiked;
+                OnPropertyChanged(nameof(LikeTooltip));
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"[PlayerBar] Like projection not available: {ex.Message}");
+        }
+    }
     private void HandleTrackChanged(TrackInfo? track)
     {
         Equalizer.FlushPendingSave();
@@ -955,6 +1015,7 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
         AttachObservedTrack(track);
         CurrentTrack = track;
         HasTrack = track != null;
+        RefreshOwnerLikeProjection();
 
         // Reset seeking busy flag when switching tracks
         IsSeekBusy = false;
@@ -982,7 +1043,6 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
             Log.Debug($"[PlayerBar] New track: {track.Id}");
 
             var storedTrack = _library.GetTrack(track.Id);
-            IsLiked = storedTrack?.IsLiked ?? track.IsLiked;
             if (storedTrack != null && string.IsNullOrEmpty(track.EqualizerPresetId))
                 track.EqualizerPresetId = storedTrack.EqualizerPresetId;
         }
@@ -1090,12 +1150,7 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
             ShowStreamInfo = true;
         }
 
-        var storedTrack = _library.GetTrack(CurrentTrack.Id);
-        if (storedTrack != null)
-        {
-            IsLiked = storedTrack.IsLiked;
-            CurrentTrack.IsLiked = storedTrack.IsLiked;
-        }
+        RefreshOwnerLikeProjection();
 
         NetworkSpeedText = "";
         PingText = "";
@@ -1746,6 +1801,8 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
             _activeHintSetter = null;
 
             AttachObservedTrack(null);
+            AttachObservedLikeTrack(null, null);
+            _likeProjectionRevision++;
 
             _shuffleAnimationTimer?.Stop();
             _shuffleAnimationTimer = null;
@@ -1756,6 +1813,7 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
             _playerControl.IsPlayingChanged -= OnPlayerControlIsPlayingChanged;
             _playerControl.IsPausedChanged -= OnPlayerControlIsPausedChanged;
             _playerControl.CurrentTrackChanged -= HandleTrackChanged;
+            _playerControl.OwnerProjectionChanged -= RefreshOwnerLikeProjection;
             _playerControl.RepeatModeChanged -= OnPlayerControlRepeatModeChanged;
             _playerControl.ShuffleEnabledChanged -= OnPlayerControlShuffleEnabledChanged;
             _playerControl.IsLoadingChanged -= OnPlayerControlIsLoadingChanged;

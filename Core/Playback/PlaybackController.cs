@@ -6,7 +6,7 @@ namespace LMP.Core.Playback;
 /// Unified playback management coordinator for transport commands, volume, track likes,
 /// and live synchronization between the active playlist and the playback queue.
 /// </summary>
-public sealed class PlaybackController : IDisposable
+public sealed partial class PlaybackController : IDisposable
 {
     private const int LiveSyncDebounceMs = 75;
     private const double LowBufferYieldThresholdPercent = 15.0;
@@ -27,7 +27,10 @@ public sealed class PlaybackController : IDisposable
     private readonly PlaylistService? _playlistService;
 
     private readonly Lock _liveSyncLock = new();
+    private readonly SemaphoreSlim _likeGestureGate = new(1, 1);
+    private TrackRegistry.OwnerScope? _lastOwnerProjection;
     private CancellationTokenSource? _liveSyncCts;
+    private TrackRegistry.OwnerScope? _liveSyncOwner;
     private readonly Action<RepeatMode, bool> _playbackModesChangedHandler;
 
     private string? _lastTrackId;
@@ -42,6 +45,32 @@ public sealed class PlaybackController : IDisposable
     private volatile bool _isQueuePure;
     private volatile bool _isPlayingPure;
 
+    public event Action? OwnerProjectionChanged;
+
+    internal TrackRegistry.OwnerScope? CaptureOwnerProjection() => _trackRegistry?.CaptureOwnerScope();
+
+    internal bool IsOwnerProjectionCurrent(TrackRegistry.OwnerScope? scope) =>
+        !_disposed && scope != null && _trackRegistry?.IsOwnerScopeCurrent(scope) == true;
+
+    internal TrackInfo? GetOwnerProjection(TrackInfo track, TrackRegistry.OwnerScope scope) =>
+        _trackRegistry?.TryPublish(track, scope, CancellationToken.None, hasUserContext: false);
+
+    internal ValueTask<TrackInfo?> ResolveOwnerLikeProjectionAsync(TrackInfo track, TrackRegistry.OwnerScope scope,
+        CancellationToken ct = default) =>
+        _trackRegistry?.ResolveLikeStateAsync(track, scope, ct) ?? ValueTask.FromResult<TrackInfo?>(null);
+
+    private void HandleOwnerProjectionChanged()
+    {
+        var scope = _trackRegistry?.CaptureOwnerScope();
+        EndRadio();
+        if (ReferenceEquals(Interlocked.Exchange(ref _lastOwnerProjection, scope), scope)) return;
+        CancelPendingLiveSync(revokedOnly: true);
+        DetachRevokedPlaylistSource();
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!_disposed && IsOwnerProjectionCurrent(scope)) OwnerProjectionChanged?.Invoke();
+        });
+    }
     public bool IsPlaying => _audio.IsPlaying;
 
     public bool IsPaused => _audio.IsPaused;
@@ -181,6 +210,8 @@ public sealed class PlaybackController : IDisposable
         _youtube = youtube;
         _auth = auth;
         _trackRegistry = trackRegistry;
+        _lastOwnerProjection = _trackRegistry?.CaptureOwnerScope();
+        _auth?.OnAuthStateChanged += HandleOwnerProjectionChanged;
         _playlistSync = playlistSync;
         _playlistService = playlistService;
 
@@ -281,6 +312,7 @@ public sealed class PlaybackController : IDisposable
     {
         try
         {
+            CancelRadioRequestAndReset(preserveFeedbackDebt: false);
             _audio.StopPlaybackKeepTrack();
         }
         catch (Exception ex)
@@ -340,14 +372,27 @@ public sealed class PlaybackController : IDisposable
 
     public void ToggleRepeat()
     {
-        var newMode = _audio.RepeatMode switch
+        RepeatMode newMode;
+        lock (_radioGate)
         {
-            RepeatMode.None => RepeatMode.All,
-            RepeatMode.All => RepeatMode.One,
-            _ => RepeatMode.None
-        };
+            var previousMode = _audio.RepeatMode;
+            var (station, track) = _audio.CaptureRadioMemoryContext();
+            var owner = RadioOwner;
+            newMode = previousMode switch
+            {
+                RepeatMode.None => RepeatMode.All,
+                RepeatMode.All => RepeatMode.One,
+                _ => RepeatMode.None
+            };
 
-        _audio.RepeatMode = newMode;
+            _audio.RepeatMode = newMode;
+            var (committed, current) = _audio.CaptureRadioMemoryContext();
+            if (newMode == RepeatMode.One && station != null && track != null && owner == RadioOwner &&
+                station.StationId == committed?.StationId && track.Id == current?.Id &&
+                !_audio.IsRadioExcluded(station.StationId, owner, track.Id) &&
+                _radioMemory.RecordRepeat(station, owner, track))
+                PublishRadio();
+        }
         _library.UpdateSettings(s => s.RepeatMode = newMode);
         RefreshNavigationCapabilities();
         NotifyRepeatModeIfChanged(newMode);
@@ -384,7 +429,22 @@ public sealed class PlaybackController : IDisposable
     public void RemoveFromQueue(TrackInfo track)
     {
         if (_disposed || track is null) return;
-        _audio.RemoveFromQueue(track);
+        MaintainRadioAfterQueueEdit(_audio.TryRemoveFromQueue(track));
+    }
+
+    private void MaintainRadioAfterQueueEdit(bool changed)
+    {
+        if (!changed) return;
+        lock (_radioGate)
+        {
+            var owner = RadioOwner;
+            var (station, current) = _audio.CaptureRadioMemoryContext();
+            if (_disposed || station == null || station.Owner != owner || current == null ||
+                !ShouldMaintainRadioAfterQueueEdit(changed, IsPlaying, IsPaused, QueueCount, CurrentQueueIndex)) return;
+            // Removal and reordering are not taste signals. Maintain the short tail for this
+            // actual user edit, including while paused, not for notifications from our own refill.
+            ScheduleFeedbackRefillLocked(station, owner, PlaybackEngine.RadioPageSize);
+        }
     }
 
     /// <summary>
@@ -393,7 +453,9 @@ public sealed class PlaybackController : IDisposable
     public int RemoveRangeFromQueue(IReadOnlyList<TrackInfo> tracks)
     {
         if (_disposed || tracks is null || tracks.Count == 0) return 0;
-        return _audio.RemoveRangeFromQueue(tracks);
+        int removed = _audio.RemoveRangeFromQueue(tracks);
+        MaintainRadioAfterQueueEdit(removed > 0);
+        return removed;
     }
 
     /// <summary>
@@ -406,6 +468,7 @@ public sealed class PlaybackController : IDisposable
 
         if (PlaybackEngine.FindTrackIndexById(_audio.Queue, track.Id) < 0)
         {
+            if (source != PlaySource.Radio) CancelRadioRequestAndReset(preserveFeedbackDebt: false);
             CancelPendingLiveSync();
         }
 
@@ -429,6 +492,7 @@ public sealed class PlaybackController : IDisposable
         if (_disposed) return;
 
         CancelPendingLiveSync();
+        CancelRadioRequestAndReset(preserveFeedbackDebt: false);
         _audio.ClearQueue();
         Log.Debug("[PlayerControl] Queue cleared");
     }
@@ -439,7 +503,7 @@ public sealed class PlaybackController : IDisposable
     public void MoveQueueItem(int from, int to)
     {
         if (_disposed || from == to || from < 0 || to < 0) return;
-        _audio.MoveQueueItem(from, to);
+        MaintainRadioAfterQueueEdit(_audio.MoveQueueItem(from, to));
     }
 
     public void ShuffleQueue()
@@ -509,6 +573,9 @@ public sealed class PlaybackController : IDisposable
     {
         if (_disposed || (tracks.Count == 0 && startTrack == null)) return;
 
+        var playlistOwner = string.IsNullOrWhiteSpace(playlistId) ? null : CaptureOwnerProjection();
+
+        if (source != PlaySource.Radio) CancelRadioRequestAndReset(preserveFeedbackDebt: false);
         CancelPendingLiveSync();
 
         if (enableShuffle.HasValue)
@@ -536,6 +603,7 @@ public sealed class PlaybackController : IDisposable
         try
         {
             await _audio.StartQueueAsync(
+                    playlistOwner,
                     effectiveTracks,
                     targetStartTrack,
                     normalizedPlaylistId,
@@ -570,42 +638,103 @@ public sealed class PlaybackController : IDisposable
         }
     }
 
-    /// <summary>
-    /// Toggles the "Like" mark state for a track locally and in the YouTube cloud.
-    /// </summary>
-    /// <param name="track">Track instance.</param>
-    /// <param name="ct">Cancellation token.</param>
-    public async Task ToggleLikeAsync(TrackInfo track, CancellationToken ct = default)
+    /// <summary>Toggles the authoritative current-owner like state for one track.</summary>
+    public Task ToggleLikeAsync(TrackInfo track, CancellationToken ct = default) =>
+        ToggleLikesAsync([track], CaptureOwnerProjection(), ct);
+
+    /// <summary>One explicit desired like state for the whole selection, never independent stale toggles.</summary>
+    public Task ToggleLikesAsync(IReadOnlyList<TrackInfo> tracks, CancellationToken ct = default) =>
+        ToggleLikesAsync(tracks, CaptureOwnerProjection(), ct);
+
+    internal async Task ToggleLikesAsync(IReadOnlyList<TrackInfo> tracks, TrackRegistry.OwnerScope? scope,
+        CancellationToken ct = default)
     {
-        var canonical = _trackRegistry?.RegisterOrUpdate(track, hasUserContext: true)
-                        ?? _library.GetTrack(track.Id)
-                        ?? track;
+        if (_trackRegistry is not { } registry || scope == null || !registry.IsOwnerScopeCurrent(scope, ct) ||
+            _disposed || tracks.Count == 0) return;
+        var targets = tracks.Where(track => !string.IsNullOrEmpty(track.Id)).DistinctBy(track => track.Id).ToArray();
+        if (targets.Length == 0) return;
+        // The cloud eligibility is part of this click. Accepted A operations are queued for A,
+        // even if the user switches accounts while the local write completes.
+        bool syncToCloud = _auth?.IsAuthenticated == true && _auth.State.DisplayId == scope.OwnerId &&
+            _library.Settings.LikeSyncMode != LikeSyncMode.LocalOnly && _playlistSync != null;
 
-        bool previousLikedState = canonical.IsLiked;
-        bool targetLikedState = !previousLikedState;
-
-        bool syncToCloud = _auth?.IsAuthenticated == true && _library.Settings.LikeSyncMode != LikeSyncMode.LocalOnly;
-
-        // Intent is pushed to Outbox synchronously before the first await: enqueue order matches click order
-        if (syncToCloud && _playlistSync != null)
-            _playlistSync.EnqueueLikeMutation(canonical.Id, targetLikedState, previousLikedState);
-
-        // Optimistic Local-First: commit state in SQLite and notify UI (SetLikeStateAsync updates L1 and pin status)
-        await _library.SetLikeStateAsync(canonical, targetLikedState, ct).ConfigureAwait(false);
-
-        if (syncToCloud && _playlistSync == null && _youtube != null)
+        var tickets = new Dictionary<string, RadioMemoryState.LikeTicket>(StringComparer.Ordinal);
+        lock (_radioGate)
         {
-            try
-            {
-                await _youtube.LikeTrackAsync(canonical.Id, targetLikedState).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                Log.Error($"[PlayerControl] Failed to sync like to YouTube: {ex.Message}");
-            }
+            if (!registry.IsOwnerScopeCurrent(scope, ct)) return;
+            var (station, current) = _audio.CaptureRadioMemoryContext();
+            var owner = RadioOwner;
+            if ((owner.ProfileId ?? "guest") == scope.OwnerId)
+                foreach (var track in targets)
+                    if ((station == null || !_audio.IsRadioExcluded(station.StationId, owner, track.Id)) &&
+                        _radioMemory.CaptureLike(station, owner, track, current?.Id) is { } ticket)
+                        tickets[track.Id] = ticket;
+        }
+
+        bool acquired = false;
+        try
+        {
+            // Unknown owner likes may need a DB read. Serializing gestures (not the UI thread)
+            // preserves accepted click order and avoids inverting a stale view-model flag.
+            await _likeGestureGate.WaitAsync(ct).ConfigureAwait(false);
+            acquired = true;
+            await ApplyOwnerLikeGestureAsync(targets,
+                () => !_disposed && registry.IsOwnerScopeCurrent(scope, ct),
+                track => registry.ResolveLikeStateAsync(track, scope, ct),
+                (canonical, target) => _library.SetLikeStateAsync(canonical, target, scope, ct,
+                    syncToCloud ? (actual, previous) => _playlistSync?.AdmitLikeMutationForOwner(scope.OwnerId, actual.Id, target, previous) : null),
+                (canonical, _, targetLiked) =>
+                {
+                    if (!tickets.TryGetValue(canonical.Id, out var completed)) return;
+                    lock (_radioGate)
+                    {
+                        if (_disposed || !registry.IsOwnerScopeCurrent(scope, ct)) return;
+                        var (station, _) = _audio.CaptureRadioMemoryContext();
+                        var owner = RadioOwner;
+                        if ((station == null || !_audio.IsRadioExcluded(station.StationId, owner, canonical.Id)) &&
+                            _radioMemory.CompleteLike(completed, station, owner, canonical, targetLiked, canonical.IsLiked))
+                            PublishRadio();
+                    }
+                }).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (acquired) _likeGestureGate.Release();
+            lock (_radioGate)
+                foreach (var ticket in tickets.Values) _radioMemory.DropLike(ticket);
         }
     }
 
+    // Shared execution policy exposes an isolated deterministic test seam without constructing
+    // an audio engine, auth service, database, or network client.
+    internal static async Task ApplyOwnerLikeGestureAsync(IReadOnlyList<TrackInfo> targets,
+        Func<bool> isScopeCurrent, Func<TrackInfo, ValueTask<TrackInfo?>> resolve,
+        Func<TrackInfo, bool, Task<bool>> commit, Action<TrackInfo, bool, bool> accepted)
+    {
+        if (targets.Count == 0 || !isScopeCurrent()) return;
+        var canonical = new TrackInfo[targets.Count];
+        bool targetLiked = false;
+        for (int i = 0; i < targets.Count; i++)
+        {
+            if (!isScopeCurrent()) return;
+            var resolved = await resolve(targets[i]).ConfigureAwait(false);
+            if (resolved == null || !isScopeCurrent()) return;
+            canonical[i] = resolved;
+            targetLiked |= !resolved.IsLiked;
+        }
+
+        foreach (var track in canonical)
+        {
+            if (!isScopeCurrent()) return;
+            bool previousLiked = track.IsLiked;
+            if (previousLiked == targetLiked) continue;
+            bool committed = await commit(track, targetLiked).ConfigureAwait(false);
+            // The first accepted operation may finish under its original owner. Never start a
+            // subsequent one after owner revocation, including an A -> B -> A generation change.
+            if (committed) accepted(track, previousLiked, targetLiked);
+            else return;
+        }
+    }
     private int GetEffectiveMaxVolume()
     {
         int maxVolume = _library.Settings.MaxVolumeLimit;
@@ -669,13 +798,21 @@ public sealed class PlaybackController : IDisposable
             && string.Equals(source.Id, playlistId, StringComparison.Ordinal))
         {
             CancelPendingLiveSync();
-            _audio.DetachPlaylistSource(playlistId);
+            _audio.DetachPlaylistSource(playlistId, source.Generation);
         }
     }
 
     private void HandlePlaylistChanged(Playlist playlist)
     {
         if (_disposed || playlist == null) return;
+
+        if (playlist.Id == LibraryService.LikedPlaylistId)
+        {
+            lock (_radioGate)
+            {
+                if (_radioMemory.RevokeUnliked(Station, RadioOwner)) PublishRadio();
+            }
+        }
 
         var source = _audio.QueueSource;
         if (source.Kind != QueueSourceKind.Playlist
@@ -684,31 +821,51 @@ public sealed class PlaybackController : IDisposable
             return;
         }
 
-        ScheduleLivePlaylistSync(playlist.Id, source.Generation, playlist.Name);
+        if (source.PlaylistOwner is not { } owner || !string.Equals(playlist.OwnerId, owner.OwnerId, StringComparison.Ordinal))
+            return;
+        ScheduleLivePlaylistSync(source, playlist.Name);
     }
 
     private void HandleTrackUpdated(TrackInfo track)
     {
         if (_disposed) return;
 
+        lock (_radioGate)
+        {
+            if (_radioMemory.RevokeUnliked(Station, RadioOwner, track)) PublishRadio();
+        }
+
         var source = _audio.QueueSource;
         if (!PlaybackEngine.ShouldSyncLikedOnTrackUpdated(source, track))
             return;
 
-        ScheduleLivePlaylistSync(LibraryService.LikedPlaylistId, source.Generation, ResolveActivePlaylistName(source));
+        if (source.PlaylistOwner is not { } owner || track.HasForeignOwnerScope(owner)) return;
+        ScheduleLivePlaylistSync(source, ResolveActivePlaylistName(source));
     }
 
-    private void ScheduleLivePlaylistSync(string playlistId, int expectedGeneration, string? updatedName)
+    private void DetachRevokedPlaylistSource()
     {
-        if (_playlistService == null) return;
+        var source = _audio.QueueSource;
+        if (_trackRegistry == null || source.Kind != QueueSourceKind.Playlist || source.Id is not { } playlistId ||
+            IsOwnerProjectionCurrent(source.PlaylistOwner)) return;
+
+        // Only detach the exact source generation. Playback and queued tracks remain intact.
+        _audio.DetachPlaylistSource(playlistId, source.Generation);
+    }
+
+    private void ScheduleLivePlaylistSync(QueueSource source, string? updatedName)
+    {
+        if (_playlistService == null || _trackRegistry == null || source.Id is not { } playlistId ||
+            source.PlaylistOwner is not { } scope || !IsOwnerProjectionCurrent(scope)) return;
 
         CancellationTokenSource cts;
         CancellationTokenSource? previousCts;
         lock (_liveSyncLock)
         {
-            if (_disposed) return;
+            if (!IsOwnerProjectionCurrent(scope)) return;
             previousCts = _liveSyncCts;
             cts = _liveSyncCts = new CancellationTokenSource();
+            _liveSyncOwner = scope;
         }
 
         if (previousCts != null)
@@ -717,16 +874,18 @@ public sealed class PlaybackController : IDisposable
             catch (ObjectDisposedException) { }
         }
 
-        _ = RunLivePlaylistSyncAsync(playlistId, expectedGeneration, updatedName, cts);
+        _ = RunLivePlaylistSyncAsync(playlistId, source.Generation, updatedName, scope, cts);
     }
 
-    private void CancelPendingLiveSync()
+    private void CancelPendingLiveSync(bool revokedOnly = false)
     {
         CancellationTokenSource? previousCts;
         lock (_liveSyncLock)
         {
+            if (revokedOnly && IsOwnerProjectionCurrent(_liveSyncOwner)) return;
             previousCts = _liveSyncCts;
             _liveSyncCts = null;
+            _liveSyncOwner = null;
         }
 
         if (previousCts != null)
@@ -735,11 +894,16 @@ public sealed class PlaybackController : IDisposable
             catch (ObjectDisposedException) { }
         }
     }
+
+    private bool IsLiveSyncCurrent(TrackRegistry.OwnerScope scope, CancellationTokenSource cts, CancellationToken ct) =>
+        !_disposed && !ct.IsCancellationRequested && ReferenceEquals(Volatile.Read(ref _liveSyncCts), cts) &&
+        _trackRegistry?.IsOwnerScopeCurrent(scope, ct) == true && _playlistService?.IsOwnerScopeCurrent(scope, ct) == true;
 
     private async Task RunLivePlaylistSyncAsync(
         string playlistId,
         int expectedGeneration,
         string? updatedName,
+        TrackRegistry.OwnerScope scope,
         CancellationTokenSource cts)
     {
         var ct = cts.Token;
@@ -748,19 +912,30 @@ public sealed class PlaybackController : IDisposable
             if (!await ct.DelayNoThrowAsync(LiveSyncDebounceMs, continueOnCapturedContext: false).ConfigureAwait(false))
                 return;
 
+            if (!IsLiveSyncCurrent(scope, cts, ct)) return;
+
             var source = _audio.QueueSource;
             if (source.Kind != QueueSourceKind.Playlist
                 || source.Generation != expectedGeneration
+                || !ReferenceEquals(source.PlaylistOwner, scope)
                 || !string.Equals(source.Id, playlistId, StringComparison.Ordinal))
             {
                 return;
             }
 
             var freshTrackIds = await _playlistService!
-                .GetPlaylistTrackIdsAsync(playlistId, ct)
+                .GetPlaylistTrackIdsAsync(playlistId, scope, ct)
                 .ConfigureAwait(false);
 
-            if (ct.IsCancellationRequested) return;
+            if (!IsLiveSyncCurrent(scope, cts, ct)) return;
+            // Notification names can be stale even for a later visit to the same owner. Read
+            // a renamed playlist from the same captured scope before publishing its title.
+            if (updatedName != null && !string.Equals(updatedName, source.Name, StringComparison.Ordinal))
+            {
+                var playlist = await _playlistService!.GetPlaylistAsync(playlistId, scope, ct).ConfigureAwait(false);
+                if (!IsLiveSyncCurrent(scope, cts, ct) || playlist == null) return;
+                updatedName = playlist.Name;
+            }
 
             List<string>? addedIds = null;
             for (int i = 0; i < freshTrackIds.Count; i++)
@@ -775,34 +950,19 @@ public sealed class PlaybackController : IDisposable
 
             IReadOnlyList<TrackInfo> addedTracks = [];
             if (addedIds != null && addedIds.Count > 0)
-            {
-                if (_trackRegistry != null)
-                {
-                    addedTracks = await _trackRegistry
-                        .PreloadAndReturnAsync(addedIds, ct)
-                        .ConfigureAwait(false);
-                }
-                else
-                {
-                    var loaded = new List<TrackInfo>(addedIds.Count);
-                    for (int i = 0; i < addedIds.Count; i++)
-                    {
-                        var t = await _library.GetTrackAsync(addedIds[i], ct).ConfigureAwait(false);
-                        if (t != null)
-                            loaded.Add(t);
-                    }
-                    addedTracks = loaded;
-                }
-            }
+                addedTracks = await _trackRegistry!
+                    .PreloadAndReturnAsync(addedIds, scope, ct)
+                    .ConfigureAwait(false);
 
-            if (ct.IsCancellationRequested) return;
+            if (!IsLiveSyncCurrent(scope, cts, ct)) return;
 
             _audio.ApplyPlaylistDelta(
                 playlistId,
                 expectedGeneration,
                 freshTrackIds,
                 addedTracks,
-                updatedName);
+                updatedName,
+                stillCurrent: () => IsLiveSyncCurrent(scope, cts, ct));
         }
         catch (OperationCanceledException)
         {
@@ -816,7 +976,10 @@ public sealed class PlaybackController : IDisposable
             lock (_liveSyncLock)
             {
                 if (ReferenceEquals(_liveSyncCts, cts))
+                {
                     _liveSyncCts = null;
+                    _liveSyncOwner = null;
+                }
             }
 
             cts.Dispose();
@@ -859,6 +1022,14 @@ public sealed class PlaybackController : IDisposable
             return;
 
         _ = RecordRecentlyPlayedSafeAsync(track);
+        lock (_radioGate)
+        {
+            if (Station is not { } current || !IsNearRadioEnd(QueueCount, CurrentQueueIndex) || track.Id != CurrentTrack?.Id)
+                return;
+            var owner = RadioOwner;
+            if (current.Owner == owner)
+                ScheduleFeedbackRefillLocked(current, owner, PlaybackEngine.RadioPageSize);
+        }
     }
 
     private async Task RecordRecentlyPlayedSafeAsync(TrackInfo track)
@@ -875,6 +1046,18 @@ public sealed class PlaybackController : IDisposable
 
     private void HandleQueueChanged()
     {
+        lock (_radioGate)
+        {
+            var station = Station;
+            var owner = RadioOwner;
+            SynchronizeFallbackLocked(station?.Owner == owner ? station : null);
+            if (!ReferenceEquals(_nextRadioRoundFromZero, station)) _nextRadioRoundFromZero = null;
+            if (_deferredRefillStation != null &&
+                !CanRebaseFeedbackDemand(_deferredRefillStation, station, _deferredRefillSequence, _audio.ReplaceSequence, owner))
+                ClearDeferredRefillLocked();
+            if (_radioMemory.Synchronize(station, owner)) PublishRadio();
+        }
+        DetachRevokedPlaylistSource();
         QueueCountChanged?.Invoke(_audio.Queue.Count);
         QueueChanged?.Invoke();
         RefreshNavigationCapabilities();
@@ -1086,6 +1269,9 @@ public sealed class PlaybackController : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _auth?.OnAuthStateChanged -= HandleOwnerProjectionChanged;
+        CancelRadioRequest();
+        lock (_radioGate) _radioMemory.Synchronize(null, RadioOwner);
 
         CancelPendingLiveSync();
 

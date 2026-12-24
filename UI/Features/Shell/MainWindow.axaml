@@ -143,7 +143,11 @@
                         IsEnabled="{Binding !IsNavigationLocked}"
                         ToolTip.Tip="{Binding L[Nav_Queue_Tip]}">
                     <StackPanel Orientation="Horizontal" Spacing="8">
-                        <PathIcon Data="{StaticResource Icon.Queue}" Width="16" Height="16" />
+                        <StackPanel Width="16" Height="16" Classes.breathing="{Binding RadioBusy}">
+                            <PathIcon Data="{StaticResource Icon.Queue}" IsVisible="{Binding !RadioIconVisible}" Width="16" Height="16" />
+                            <PathIcon Data="{StaticResource Icon.RadioTower}" IsVisible="{Binding RadioIconVisible}" Width="16" Height="16"
+                                      Foreground="{DynamicResource AccentTextBrush}" />
+                        </StackPanel>
                         <TextBlock Text="{Binding L[Nav_Queue]}" VerticalAlignment="Center" />
                     </StackPanel>
                 </Button>

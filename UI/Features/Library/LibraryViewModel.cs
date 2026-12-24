@@ -48,7 +48,8 @@ public sealed partial class LibraryViewModel : ViewModelBase
     private bool _isDirty;
     private bool _isViewActive;
     private bool _hasAnimatedStatsOnce;
-    private string _loadedOwnerId = string.Empty;
+    private TrackRegistry.OwnerScope? _loadedOwnerScope;
+    private long _playlistRadioLookupVersion;
 
     // Animation snapshots
     private int _startPlaylists;
@@ -193,8 +194,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
             }
         }
 
-        var currentOwnerId = _auth.State.DisplayId;
-        if (_isDataLoaded && string.Equals(_loadedOwnerId, currentOwnerId, StringComparison.Ordinal))
+        if (_isDataLoaded && _loadedOwnerScope is { } scope && _playlistService.IsOwnerScopeCurrent(scope))
         {
             await RefreshLikedTrackCountAsync().ConfigureAwait(false);
 
@@ -210,7 +210,8 @@ public sealed partial class LibraryViewModel : ViewModelBase
                 UpdateStatsInBackground(animateFromZero: isFirstVisit);
             }
 
-            IsContentReady = true;
+            if (!_isDisposed && _loadedOwnerScope is { } currentScope && _playlistService.IsOwnerScopeCurrent(currentScope))
+                IsContentReady = true;
             return;
         }
 
@@ -219,8 +220,8 @@ public sealed partial class LibraryViewModel : ViewModelBase
 
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
-            if (_isDisposed) return;
-            IsContentReady = true;
+            if (!_isDisposed && _loadedOwnerScope is { } readyScope && _playlistService.IsOwnerScopeCurrent(readyScope))
+                IsContentReady = true;
         });
     }
 
@@ -289,8 +290,10 @@ public sealed partial class LibraryViewModel : ViewModelBase
         {
             try
             {
+                if (_loadedOwnerScope is not { } scope || !_playlistService.IsOwnerScopeCurrent(scope)) return;
                 var result = await _playlistService.GetPlaylistWithCountAsync(playlist.Id);
-                if (result == null || _isDisposed) return;
+                if (result == null || _isDisposed || !ReferenceEquals(_loadedOwnerScope, scope) ||
+                    !_playlistService.IsOwnerScopeCurrent(scope)) return;
 
                 var (freshPlaylist, trackCount) = result.Value;
                 var existingVm = Playlists.FirstOrDefault(vm => vm.Id == playlist.Id);
@@ -562,15 +565,23 @@ public sealed partial class LibraryViewModel : ViewModelBase
 
     private async Task LoadPlaylistsCoreAsync(CancellationToken ct)
     {
+        var scope = _playlistService.CaptureOwnerScope();
         var allPlaylistsWithCounts = await _playlistService.GetAllPlaylistsWithCountsAsync(ct).ConfigureAwait(false);
 
-        if (_isDisposed || ct.IsCancellationRequested) return;
+        if (_isDisposed || !_playlistService.IsOwnerScopeCurrent(scope, ct)) return;
 
         allPlaylistsWithCounts.Sort((a, b) => ComparePlaylists(a.Playlist, b.Playlist));
 
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
-            if (ct.IsCancellationRequested || _isDisposed) return;
+            if (_isDisposed || !_playlistService.IsOwnerScopeCurrent(scope, ct)) return;
+
+            // Do not reuse cards that belonged to a previous owner generation.
+            if (!ReferenceEquals(_loadedOwnerScope, scope))
+            {
+                foreach (var card in Playlists) card.Dispose();
+                Playlists.Clear();
+            }
 
             var existingDict = Playlists.ToDictionary(static vm => vm.Id);
             var newIdSet = new HashSet<string>(allPlaylistsWithCounts.Select(static x => x.Playlist.Id));
@@ -612,7 +623,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
             }
 
             _isDataLoaded = true;
-            _loadedOwnerId = _auth.State.DisplayId;
+            _loadedOwnerScope = scope;
             _isDirty = false;
 
             if (_isViewActive)
@@ -668,7 +679,8 @@ public sealed partial class LibraryViewModel : ViewModelBase
         _syncCts?.Cancel();
         bool wasActive = IsContentReady;
         _isDataLoaded = false;
-        _loadedOwnerId = string.Empty;
+        _loadedOwnerScope = null;
+        _loadCts?.Cancel();
         _hasAnimatedStatsOnce = false;
         IsContentReady = false;
 
@@ -686,12 +698,8 @@ public sealed partial class LibraryViewModel : ViewModelBase
         try
         {
             await LoadPlaylistsAsync();
-            if (!_isDisposed)
-            {
-                _isDataLoaded = true;
-                _loadedOwnerId = _auth.State.DisplayId;
+            if (!_isDisposed && _loadedOwnerScope is { } readyScope && _playlistService.IsOwnerScopeCurrent(readyScope))
                 IsContentReady = true;
-            }
         }
         catch (Exception ex)
         {
@@ -894,7 +902,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
 
     private async Task RefreshLikedTrackCountAsync()
     {
-        if (_isDisposed) return;
+        if (_isDisposed || _loadedOwnerScope is not { } scope || !_playlistService.IsOwnerScopeCurrent(scope)) return;
 
         var countResult = await _playlistService.GetPlaylistWithCountAsync(LibraryService.LikedPlaylistId)
             .ConfigureAwait(false);
@@ -902,7 +910,7 @@ public sealed partial class LibraryViewModel : ViewModelBase
 
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
-            if (_isDisposed) return;
+            if (_isDisposed || !ReferenceEquals(_loadedOwnerScope, scope) || !_playlistService.IsOwnerScopeCurrent(scope)) return;
             var likedCard = Playlists.FirstOrDefault(static p => p.IsLikedPlaylist);
             if (likedCard != null && likedCard.TrackCount != countResult.Value.TrackCount)
             {
@@ -935,26 +943,72 @@ public sealed partial class LibraryViewModel : ViewModelBase
             onOpen: _mainWindow.NavigateToPlaylist,
             addToQueueAction: AddPlaylistToQueueAsync,
             playAction: PlayPlaylistFromCardAsync,
+            radioAction: StartPlaylistRadioAsync,
             onDelete: DeletePlaylistAsync,
             onEdit: EditPlaylistFromCardAsync);
     }
 
+    internal static bool IsPlaylistRadioActionValid(PlaylistRadioAction action, RadioSession? basis, string key)
+    {
+        bool contains = basis?.Sources.Any(source => source.Key == key) == true;
+        return action switch
+        {
+            PlaylistRadioAction.Start => true,
+            PlaylistRadioAction.Add => basis != null && !contains,
+            PlaylistRadioAction.Remove => basis?.Sources.Count > 1 && contains,
+            _ => false
+        };
+    }
+
+    private async Task StartPlaylistRadioAsync(Core.Models.Playlist playlist, PlaylistRadioAction action)
+    {
+        if (_loadedOwnerScope is not { } scope || !CanUsePlaylistCard(playlist, scope)) return;
+
+        var intent = _playerControl.CaptureRadioIntent();
+        var key = "playlist:" + playlist.Id;
+        if (!IsPlaylistRadioActionValid(action, intent.Basis, key)) return;
+        long lookup = Interlocked.Increment(ref _playlistRadioLookupVersion);
+
+        if (action == PlaylistRadioAction.Remove)
+        {
+            var source = intent.Basis!.Sources.First(s => s.Key == key);
+            await _playerControl.EditRadioAsync([source], true, intent);
+            return;
+        }
+
+        // Reading an empty or obsolete playlist must not cancel an in-flight radio request.
+        var tracks = await _playlistService.GetPlaylistTracksAsync(playlist.Id, scope, CancellationToken.None);
+        if (tracks.Count == 0 || lookup != Volatile.Read(ref _playlistRadioLookupVersion) ||
+            !CanUsePlaylistCard(playlist, scope)) return;
+
+        await _playerControl.StartRadioAsync(tracks, playlist.Name, true, playlist.Id,
+            add: action == PlaylistRadioAction.Add, intent: intent);
+    }
+
+    private bool CanUsePlaylistCard(Core.Models.Playlist playlist, TrackRegistry.OwnerScope scope) =>
+        !_isDisposed && ReferenceEquals(_loadedOwnerScope, scope) &&
+        _playlistService.IsOwnerScopeCurrent(scope) &&
+        Playlists.Any(card => ReferenceEquals(card.Playlist, playlist));
+
     private async Task AddPlaylistToQueueAsync(Core.Models.Playlist p)
     {
-        var tracks = await _playlistService.GetPlaylistTracksAsync(p.Id);
+        if (_loadedOwnerScope is not { } scope || !CanUsePlaylistCard(p, scope)) return;
+        var tracks = await _playlistService.GetPlaylistTracksAsync(p.Id, scope, CancellationToken.None);
+        if (tracks.Count == 0 || !CanUsePlaylistCard(p, scope)) return;
         _playerControl.EnqueuePlaylistWithNotification(tracks, p.Name);
     }
 
     private async Task PlayPlaylistFromCardAsync(Core.Models.Playlist p)
     {
+        if (_loadedOwnerScope is not { } scope || !CanUsePlaylistCard(p, scope)) return;
         if (_playerControl.ActivePlaylistId == p.Id && _playerControl.IsQueuePure)
         {
             await _playerControl.PlayPauseAsync();
             return;
         }
 
-        var tracks = await _playlistService.GetPlaylistTracksAsync(p.Id);
-        if (tracks.Count > 0)
+        var tracks = await _playlistService.GetPlaylistTracksAsync(p.Id, scope, CancellationToken.None);
+        if (tracks.Count > 0 && CanUsePlaylistCard(p, scope))
         {
             await _playerControl.PlayPlaylistAsync(
                 p.Id,
@@ -965,19 +1019,22 @@ public sealed partial class LibraryViewModel : ViewModelBase
 
     private async Task EditPlaylistFromCardAsync(Core.Models.Playlist playlist)
     {
-        if (_isDisposed) return;
+        if (_loadedOwnerScope is not { } scope || !CanUsePlaylistCard(playlist, scope)) return;
 
         await _editService.EditPlaylistAsync(
             playlist.Id,
             _mainWindow.LockNavigation,
-            _mainWindow.UnlockNavigation);
+            _mainWindow.UnlockNavigation,
+            scope);
     }
 
     private async Task DeletePlaylistAsync(string playlistId)
     {
-        if (_isDisposed) return;
-        var playlist = await _playlistService.GetPlaylistAsync(playlistId);
-        if (playlist == null) return;
+        if (_isDisposed || _loadedOwnerScope is not { } scope || !_playlistService.IsOwnerScopeCurrent(scope)) return;
+        var card = Playlists.FirstOrDefault(vm => vm.Id == playlistId);
+        if (card == null) return;
+        var playlist = await _playlistService.GetPlaylistAsync(playlistId, scope, CancellationToken.None);
+        if (playlist == null || !CanUsePlaylistCard(card.Playlist, scope)) return;
 
         if (playlistId == LibraryService.LikedPlaylistId)
         {
@@ -990,9 +1047,9 @@ public sealed partial class LibraryViewModel : ViewModelBase
             string.Format(SL["Playlist_DeleteConfirm"], playlist.Name),
             SL["Button_Delete"], SL["Button_Cancel"]);
 
-        if (!confirmed) return;
+        if (!confirmed || !CanUsePlaylistCard(card.Playlist, scope)) return;
 
-        await _playlistService.DeletePlaylistAsync(playlistId, deleteFromCloud: true);
+        await _playlistService.DeletePlaylistAsync(playlistId, true, scope, CancellationToken.None);
     }
 
     private void OnPlaylistsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)

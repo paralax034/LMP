@@ -1706,8 +1706,7 @@ public static class AudioLogicTests
         TestAssert.Equal("yt_3", missingStartQueue[1].Id);
 
         // 4. VirtualTrackList.PinRealizedVm protects realized last row from EvictDistantViewModels
-        var factory = (TrackViewModelFactory)RuntimeHelpers.GetUninitializedObject(
-            typeof(TrackViewModelFactory));
+        var factory = new TrackViewModelFactory(null!, null!, null!, null!, null!, new TrackRegistry());
         using var vtl = new VirtualTrackList(factory);
         var bigList = new List<TrackInfo>(220);
         for (int i = 0; i < 220; i++)
@@ -1799,8 +1798,7 @@ public static class AudioLogicTests
         tracks[1].Duration = TimeSpan.FromSeconds(120);
         tracks[2].Duration = TimeSpan.FromSeconds(180);
 
-        var factory = (TrackViewModelFactory)RuntimeHelpers.GetUninitializedObject(
-            typeof(TrackViewModelFactory));
+        var factory = new TrackViewModelFactory(null!, null!, null!, null!, null!, new TrackRegistry());
         using var vtl = new VirtualTrackList(factory)
         {
             DispatchCollectionChangedSynchronously = true
@@ -1878,8 +1876,7 @@ public static class AudioLogicTests
     {
         static TrackInfo Track(string id, string title) => new() { Id = id, Title = title, Author = "Artist" };
 
-        var factory = (TrackViewModelFactory)RuntimeHelpers.GetUninitializedObject(
-            typeof(TrackViewModelFactory));
+        var factory = new TrackViewModelFactory(null!, null!, null!, null!, null!, new TrackRegistry());
         using var list = new VirtualTrackList(factory);
 
         var activeVms = VirtualTrackListActiveVms(list);

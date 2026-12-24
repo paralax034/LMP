@@ -353,6 +353,13 @@
                     </Button>
 
                     <Button Classes="playback-btn"
+                            Command="{Binding PlaylistRadioCommand}"
+                            Width="38" Height="38" CornerRadius="19"
+                            ToolTip.Tip="{Binding L[Track_StartRadio]}">
+                        <PathIcon Data="{StaticResource Icon.RadioTower}" Width="18" Height="18" />
+                    </Button>
+
+                    <Button Classes="playback-btn"
                             Command="{Binding AddToQueueCommand}"
                             Width="38" Height="38" CornerRadius="19"
                             ToolTip.Tip="{Binding L[Queue_Add]}">

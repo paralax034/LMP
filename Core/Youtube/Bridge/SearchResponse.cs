@@ -231,22 +231,34 @@ internal partial class SearchResponse
         List<PlaylistData> playlists,
         List<ChannelData> channels)
     {
-        var data = new VideoData(musicItem, isYtm: true);
-
-        if (data.IsPlaylistContext)
+        var browse = musicItem.GetPropertyOrNull(InnerTubeTokens.NavigationEndpoint)
+            ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpoint);
+        var pageType = browse?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpointContextSupportedConfigs)
+            ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpointContextMusicConfig)
+            ?.GetPropertyOrNull(InnerTubeTokens.PageType)?.GetStringOrNull();
+        // A typed artist card often has a title but no video ID, just like an album.
+        // Bind the card to this exact typed endpoint; a creator channel is not an artist.
+        if (pageType == InnerTubeConstants.PageTypeArtist)
+        {
+            channels.Add(new ChannelData(musicItem, browse));
+            return;
+        }
+        if (pageType == InnerTubeConstants.PageTypeUserChannel) return;
+        if (pageType == InnerTubeConstants.PageTypeAlbum)
         {
             playlists.Add(new PlaylistData(musicItem, isYtm: true));
             return;
         }
 
-        if (data.IsArtistContext)
-        {
-            channels.Add(new ChannelData(musicItem, isYtm: true));
-            return;
-        }
-
+        var data = new VideoData(musicItem, isYtm: true);
         if (!string.IsNullOrEmpty(data.Id))
             videos.Add(data);
+        else if (data.Title != null)
+        {
+            var playlist = new PlaylistData(musicItem, isYtm: true);
+            if (playlist.Id != null && !playlist.Id.StartsWith("UC", StringComparison.Ordinal))
+                playlists.Add(playlist);
+        }
     }
 
     /// <summary>
@@ -342,28 +354,36 @@ internal partial class SearchResponse
         public string? Title { get; init; }
         public string? Author { get; init; }
         public string? ChannelId { get; init; }
+        internal RadioArtistEvidence? ArtistEvidence { get; init; }
         public bool IsOfficialArtist { get; init; }
         public bool IsShort { get; init; }
         public TimeSpan? Duration { get; init; }
         public IReadOnlyList<ThumbnailData> Thumbnails { get; init; } = [];
-        public bool IsPlaylistContext { get; init; }
-        public bool IsArtistContext { get; init; }
 
         public VideoData(JsonElement content, bool isYtm)
         {
             IsMusicItem = isYtm;
             Id = ComputeId(content, isYtm);
             Title = ComputeTitle(content, isYtm);
-            Author = ComputeAuthor(content, isYtm);
-            ChannelId = ComputeChannelId(content, isYtm);
+            if (isYtm)
+            {
+                var (author, channelId, isArtist) = ComputeMusicAuthor(content);
+                Author = author;
+                ChannelId = channelId;
+                ArtistEvidence = isArtist && !string.IsNullOrWhiteSpace(Author) && ChannelId != null
+                    ? new(Author, ChannelId) : RadioArtistEvidence.Unverified;
+            }
+            else
+            {
+                Author = ComputeAuthor(content);
+                ChannelId = ComputeChannelId(content);
+            }
             IsOfficialArtist = ComputeIsOfficialArtist(content, isYtm);
             IsShort = !isYtm &&
                 (content.TryGetProperty(InnerTubeTokens.ShortsLockupViewModel, out _) ||
                  content.TryGetProperty(InnerTubeTokens.ReelItemRenderer, out _));
             Duration = ComputeDuration(content, isYtm);
             Thumbnails = ComputeThumbnails(content);
-            IsPlaylistContext = ComputeIsPlaylistContext(content, isYtm, Id, Title);
-            IsArtistContext = ComputeIsArtistContext(content, isYtm);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -406,29 +426,37 @@ internal partial class SearchResponse
                 ?.GetPropertyOrNull(InnerTubeTokens.Content)?.GetStringOrNull();
         }
 
-        private static string? ComputeAuthor(JsonElement content, bool isYtm)
+        private static (string? Author, string? ChannelId, bool IsArtist) ComputeMusicAuthor(JsonElement content)
         {
-            if (isYtm)
+            var runsElement = GetRunsElement(content, 1);
+            if (runsElement == null) return (null, null, false);
+
+            foreach (var run in runsElement.Value.EnumerateArrayOrEmpty())
             {
-                var runsElement = GetRunsElement(content, 1);
-                if (runsElement == null) return null;
+                var endpoint = run.GetPropertyOrNull(InnerTubeTokens.NavigationEndpoint)
+                    ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpoint);
+                var pageType = endpoint
+                    ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpointContextSupportedConfigs)
+                    ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpointContextMusicConfig)
+                    ?.GetPropertyOrNull(InnerTubeTokens.PageType)?.GetStringOrNull();
 
-                foreach (var run in runsElement.Value.EnumerateArray())
+                if (pageType is InnerTubeConstants.PageTypeArtist or InnerTubeConstants.PageTypeUserChannel)
                 {
-                    var pageType = run.GetPropertyOrNull(InnerTubeTokens.NavigationEndpoint)
-                        ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpoint)
-                        ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpointContextSupportedConfigs)
-                        ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpointContextMusicConfig)
-                        ?.GetPropertyOrNull(InnerTubeTokens.PageType)?.GetStringOrNull();
-
-                    if (pageType is InnerTubeConstants.PageTypeArtist or InnerTubeConstants.PageTypeUserChannel)
-                        return run.GetPropertyOrNull(InnerTubeTokens.Text)?.GetStringOrNull();
+                    var author = run.GetPropertyOrNull(InnerTubeTokens.Text)?.GetStringOrNull();
+                    var id = endpoint?.GetPropertyOrNull(InnerTubeTokens.BrowseId)?.GetStringOrNull();
+                    // Never pair the first artist's name with a later artist's channel ID.
+                    // Redirects, aliases and untyped runs are not canonical artist identity evidence.
+                    return (author, Youtube.Channels.ChannelId.TryParse(id) is { } channel && channel.Value == id
+                        ? id : null, pageType == InnerTubeConstants.PageTypeArtist);
                 }
-
-                var first = runsElement.Value.GetFirstArrayElementOrNull();
-                return first?.GetPropertyOrNull(InnerTubeTokens.Text)?.GetStringOrNull();
             }
 
+            var first = runsElement.Value.GetFirstArrayElementOrNull();
+            return (first?.GetPropertyOrNull(InnerTubeTokens.Text)?.GetStringOrNull(), null, false);
+        }
+
+        private static string? ComputeAuthor(JsonElement content)
+        {
             var ownerRuns = content.GetPropertyOrNull(InnerTubeTokens.OwnerText)?.GetPropertyOrNull(InnerTubeTokens.Runs);
             if (ownerRuns.HasValue)
                 return YoutubeParsingHelpers.ConcatTextRuns(ownerRuns.Value);
@@ -440,25 +468,8 @@ internal partial class SearchResponse
             return null;
         }
 
-        private static string? ComputeChannelId(JsonElement content, bool isYtm)
+        private static string? ComputeChannelId(JsonElement content)
         {
-            if (isYtm)
-            {
-                var runsElement = GetRunsElement(content, 1);
-                if (runsElement == null) return null;
-
-                foreach (var run in runsElement.Value.EnumerateArray())
-                {
-                    var id = run.GetPropertyOrNull(InnerTubeTokens.NavigationEndpoint)
-                        ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpoint)
-                        ?.GetPropertyOrNull(InnerTubeTokens.BrowseId)?.GetStringOrNull();
-
-                    if (id != null && id.AsSpan().StartsWith("UC"))
-                        return id;
-                }
-                return null;
-            }
-
             var ownerRuns = content.GetPropertyOrNull(InnerTubeTokens.OwnerText)?.GetPropertyOrNull(InnerTubeTokens.Runs);
             if (ownerRuns.HasValue)
             {
@@ -546,32 +557,6 @@ internal partial class SearchResponse
             return list;
         }
 
-        private static bool ComputeIsPlaylistContext(JsonElement content, bool isYtm, string? id, string? title)
-        {
-            if (!isYtm) return false;
-
-            var pageType = content.GetPropertyOrNull(InnerTubeTokens.NavigationEndpoint)
-                ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpoint)
-                ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpointContextSupportedConfigs)
-                ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpointContextMusicConfig)
-                ?.GetPropertyOrNull(InnerTubeTokens.PageType)?.GetStringOrNull();
-
-            return pageType == InnerTubeConstants.PageTypeAlbum || (id == null && title != null);
-        }
-
-        private static bool ComputeIsArtistContext(JsonElement content, bool isYtm)
-        {
-            if (!isYtm) return false;
-
-            var pageType = content.GetPropertyOrNull(InnerTubeTokens.NavigationEndpoint)
-                ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpoint)
-                ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpointContextSupportedConfigs)
-                ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpointContextMusicConfig)
-                ?.GetPropertyOrNull(InnerTubeTokens.PageType)?.GetStringOrNull();
-
-            return pageType == InnerTubeConstants.PageTypeArtist;
-        }
-
         /// <summary>
         /// Returns the runs array JsonElement instead of IEnumerable — allocation-free.
         /// </summary>
@@ -650,16 +635,25 @@ internal partial class SearchResponse
         public string? Title { get; init; }
         public IReadOnlyList<ThumbnailData> Thumbnails { get; init; } = [];
 
-        public ChannelData(JsonElement content, bool isYtm = false)
-        {
-            Id = content.GetPropertyOrNull(InnerTubeTokens.ChannelId)?.GetStringOrNull() ??
-                 (isYtm ? content.GetPropertyOrNull(InnerTubeTokens.NavigationEndpoint)
-                     ?.GetPropertyOrNull(InnerTubeTokens.BrowseEndpoint)
-                     ?.GetPropertyOrNull(InnerTubeTokens.BrowseId)?.GetStringOrNull() : null);
+        public bool IsMusicArtist { get; }
+        public string? Subtitle { get; }
 
-            Title = content.GetPropertyOrNull(InnerTubeTokens.Title)?.GetPropertyOrNull(InnerTubeTokens.SimpleText)?.GetStringOrNull()
-                ?? YoutubeParsingHelpers.ConcatTextRuns(content.GetPropertyOrNull(InnerTubeTokens.Title)?.GetPropertyOrNull(InnerTubeTokens.Runs))
-                ?? (isYtm ? VideoData.GetRunText(content, 0) : null);
+        public ChannelData(JsonElement content, JsonElement? artistEndpoint = null)
+        {
+            IsMusicArtist = artistEndpoint.HasValue;
+            if (artistEndpoint is { } endpoint)
+            {
+                Id = endpoint.GetPropertyOrNull(InnerTubeTokens.BrowseId)?.GetStringOrNull();
+                Title = VideoData.GetRunText(content, 0);
+                Subtitle = VideoData.GetRunText(content, 1);
+            }
+            else
+            {
+                Id = content.GetPropertyOrNull(InnerTubeTokens.ChannelId)?.GetStringOrNull();
+                var title = content.GetPropertyOrNull(InnerTubeTokens.Title);
+                Title = title?.GetPropertyOrNull(InnerTubeTokens.SimpleText)?.GetStringOrNull()
+                    ?? YoutubeParsingHelpers.ConcatTextRuns(title?.GetPropertyOrNull(InnerTubeTokens.Runs));
+            }
 
             Thumbnails = VideoData.ComputeThumbnails(content);
         }

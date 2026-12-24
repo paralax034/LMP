@@ -490,6 +490,26 @@
         <Setter Property="MinWidth" Value="180" />
     </Style>
 
+    <!-- Queue flyouts: one native surface, not nested presenter and input shells. -->
+    <Style Selector="FlyoutPresenter.queue-filter-popup">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="MinWidth" Value="0" />
+        <Setter Property="CornerRadius" Value="0" />
+    </Style>
+    <Style Selector="FlyoutPresenter.queue-filter-popup TextBox /template/ Border#PART_BorderElement, FlyoutPresenter.queue-filter-popup TextBox:pointerover /template/ Border#PART_BorderElement, FlyoutPresenter.queue-filter-popup TextBox:focus /template/ Border#PART_BorderElement">
+        <Setter Property="Background" Value="{DynamicResource BgPrimaryBrush}" />
+    </Style>
+    <Style Selector="FlyoutPresenter.queue-memory-popup">
+        <Setter Property="Background" Value="{DynamicResource BgPrimaryBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BgHighlightBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Padding" Value="4" />
+        <Setter Property="CornerRadius" Value="8" />
+        <Setter Property="MinWidth" Value="0" />
+    </Style>
+
     <Style Selector="MenuItem">
         <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
         <Setter Property="Background" Value="Transparent" />

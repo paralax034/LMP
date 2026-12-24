@@ -438,57 +438,30 @@ namespace Avalonia.Layout
         {
             if (oldIndex == newIndex || _realizedElements.Count == 0) return;
 
-            bool oldRealized = IsDataIndexRealized(oldIndex);
-            bool newRealized = IsDataIndexRealized(newIndex);
+            // A move doesn't change the number of slots. Keep both the cached window and
+            // its spatial bounds fixed: the next measure uses those bounds for anchoring.
+            int first = _firstRealizedDataIndex;
+            int last = first + _realizedElements.Count - 1;
+            int low = Math.Max(first, Math.Min(oldIndex, newIndex));
+            int high = Math.Min(last, Math.Max(oldIndex, newIndex));
+            if (low > high) return;
 
-            if (oldRealized && newRealized)
-            {
-                int oldRangeIndex = GetRealizedRangeIndexFromDataIndex(oldIndex);
-                int newRangeIndex = GetRealizedRangeIndexFromDataIndex(newIndex);
+            bool forward = oldIndex < newIndex;
+            int start = (forward ? low : high) - first;
+            int end = (forward ? high : low) - first;
+            int step = forward ? 1 : -1;
+            var outgoing = _realizedElements[start];
+            bool withinWindow = low == Math.Min(oldIndex, newIndex) && high == Math.Max(oldIndex, newIndex);
 
-                var element = _realizedElements[oldRangeIndex];
-                var bounds = _realizedElementLayoutBounds[oldRangeIndex];
+            // If either endpoint is outside, just one container leaves this window.
+            // A null slot is materialized lazily using the updated source at its index.
+            if (!withinWindow && outgoing != null)
+                _context!.RecycleElement(outgoing);
 
-                _realizedElements.RemoveAt(oldRangeIndex);
-                _realizedElementLayoutBounds.RemoveAt(oldRangeIndex);
+            for (int i = start; i != end; i += step)
+                _realizedElements[i] = _realizedElements[i + step];
 
-                _realizedElements.Insert(newRangeIndex, element);
-                _realizedElementLayoutBounds.Insert(newRangeIndex, bounds);
-            }
-            else if (oldRealized && !newRealized)
-            {
-                int oldRangeIndex = GetRealizedRangeIndexFromDataIndex(oldIndex);
-                var element = _realizedElements[oldRangeIndex];
-                if (element != null)
-                {
-                    _context!.RecycleElement(element);
-                }
-                _realizedElements.RemoveAt(oldRangeIndex);
-                _realizedElementLayoutBounds.RemoveAt(oldRangeIndex);
-
-                if (oldIndex < _firstRealizedDataIndex)
-                    _firstRealizedDataIndex--;
-            }
-            else if (!oldRealized && newRealized)
-            {
-                int newRangeIndex = GetRealizedRangeIndexFromDataIndex(newIndex);
-                _realizedElements.Insert(newRangeIndex, null);
-                _realizedElementLayoutBounds.Insert(newRangeIndex, new Rect(-1, -1, -1, -1));
-
-                if (oldIndex < _firstRealizedDataIndex)
-                    _firstRealizedDataIndex++;
-            }
-            else
-            {
-                if (oldIndex < _firstRealizedDataIndex && newIndex >= _firstRealizedDataIndex)
-                {
-                    _firstRealizedDataIndex--;
-                }
-                else if (oldIndex >= _firstRealizedDataIndex && newIndex < _firstRealizedDataIndex)
-                {
-                    _firstRealizedDataIndex++;
-                }
-            }
+            _realizedElements[end] = withinWindow ? outgoing : null;
         }
 
         private void OnItemsRemoved(int index, int count)

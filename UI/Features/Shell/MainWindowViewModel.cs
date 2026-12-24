@@ -21,6 +21,22 @@ namespace LMP.UI.Features.Shell;
 /// </summary>
 public partial class MainWindowViewModel : ViewModelBase
 {
+    private readonly PlaybackController _radioPlayer;
+    public bool RadioEnabled => _radioPlayer.Station != null;
+    public bool RadioBusy => _radioPlayer.Work is RadioWork.Starting or RadioWork.Refreshing or RadioWork.Editing or RadioWork.Adding;
+    public bool RadioIconVisible => RadioEnabled || RadioBusy;
+    private void OpenRadioQueue()
+    {
+        if (!_disposed && CanNavigate("Queue") && CurrentPageName != "Queue") Navigate("Queue");
+    }
+
+    private void UpdateRadioIcon()
+    {
+        OnPropertyChanged(nameof(RadioEnabled));
+        OnPropertyChanged(nameof(RadioBusy));
+        OnPropertyChanged(nameof(RadioIconVisible));
+    }
+
     private readonly IServiceProvider _services;
     private readonly LibraryService _library;
     private readonly Dictionary<string, ViewModelBase> _pageCache = new(StringComparer.Ordinal);
@@ -74,6 +90,10 @@ public partial class MainWindowViewModel : ViewModelBase
         Log.Info("MainWindowViewModel constructor started.");
 
         _services = services;
+        _radioPlayer = services.GetRequiredService<PlaybackController>();
+        _radioPlayer.RadioOpening += OpenRadioQueue;
+        _radioPlayer.RadioChanged += UpdateRadioIcon;
+        _radioPlayer.QueueChanged += UpdateRadioIcon;
         _library = library;
         PlayerBar = playerBar;
         NotificationButton = notificationButton;
@@ -338,7 +358,7 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private void OnObservedAmbientPagePropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(QueueViewModel.SourcePlaylistColor)
+        if (e.PropertyName is nameof(QueueViewModel.QueueBackdropColor)
             or nameof(PlaylistViewModel.AmbientColor)
             or nameof(QueueViewModel.TopGlowAttenuation)
             or nameof(PlaylistViewModel.TopGlowAttenuation))
@@ -357,7 +377,7 @@ public partial class MainWindowViewModel : ViewModelBase
             switch (CurrentPage)
             {
                 case QueueViewModel queue:
-                    color = queue.SourcePlaylistColor;
+                    color = queue.QueueBackdropColor;
                     topFactor = queue.TopGlowAttenuation;
                     break;
                 case PlaylistViewModel playlist:
@@ -574,6 +594,9 @@ public partial class MainWindowViewModel : ViewModelBase
         if (disposing && !_disposed)
         {
             _disposed = true;
+            _radioPlayer.RadioOpening -= OpenRadioQueue;
+            _radioPlayer.RadioChanged -= UpdateRadioIcon;
+            _radioPlayer.QueueChanged -= UpdateRadioIcon;
             _library.OnAccountHydrated -= HandleGlobalAccountHydrated;
             AmbientBackdrop.GlobalConfigChanged -= RefreshTitleBarAmbient;
             LocalizationService.Instance.LanguageChanged -= _languageChangedHandler;

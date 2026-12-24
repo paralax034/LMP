@@ -19,6 +19,9 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     private readonly TrackRegistry _registry;
     private readonly ITrackRepository _tracks;
     private readonly IPlaylistRepository _playlists;
+    internal delegate Task<Dictionary<string, HashSet<string>>> ReadMemberships(
+        IEnumerable<string> ids, string ownerId, CancellationToken ct);
+    private readonly ReadMemberships _readMemberships;
     private readonly ISettingsRepository _settings;
     private readonly ISqliteConnectionFactory _connectionFactory;
     private readonly CookieAuthService _auth;
@@ -27,12 +30,10 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     private readonly SemaphoreSlim _settingsLock = new(1, 1);
     private readonly Lock _settingsMutationLock = new();
 
-    // Serializes like operations: rapid clicks write the latest state to SQLite rather than task completion order
-    private readonly SemaphoreSlim _likeWriteGate = new(1, 1);
     private readonly SemaphoreSlim _eqPresetWriteGate = new(1, 1);
     private readonly Timer _saveDebounceTimer;
 
-    private string _lastHydratedOwnerId = string.Empty;
+    private TrackRegistry.OwnerScope? _lastHydratedOwnerScope;
     private CancellationTokenSource? _hydrationCts;
     private readonly Lock _hydrationLock = new();
     private int _disposed;
@@ -60,6 +61,7 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
         _registry = registry;
         _tracks = tracks;
         _playlists = playlists;
+        _readMemberships = playlists.GetPlaylistsForTracksAsync;
         _settings = settings;
         _connectionFactory = connectionFactory;
         _auth = auth;
@@ -70,28 +72,35 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
         _auth.OnAuthStateChanged += HandleAuthStateChanged;
     }
 
-    private void HandleAuthStateChanged() => _ = HandleAuthStateChangedAsync();
+    private void HandleAuthStateChanged()
+    {
+        var scope = _registry.CaptureOwnerScope();
+        _ = HandleAuthStateChangedAsync(scope);
+    }
 
-    private async Task HandleAuthStateChangedAsync()
+    private async Task HandleAuthStateChangedAsync(TrackRegistry.OwnerScope scope)
     {
         CancellationTokenSource cts;
+        CancellationToken ct;
         lock (_hydrationLock)
         {
+            if (!_registry.IsOwnerScopeCurrent(scope)) return;
+
             _hydrationCts?.Cancel();
             _hydrationCts?.Dispose();
             cts = _hydrationCts = new CancellationTokenSource();
+            ct = cts.Token;
         }
-
-        var ct = cts.Token;
 
         try
         {
             if (!await ct.DelayNoThrowAsync(HydrationDebounceMs, continueOnCapturedContext: false))
                 return;
 
-            var ownerId = CurrentOwnerId;
-            if (string.Equals(ownerId, _lastHydratedOwnerId, StringComparison.Ordinal))
+            if (!_registry.IsOwnerScopeCurrent(scope, ct) ||
+                ReferenceEquals(scope, Volatile.Read(ref _lastHydratedOwnerScope)))
                 return;
+            var ownerId = scope.OwnerId;
 
             Log.Info($"[LibraryService] Auth state stabilized. Hydrating for owner: {ownerId}");
 
@@ -100,12 +109,11 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
                 await _playlists.AdoptOrphanPlaylistsAsync(ownerId, ct).ConfigureAwait(false);
             }
 
-            _registry.Clear();
-            await _registry.HydrateAsync(ct).ConfigureAwait(false);
+            if (!await _registry.HydrateAsync(scope, ct).ConfigureAwait(false) ||
+                !_registry.IsOwnerScopeCurrent(scope, ct))
+                return;
 
-            if (ct.IsCancellationRequested) return;
-
-            _lastHydratedOwnerId = ownerId;
+            Volatile.Write(ref _lastHydratedOwnerScope, scope);
 
             OnAccountHydrated?.Invoke();
             OnDataChanged?.Invoke();
@@ -169,14 +177,15 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
                 Settings = migratedSettings;
         }
 
-        var initialOwnerId = CurrentOwnerId;
+        var initialScope = _registry.CaptureOwnerScope();
+        var initialOwnerId = initialScope.OwnerId;
         if (!string.IsNullOrEmpty(initialOwnerId) && initialOwnerId != "guest")
         {
             await _playlists.AdoptOrphanPlaylistsAsync(initialOwnerId, ct).ConfigureAwait(false);
         }
 
-        await _registry.HydrateAsync(ct).ConfigureAwait(false);
-        _lastHydratedOwnerId = initialOwnerId;
+        if (await _registry.HydrateAsync(initialScope, ct).ConfigureAwait(false))
+            Volatile.Write(ref _lastHydratedOwnerScope, initialScope);
 
         _registry.SubscribeToCacheEvents();
 
@@ -196,12 +205,19 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     /// </summary>
     /// <param name="track">The track instance.</param>
     /// <param name="ct">Cancellation token for the asynchronous operation.</param>
-    public async Task AddOrUpdateTrackAsync(TrackInfo track, CancellationToken ct = default)
+    public Task AddOrUpdateTrackAsync(TrackInfo track, CancellationToken ct = default) =>
+        AddOrUpdateTrackAsync(track, _registry.CaptureOwnerScope(), ct);
+
+    private async Task<TrackInfo?> AddOrUpdateTrackAsync(TrackInfo track, TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
-        track.InPlaylists = await _playlists.GetPlaylistsForTrackAsync(track.Id, CurrentOwnerId, ct).ConfigureAwait(false);
-        var canonical = _registry.RegisterOrUpdate(track);
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return null;
+        var memberships = await _playlists.GetPlaylistsForTrackAsync(track.Id, scope.OwnerId, ct).ConfigureAwait(false);
+        var canonical = _registry.TryPublishSnapshot(track, scope, ct, memberships, hasUserContext: false);
+        if (canonical == null) return null;
         await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return null;
         OnTrackUpdated?.Invoke(canonical);
+        return canonical;
     }
 
     /// <summary>
@@ -211,9 +227,12 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     {
         if (tracks.Count == 0) return;
 
-        var canonicalList = new List<TrackInfo>(tracks.Count);
-        await HydrateAndRegisterTracksAsync(tracks, ct, canonicalList).ConfigureAwait(false);
-        await _tracks.UpsertBatchAsync(canonicalList, ct).ConfigureAwait(false);
+        var scope = _registry.CaptureOwnerScope();
+        // Own the result buffer: replacing entries with canonical instances must not rewrite a caller's list.
+        var canonical = await PublishOwnerPageAsync(_registry, scope, new(new List<TrackInfo>(tracks)),
+            _readMemberships, ct, hasUserContext: false).ConfigureAwait(false);
+        if (canonical.Count != 0 && _registry.IsOwnerScopeCurrent(scope, ct))
+            await _tracks.UpsertBatchAsync(canonical, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -235,73 +254,79 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     /// <summary>
     /// Performs batch hydration of playlist relationships and registers tracks in the L1 registry.
     /// </summary>
-    private async Task HydrateAndRegisterTracksAsync(
-        IReadOnlyList<TrackInfo> tracks,
-        CancellationToken ct,
-        List<TrackInfo>? canonicalOut = null)
+    internal static async Task<List<TrackInfo>> PublishOwnerPageAsync(TrackRegistry registry,
+        TrackRegistry.OwnerScope scope, ValueTask<List<TrackInfo>> read, ReadMemberships readMemberships,
+        CancellationToken ct, bool hasUserContext = true)
     {
-        if (tracks.Count == 0) return;
+        var tracks = await read.ConfigureAwait(false);
+        if (tracks.Count == 0 || !registry.IsOwnerScopeCurrent(scope, ct)) return [];
+        var ids = new List<string>(tracks.Count);
+        for (int i = 0; i < tracks.Count; i++) ids.Add(tracks[i].Id);
 
-        var trackIds = new List<string>(tracks.Count);
-        for (int i = 0; i < tracks.Count; i++)
-            trackIds.Add(tracks[i].Id);
-
-        var playlistsMap = await _playlists.GetPlaylistsForTracksAsync(trackIds, CurrentOwnerId, ct).ConfigureAwait(false);
-
+        var memberships = await readMemberships(ids, scope.OwnerId, ct).ConfigureAwait(false);
+        if (!registry.IsOwnerScopeCurrent(scope, ct)) return [];
         for (int i = 0; i < tracks.Count; i++)
         {
-            var t = tracks[i];
-            t.InPlaylists = playlistsMap.TryGetValue(t.Id, out var pls) ? pls : [];
-            var canonical = _registry.RegisterOrUpdate(t);
-            canonicalOut?.Add(canonical);
+            var track = tracks[i];
+            var canonical = registry.TryPublishSnapshot(track, scope, ct,
+                memberships.TryGetValue(track.Id, out var set) ? set : [], hasUserContext);
+            if (canonical == null) return [];
+            tracks[i] = canonical;
         }
+        return registry.IsOwnerScopeCurrent(scope, ct) ? tracks : [];
     }
+
+    private Task<List<TrackInfo>> ReadOwnerPageAsync(TrackRegistry.OwnerScope scope,
+        Task<List<TrackInfo>> read, CancellationToken ct) =>
+        PublishOwnerPageAsync(_registry, scope, new(read), _readMemberships, ct);
 
     /// <summary>
     /// Performs full-text search for tracks in the database by title or artist.
     /// </summary>
-    public async Task<List<TrackInfo>> SearchTracksAsync(
+    public Task<List<TrackInfo>> SearchTracksAsync(
         string query, int limit = 50, int offset = 0, CancellationToken ct = default)
     {
-        var tracks = await _tracks.SearchAsync(query, CurrentOwnerId, limit, offset, ct).ConfigureAwait(false);
-        if (tracks.Count == 0) return tracks;
-
-        await HydrateAndRegisterTracksAsync(tracks, ct).ConfigureAwait(false);
-        return tracks;
+        var scope = _registry.CaptureOwnerScope();
+        return ReadOwnerPageAsync(scope, _tracks.SearchAsync(query, scope.OwnerId, limit, offset, ct), ct);
     }
 
     /// <summary>
     /// Returns the total duration of all unique tracks in the user's library.
     /// </summary>
-    public async Task<long> GetTotalLibraryDurationAsync(CancellationToken ct = default) =>
-        await _playlists.GetTotalLibraryDurationAsync(CurrentOwnerId, ct).ConfigureAwait(false);
+    public async Task<long> GetTotalLibraryDurationAsync(CancellationToken ct = default)
+    {
+        var scope = _registry.CaptureOwnerScope();
+        var duration = await _playlists.GetTotalLibraryDurationAsync(scope.OwnerId, ct).ConfigureAwait(false);
+        return _registry.IsOwnerScopeCurrent(scope, ct) ? duration : 0;
+    }
 
     /// <summary>
     /// Retrieves a paginated list of all tracks from the database.
     /// </summary>
-    public async Task<List<TrackInfo>> GetAllTracksAsync(int limit = 10000, int offset = 0, CancellationToken ct = default)
+    public Task<List<TrackInfo>> GetAllTracksAsync(int limit = 10000, int offset = 0, CancellationToken ct = default)
     {
-        var tracks = await _tracks.GetAllAsync(CurrentOwnerId, limit, offset, ct).ConfigureAwait(false);
-        await HydrateAndRegisterTracksAsync(tracks, ct).ConfigureAwait(false);
-        return tracks;
+        var scope = _registry.CaptureOwnerScope();
+        return ReadOwnerPageAsync(scope, _tracks.GetAllAsync(scope.OwnerId, limit, offset, ct), ct);
     }
 
     /// <summary>
     /// Returns local files, downloads and complete, usable audio-cache entries.
     /// </summary>
-    public async Task<List<TrackInfo>> GetLocalTracksAsync(string? query = null, int limit = 1000, int offset = 0, CancellationToken ct = default)
+    public Task<List<TrackInfo>> GetLocalTracksAsync(string? query = null, int limit = 1000, int offset = 0, CancellationToken ct = default)
     {
-        var tracks = await FindLocalTracksAsync(query, limit, offset, ct).ConfigureAwait(false);
-        await HydrateAndRegisterTracksAsync(tracks, ct).ConfigureAwait(false);
-        return tracks;
+        var scope = _registry.CaptureOwnerScope();
+        return ReadOwnerPageAsync(scope, FindLocalTracksAsync(scope.OwnerId, query, limit, offset, ct), ct);
     }
 
-    public async Task<bool> HasLocalTracksAsync(CancellationToken ct = default) =>
-        (await FindLocalTracksAsync(null, 1, 0, ct).ConfigureAwait(false)).Count != 0;
-
-    private Task<List<TrackInfo>> FindLocalTracksAsync(string? query, int limit, int offset, CancellationToken ct)
+    public async Task<bool> HasLocalTracksAsync(CancellationToken ct = default)
     {
-        string ownerId = CurrentOwnerId;
+        var scope = _registry.CaptureOwnerScope();
+        var tracks = await FindLocalTracksAsync(scope.OwnerId, null, 1, 0, ct).ConfigureAwait(false);
+        return tracks.Count != 0 && _registry.IsOwnerScopeCurrent(scope, ct);
+    }
+
+    private Task<List<TrackInfo>> FindLocalTracksAsync(string ownerId, string? query, int limit, int offset, CancellationToken ct)
+    {
         bool rememberFormat = Settings.RememberTrackFormat;
         // SQLite async reads and cache integrity checks may execute synchronously. Keep both off the UI thread.
         return Task.Run(() => FindLocalTracksAsync(_tracks, AudioSourceFactory.GlobalCache, ownerId, rememberFormat,
@@ -385,7 +410,9 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
         string? presetId,
         CancellationToken ct = default)
     {
-        var canonical = _registry.RegisterOrUpdate(track, hasUserContext: true);
+        var scope = _registry.CaptureOwnerScope();
+        var canonical = _registry.TryPublish(track, scope, ct, hasUserContext: false);
+        if (canonical == null) return;
         canonical.EqualizerPresetId = string.IsNullOrWhiteSpace(presetId) ? null : presetId;
 
         await _eqPresetWriteGate.WaitAsync(ct).ConfigureAwait(false);
@@ -400,7 +427,7 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
             _eqPresetWriteGate.Release();
         }
 
-        OnTrackUpdated?.Invoke(canonical);
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnTrackUpdated?.Invoke(canonical);
     }
 
     #endregion
@@ -414,42 +441,53 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     /// <param name="track">The track instance.</param>
     /// <param name="isLiked">The target liked state.</param>
     /// <param name="ct">Cancellation token for the asynchronous operation.</param>
-    public async Task SetLikeStateAsync(TrackInfo track, bool isLiked, CancellationToken ct = default)
+    public Task SetLikeStateAsync(TrackInfo track, bool isLiked, CancellationToken ct = default) =>
+        SetLikeStateAsync(track, isLiked, _registry.CaptureOwnerScope(), ct);
+
+    internal async Task<bool> SetLikeStateAsync(TrackInfo track, bool isLiked,
+        TrackRegistry.OwnerScope scope, CancellationToken ct, Func<TrackInfo, bool, Action?>? onAccepted = null)
     {
-        string ownerId = CurrentOwnerId;
-        var canonical = _registry.RegisterOrUpdate(track, hasUserContext: true);
-
-        // Optimistic L1 state is set before waiting for the gate: UI reflects the click instantly
-        canonical.SetLikedState(isLiked);
-
-        await _likeWriteGate.WaitAsync(ct).ConfigureAwait(false);
+        // Admission and durable local writes are serialized with inbound cloud snapshots.
+        // Cancellation before admission changes nothing; after admission the original owner commit finishes.
+        await _registry.LikeWriteGate.WaitAsync(ct).ConfigureAwait(false);
+        TrackInfo? canonical;
         try
         {
-            // Last-Write-Wins: write the actual current value, which may have been changed by a later click
-            bool latestLiked = canonical.IsLiked;
+            canonical = _registry.TrySetLikeState(track, scope, isLiked, ct, onAccepted, out var afterAdmission, out bool writeRequired);
+            if (canonical == null) return false;
+            afterAdmission?.Invoke();
+            if (!writeRequired) return true;
 
-            await _tracks.UpsertAsync(canonical, ct).ConfigureAwait(false);
-            await _tracks.SetLikedAsync(canonical.Id, ownerId, latestLiked, ct: ct).ConfigureAwait(false);
+            await PersistAcceptedLikeAsync(_tracks, canonical, scope, isLiked).ConfigureAwait(false);
+            if (!_registry.IsOwnerScopeCurrent(scope, ct)) return true;
 
-
-            var updatedPlaylists = await _playlists.GetPlaylistsForTrackAsync(canonical.Id, ownerId, ct)
+            var updatedPlaylists = await _playlists.GetPlaylistsForTrackAsync(canonical.Id, scope.OwnerId, ct)
                 .ConfigureAwait(false);
             if (canonical.IsLiked)
                 updatedPlaylists.Add(LikedPlaylistId);
             else
                 updatedPlaylists.Remove(LikedPlaylistId);
-            canonical.ReplacePlaylistMemberships(updatedPlaylists);
+            if (!_registry.TryUpdateMemberships(canonical, scope, updatedPlaylists, ct)) return true;
         }
         finally
         {
-            _likeWriteGate.Release();
+            _registry.LikeWriteGate.Release();
         }
 
-        _registry.UpdatePinStatus(canonical);
-
+        if (!_registry.IsOwnerScopeCurrent(scope, ct)) return true;
         OnDataChanged?.Invoke();
-        OnTrackUpdated?.Invoke(canonical);
-        OnLikeStateChanged?.Invoke(canonical.Id, canonical.IsLiked);
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnTrackUpdated?.Invoke(canonical);
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnLikeStateChanged?.Invoke(canonical.Id, canonical.IsLiked);
+        return true;
+    }
+
+    // Once admitted, the local commit belongs to the original owner. Caller cancellation still
+    // stops further gestures and UI publication, but cannot undo this accepted decision.
+    internal static async Task PersistAcceptedLikeAsync(ITrackRepository tracks, TrackInfo canonical,
+        TrackRegistry.OwnerScope scope, bool liked)
+    {
+        await tracks.UpsertAsync(canonical).ConfigureAwait(false);
+        await tracks.SetLikedAsync(canonical.Id, scope.OwnerId, liked).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -459,11 +497,10 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     /// <param name="offset">Selection offset.</param>
     /// <param name="ct">Cancellation token for the asynchronous operation.</param>
     /// <returns>List of track models.</returns>
-    public async Task<List<TrackInfo>> GetLikedTracksAsync(int limit = 100, int offset = 0, CancellationToken ct = default)
+    public Task<List<TrackInfo>> GetLikedTracksAsync(int limit = 100, int offset = 0, CancellationToken ct = default)
     {
-        var tracks = await _tracks.GetLikedAsync(CurrentOwnerId, limit, offset, ct).ConfigureAwait(false);
-        await HydrateAndRegisterTracksAsync(tracks, ct).ConfigureAwait(false);
-        return tracks;
+        var scope = _registry.CaptureOwnerScope();
+        return ReadOwnerPageAsync(scope, _tracks.GetLikedAsync(scope.OwnerId, limit, offset, ct), ct);
     }
 
     /// <summary>
@@ -479,21 +516,23 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
 
     public async Task AddToRecentlyPlayedAsync(TrackInfo track, CancellationToken ct = default)
     {
-        await AddOrUpdateTrackAsync(track, ct).ConfigureAwait(false);
-        await _tracks.AddToHistoryAsync(track.Id, CurrentOwnerId, ct).ConfigureAwait(false);
+        var scope = _registry.CaptureOwnerScope();
+        var canonical = await AddOrUpdateTrackAsync(track, scope, ct).ConfigureAwait(false);
+        if (canonical != null && _registry.IsOwnerScopeCurrent(scope, ct))
+            await _tracks.AddToHistoryAsync(canonical.Id, scope.OwnerId, ct).ConfigureAwait(false);
     }
 
-    public async Task<List<TrackInfo>> GetRecentlyPlayedAsync(int count = 20, CancellationToken ct = default)
+    public Task<List<TrackInfo>> GetRecentlyPlayedAsync(int count = 20, CancellationToken ct = default)
     {
-        var tracks = await _tracks.GetRecentlyPlayedAsync(CurrentOwnerId, count, ct).ConfigureAwait(false);
-        await HydrateAndRegisterTracksAsync(tracks, ct).ConfigureAwait(false);
-        return tracks;
+        var scope = _registry.CaptureOwnerScope();
+        return ReadOwnerPageAsync(scope, _tracks.GetRecentlyPlayedAsync(scope.OwnerId, count, ct), ct);
     }
 
     public async Task ClearHistoryAsync(CancellationToken ct = default)
     {
-        await _tracks.ClearHistoryAsync(CurrentOwnerId, ct).ConfigureAwait(false);
-        OnDataChanged?.Invoke();
+        var scope = _registry.CaptureOwnerScope();
+        await _tracks.ClearHistoryAsync(scope.OwnerId, ct).ConfigureAwait(false);
+        if (_registry.IsOwnerScopeCurrent(scope, ct)) OnDataChanged?.Invoke();
     }
 
     #endregion
@@ -620,8 +659,10 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
 
     public async Task<List<string>> GetSearchHistoryAsync(CancellationToken ct = default)
     {
-        var key = $"SearchHistory_{CurrentOwnerId}";
-        return await _settings.GetOrDefaultAsync<List<string>>(key, [], ct).ConfigureAwait(false);
+        var scope = _registry.CaptureOwnerScope();
+        var key = $"SearchHistory_{scope.OwnerId}";
+        var history = await _settings.GetOrDefaultAsync<List<string>>(key, [], ct).ConfigureAwait(false);
+        return _registry.IsOwnerScopeCurrent(scope, ct) ? history : [];
     }
 
     public async Task SaveSearchHistoryAsync(List<string> history, CancellationToken ct = default)
@@ -684,7 +725,6 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
         TeardownShared();
         _saveDebounceTimer.Dispose();
         _settingsLock.Dispose();
-        _likeWriteGate.Dispose();
         _eqPresetWriteGate.Dispose();
     }
 
@@ -698,7 +738,6 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
         TeardownShared();
         await _saveDebounceTimer.DisposeAsync().ConfigureAwait(false);
         _settingsLock.Dispose();
-        _likeWriteGate.Dispose();
         _eqPresetWriteGate.Dispose();
     }
 

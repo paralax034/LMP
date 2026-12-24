@@ -31,6 +31,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     private CancellationTokenSource? _playlistLoadCts;
     private string _currentPlaylistId = "";
     private Core.Models.Playlist? _currentPlaylist;
+    private TrackRegistry.OwnerScope? _loadedOwnerScope;
 
     private DateTime _lastLocalMutationTime = DateTime.MinValue;
     private const int LocalMutationDebounceMs = 1500;
@@ -66,6 +67,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         ShufflePlayCommand.NotifyCanExecuteChanged();
         DownloadAllCommand.NotifyCanExecuteChanged();
         AddToQueueCommand.NotifyCanExecuteChanged();
+        PlaylistRadioCommand.NotifyCanExecuteChanged();
     }
 
     #endregion
@@ -157,6 +159,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     public IAsyncRelayCommand ShufflePlayCommand { get; }
     public IAsyncRelayCommand DownloadAllCommand { get; }
     public IAsyncRelayCommand RefreshPlaylistCommand { get; }
+    public IAsyncRelayCommand PlaylistRadioCommand { get; }
     public IRelayCommand AddToQueueCommand { get; }
     public IAsyncRelayCommand EditPlaylistCommand { get; }
     public IRelayCommand OpenAuthorCommand { get; }
@@ -190,7 +193,6 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         _discordRpc = discordRpc;
 
         _items.RemoveFromPlaylistAction = HandleRemoveFromPlaylistAction;
-        _items.StartRadioAction = t => Log.Info($"[Playlist] Start radio requested for {t.Title}");
 
         _languageChangedHandler = (_, _) => OnPropertyChanged(nameof(FormattedTrackCount));
         LocalizationService.Instance.LanguageChanged += _languageChangedHandler;
@@ -207,6 +209,11 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
         ShufflePlayCommand = new AsyncRelayCommand(ShufflePlayAsync, () => TrackCount > 0);
         DownloadAllCommand = new AsyncRelayCommand(DownloadAllAsync, () => TrackCount > 0);
+        PlaylistRadioCommand = new AsyncRelayCommand(StartPlaylistRadioAsync, () => TrackCount > 0);
+        _items.StartRadioAction = tracks =>
+        {
+            if (HasCurrentPlaylistScope()) _ = RequestRadioAsync(tracks);
+        };
         AddToQueueCommand = new RelayCommand(EnqueueUniquePlaylistTracks, () => TrackCount > 0);
 
         EditPlaylistCommand = new AsyncRelayCommand(EditPlaylistAsync, () => CanEdit);
@@ -313,6 +320,15 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         OnPropertyChanged(nameof(FormattedTrackCount));
     }
 
+    protected override void OnAccountChanged()
+    {
+        _loadedOwnerScope = null;
+        _playlistLoadCts?.Cancel();
+        _currentPlaylist = null;
+        TrackCount = 0;
+        base.OnAccountChanged();
+    }
+
     #endregion
 
     #region TrackListBaseViewModel Implementation
@@ -321,13 +337,15 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     protected override async Task SaveMoveAsync(int fromVisualIndex, int toVisualIndex, CancellationToken ct)
     {
+        if (!HasCurrentPlaylistScope() || _loadedOwnerScope is not { } scope) return;
         _lastLocalMutationTime = DateTime.Now;
-        await _playlistService.MovePlaylistTrackAsync(_currentPlaylistId, fromVisualIndex, toVisualIndex, ct);
+        await _playlistService.MovePlaylistTrackAsync(_currentPlaylistId, fromVisualIndex, toVisualIndex, scope, ct);
     }
 
     private async void HandleRemoveFromPlaylistAction(IReadOnlyList<TrackInfo> targets)
     {
-        if (_disposed || !CanEdit || targets.Count == 0) return;
+        if (!HasCurrentPlaylistScope() || !CanEdit || targets.Count == 0 || _loadedOwnerScope is not { } scope) return;
+        string playlistId = _currentPlaylistId;
 
         _lastLocalMutationTime = DateTime.Now;
 
@@ -349,7 +367,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
         try
         {
-            await _playlistService.RemoveTracksFromPlaylistAsync(_currentPlaylistId, targets);
+            await _playlistService.RemoveTracksFromPlaylistAsync(playlistId, targets, scope, CancellationToken.None);
         }
         catch (Exception ex)
         {
@@ -373,6 +391,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     private async Task LoadPlaylistAsync(string playlistId, bool showLoader, CancellationToken ct)
     {
         if (_disposed) return;
+        var scope = _playlistService.CaptureOwnerScope();
 
         var loadCts = ReplacePlaylistLoadCts();
         using var externalReg = ct.CanBeCanceled
@@ -384,6 +403,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         if (isDifferentPlaylist)
         {
             _currentPlaylist = null;
+            _loadedOwnerScope = null;
             ClearFilterSilent();
             IsLikedPlaylist = string.Equals(playlistId, LibraryService.LikedPlaylistId, StringComparison.Ordinal);
             AmbientColor = ResolvePlaylistAccentColor(IsLikedPlaylist, colorHex: null);
@@ -403,14 +423,12 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
             var payload = await Task.Run(async () =>
             {
-                var playlist = await _playlistService.GetPlaylistAsync(playlistId, loadCt).ConfigureAwait(false);
-                if (playlist is null) return null;
-
-                loadCt.ThrowIfCancellationRequested();
-                var trackIds = await _playlistService.GetPlaylistTrackIdsAsync(playlistId, loadCt).ConfigureAwait(false);
-
-                loadCt.ThrowIfCancellationRequested();
-                var tracks = await _playlistService.GetPlaylistTracksAsync(playlistId, loadCt).ConfigureAwait(false);
+                var playlist = await _playlistService.GetPlaylistAsync(playlistId, scope, loadCt).ConfigureAwait(false);
+                if (playlist is null || !_playlistService.IsOwnerScopeCurrent(scope, loadCt)) return null;
+                var trackIds = await _playlistService.GetPlaylistTrackIdsAsync(playlistId, scope, loadCt).ConfigureAwait(false);
+                if (!_playlistService.IsOwnerScopeCurrent(scope, loadCt)) return null;
+                var tracks = await _playlistService.GetPlaylistTracksAsync(playlistId, scope, loadCt).ConfigureAwait(false);
+                if (!_playlistService.IsOwnerScopeCurrent(scope, loadCt)) return null;
 
                 var totalDuration = TimeSpan.Zero;
                 for (int i = 0; i < tracks.Count; i++)
@@ -422,21 +440,21 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                 return new PlaylistLoadPayload(playlist, trackIds, totalDuration, tracks);
             }, loadCt).ConfigureAwait(false);
 
-            if (payload is null || loadCt.IsCancellationRequested) return;
-
-            loadCt.ThrowIfCancellationRequested();
+            if (payload is null || !_playlistService.IsOwnerScopeCurrent(scope, loadCt)) return;
 
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (loadCt.IsCancellationRequested) return;
+                if (_disposed || !ReferenceEquals(_playlistLoadCts, loadCts) ||
+                    !_playlistService.IsOwnerScopeCurrent(scope, loadCt)) return;
 
+                _loadedOwnerScope = scope;
                 ApplyLoadedPayload(payload);
                 SetTracks(payload.Tracks, payload.TrackIds);
 
                 if (isDifferentPlaylist)
                     ScrollToTopRequested?.Invoke();
 
-                _ = LoadAmbientColorAsync(payload.Playlist, payload.Playlist.ThumbnailUrl, IsLikedPlaylist, loadCt);
+                _ = LoadAmbientColorAsync(payload.Playlist, payload.Playlist.ThumbnailUrl, IsLikedPlaylist, scope, loadCt);
                 _ = HydrateCacheStatusAsync(loadCt);
 
                 UpdatePlaybackState();
@@ -504,6 +522,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         Core.Models.Playlist targetPlaylist,
         string? thumbnailUrl,
         bool isLiked,
+        TrackRegistry.OwnerScope scope,
         CancellationToken ct)
     {
         try
@@ -513,34 +532,35 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                 await SetAmbientColorAsync(
                     ResolvePlaylistAccentColor(isLikedPlaylist: true, colorHex: null),
                     targetPlaylist.Id,
+                    scope,
                     ct);
                 return;
             }
 
             if (ResolvePlaylistAccentColor(isLikedPlaylist: false, targetPlaylist.EffectiveColor) is { } cachedColor)
             {
-                await SetAmbientColorAsync(cachedColor, targetPlaylist.Id, ct);
+                await SetAmbientColorAsync(cachedColor, targetPlaylist.Id, scope, ct);
                 return;
             }
 
             if (string.IsNullOrEmpty(thumbnailUrl) || !PlaylistEditorViewModel.IsValidUri(thumbnailUrl))
             {
-                await SetAmbientColorAsync(null, targetPlaylist.Id, ct);
+                await SetAmbientColorAsync(null, targetPlaylist.Id, scope, ct);
                 return;
             }
 
             var dominantColor = await _dominantColor.GetDominantColorAsync(thumbnailUrl);
-            if (ct.IsCancellationRequested || _disposed)
+            if (_disposed || !_playlistService.IsOwnerScopeCurrent(scope, ct))
                 return;
 
             if (dominantColor is not null)
             {
-                _ = SaveComputedColorAsync(targetPlaylist, dominantColor.Value);
-                await SetAmbientColorAsync(dominantColor.Value, targetPlaylist.Id, ct);
+                _ = SaveComputedColorAsync(targetPlaylist, dominantColor.Value, scope, ct);
+                await SetAmbientColorAsync(dominantColor.Value, targetPlaylist.Id, scope, ct);
             }
             else
             {
-                await SetAmbientColorAsync(null, targetPlaylist.Id, ct);
+                await SetAmbientColorAsync(null, targetPlaylist.Id, scope, ct);
             }
         }
         catch (OperationCanceledException) { }
@@ -548,12 +568,14 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         {
             Log.Warn($"[Playlist] Ambient color error: {ex.Message}");
             if (!ct.IsCancellationRequested && !_disposed)
-                await SetAmbientColorAsync(null, targetPlaylist.Id, ct);
+                await SetAmbientColorAsync(null, targetPlaylist.Id, scope, ct);
         }
     }
 
-    private async Task SaveComputedColorAsync(Core.Models.Playlist targetPlaylist, Color color)
+    private async Task SaveComputedColorAsync(Core.Models.Playlist targetPlaylist, Color color,
+        TrackRegistry.OwnerScope scope, CancellationToken ct)
     {
+        if (!_playlistService.IsOwnerScopeCurrent(scope, ct)) return;
         var colorHex = $"#{color.R:X2}{color.G:X2}{color.B:X2}";
         if (string.Equals(targetPlaylist.ComputedColor, colorHex, StringComparison.OrdinalIgnoreCase))
             return;
@@ -561,7 +583,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         try
         {
             targetPlaylist.ComputedColor = colorHex;
-            await _playlistService.UpdateComputedColorAsync(targetPlaylist.Id, colorHex);
+            await _playlistService.UpdateComputedColorAsync(targetPlaylist.Id, colorHex, scope, ct);
         }
         catch (Exception ex)
         {
@@ -569,20 +591,32 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         }
     }
 
-    private async Task SetAmbientColorAsync(Color? color, string targetPlaylistId, CancellationToken ct) =>
+    private async Task SetAmbientColorAsync(Color? color, string targetPlaylistId, TrackRegistry.OwnerScope scope,
+        CancellationToken ct) =>
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
-            if (!_disposed && !ct.IsCancellationRequested && string.Equals(_currentPlaylistId, targetPlaylistId, StringComparison.Ordinal))
+            if (!_disposed && _playlistService.IsOwnerScopeCurrent(scope, ct) &&
+                string.Equals(_currentPlaylistId, targetPlaylistId, StringComparison.Ordinal))
                 AmbientColor = color;
         });
 
     #region Playback
 
-    private List<TrackInfo> GetPlaylistTracksSnapshot() => GetItemsSnapshot();
+    private bool HasCurrentPlaylistScope() => !_disposed && _loadedOwnerScope is { } scope &&
+        _playlistService.IsOwnerScopeCurrent(scope) && _currentPlaylist?.Id == _currentPlaylistId;
+
+    private List<TrackInfo> GetPlaylistTracksSnapshot() => HasCurrentPlaylistScope() ? GetItemsSnapshot() : [];
+
+    private Task StartPlaylistRadioAsync()
+    {
+        var tracks = GetPlaylistTracksSnapshot();
+        return tracks.Count == 0 ? Task.CompletedTask :
+            PlayerControl.StartRadioAsync(tracks, PlaylistName, true, _currentPlaylistId);
+    }
 
     private async Task PlayAllAsync()
     {
-        if (TrackCount == 0) return;
+        if (TrackCount == 0 || !HasCurrentPlaylistScope()) return;
 
         if (IsQueuePure)
         {
@@ -628,6 +662,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     private async Task PlayFromPlaylistAsync(TrackInfo track)
     {
+        if (!HasCurrentPlaylistScope()) return;
         IsShuffleActive = false;
         var (tracks, preservePrefixCount) = BuildPlaybackQueueForClick(track);
 
@@ -642,6 +677,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     private async Task DownloadAllAsync()
     {
+        if (!HasCurrentPlaylistScope()) return;
         IsDownloadingActive = true;
         var allTracks = GetPlaylistTracksSnapshot();
 
@@ -684,38 +720,67 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     #region Sync & Edit
 
+    private bool IsCurrentPlaylistOperation(string playlistId, TrackRegistry.OwnerScope scope,
+        CancellationTokenSource? loadGeneration) =>
+        !_disposed && _playlistService.IsOwnerScopeCurrent(scope) &&
+        MatchesPlaylistOperation(playlistId, scope, loadGeneration, _currentPlaylistId, _loadedOwnerScope, _playlistLoadCts);
+
+    internal static bool MatchesPlaylistOperation(string playlistId, TrackRegistry.OwnerScope scope,
+        CancellationTokenSource? loadGeneration, string currentPlaylistId, TrackRegistry.OwnerScope? currentScope,
+        CancellationTokenSource? currentLoadGeneration) =>
+        ReferenceEquals(scope, currentScope) && ReferenceEquals(loadGeneration, currentLoadGeneration) &&
+        currentPlaylistId == playlistId;
+
     private async Task RefreshPlaylistAsync()
     {
-        if (!CanRefreshFromCloud) return;
+        if (!CanRefreshFromCloud || !HasCurrentPlaylistScope() || _loadedOwnerScope is not { } scope) return;
         if (Interlocked.Exchange(ref _syncInProgressGate, 1) != 0)
             return;
+
+        string playlistId = _currentPlaylistId;
+        string playlistName = PlaylistName;
+        bool isLikedPlaylist = IsLikedPlaylist;
+        var generation = _playlistLoadCts;
+        bool StillCurrent() => IsCurrentPlaylistOperation(playlistId, scope, generation);
+
+        async Task<bool> ReloadCurrentAsync(bool showLoader = true)
+        {
+            if (!StillCurrent()) return false;
+            var load = LoadPlaylistAsync(playlistId, showLoader, CancellationToken.None);
+            generation = _playlistLoadCts;
+            await load;
+            return StillCurrent();
+        }
 
         IsSyncing = true;
 
         try
         {
+            if (!StillCurrent()) return;
             var notifications = AppEntry.Services.GetRequiredService<NotificationService>();
 
-            if (IsLikedPlaylist)
+            if (isLikedPlaylist)
             {
                 await _playlistService.SyncLikedTracksAsync();
-                await LoadPlaylistAsync(_currentPlaylistId);
+                if (!await ReloadCurrentAsync()) return;
 
                 await notifications.ShowToastAsync(
                     titleKey: "Playlist_SyncComplete_Toast_Title",
                     messageKey: "Sync_Success_Msg_LikedOnly",
                     severity: NotificationSeverity.Success);
-                NotificationService.PlaySuccessSound();
+                if (StillCurrent()) NotificationService.PlaySuccessSound();
             }
             else
             {
-                var preview = await _playlistService.BuildPreviewAsync(_currentPlaylistId);
+                var preview = await _playlistService.BuildPreviewAsync(playlistId, scope, CancellationToken.None);
+                if (!StillCurrent()) return;
                 if (preview == null)
                 {
-                    var current = await _playlistService.GetPlaylistAsync(_currentPlaylistId);
+                    var current = await _playlistService.GetPlaylistAsync(playlistId, scope, CancellationToken.None);
+                    if (!StillCurrent()) return;
                     if (current is { SyncMode: PlaylistSyncMode.LocalOnly })
                     {
-                        await LoadPlaylistAsync(_currentPlaylistId);
+                        await ReloadCurrentAsync();
                         return;
                     }
 
@@ -726,14 +791,15 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                     return;
                 }
 
-                var updatedPlaylist = await _playlistService.GetPlaylistAsync(_currentPlaylistId);
-                if (updatedPlaylist != null)
-                    _currentPlaylist = updatedPlaylist;
+                var updatedPlaylist = await _playlistService.GetPlaylistAsync(playlistId, scope, CancellationToken.None);
+                if (!StillCurrent() || updatedPlaylist == null || string.IsNullOrEmpty(preview.YoutubePlaylistId) ||
+                    !string.Equals(updatedPlaylist.YoutubeId, preview.YoutubePlaylistId, StringComparison.Ordinal)) return;
+                _currentPlaylist = updatedPlaylist;
 
                 if (!preview.HasAnyDifference)
                 {
-                    Log.Info($"[Playlist] Sync check for '{PlaylistName}' ({_currentPlaylistId}): no differences found.");
-                    await LoadPlaylistAsync(_currentPlaylistId, showLoader: false, CancellationToken.None);
+                    Log.Info($"[Playlist] Sync check for '{playlistName}' ({playlistId}): no differences found.");
+                    if (!await ReloadCurrentAsync(showLoader: false)) return;
                     await notifications.ShowToastAsync(
                         titleKey: "Playlist_SyncWithCloud",
                         messageKey: "Playlist_SyncNoChanges",
@@ -742,9 +808,9 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                 }
 
                 PlaylistSyncOptions? options;
-                if (_currentPlaylist is { CanSyncToCloud: false } or { IsReadOnly: true })
+                if (updatedPlaylist is { CanSyncToCloud: false } or { IsReadOnly: true })
                 {
-                    Log.Info($"[Playlist] Playlist '{PlaylistName}' is read-only/foreign (Ownership={_currentPlaylist.Ownership}). " +
+                    Log.Info($"[Playlist] Playlist '{playlistName}' is read-only/foreign (Ownership={updatedPlaylist.Ownership}). " +
                              "Skipping sync dialog and pulling cloud state directly (ReplaceLocal).");
                     options = new PlaylistSyncOptions
                     {
@@ -758,21 +824,24 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                 else
                 {
                     options = await _dialog.ShowPlaylistSyncDialogAsync(preview);
+                    if (!StillCurrent()) return;
                     if (options == null)
                     {
-                        Log.Info($"[Playlist] Sync dialog cancelled by user for '{PlaylistName}'.");
-                        await LoadPlaylistAsync(_currentPlaylistId, showLoader: false, CancellationToken.None);
+                        Log.Info($"[Playlist] Sync dialog cancelled by user for '{playlistName}'.");
+                        await ReloadCurrentAsync(showLoader: false);
                         return;
                     }
                 }
 
+                if (!StillCurrent()) return;
                 _lastLocalMutationTime = DateTime.Now;
-                var result = await _playlistService.ApplySyncAsync(_currentPlaylistId, preview, options);
+                var result = await _playlistService.ApplySyncAsync(playlistId, preview, options, scope, CancellationToken.None);
+                if (!StillCurrent()) return;
 
                 if (result.Success)
                 {
                     _lastLocalMutationTime = DateTime.Now;
-                    await LoadPlaylistAsync(_currentPlaylistId);
+                    if (!await ReloadCurrentAsync()) return;
 
                     if (result.TracksAddedLocally > 0 || result.TracksAddedToCloud > 0 ||
                         result.TracksRemovedLocally > 0 || result.TracksRemovedFromCloud > 0 ||
@@ -787,7 +856,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                                 result.TracksRemovedLocally, result.TracksRemovedFromCloud
                             ],
                             severity: NotificationSeverity.Success);
-                        NotificationService.PlaySuccessSound();
+                        if (StillCurrent()) NotificationService.PlaySuccessSound();
                     }
                 }
                 else
@@ -801,7 +870,8 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         catch (Exception ex)
         {
             Log.Error($"[Playlist] Sync error: {ex.Message}");
-            await _dialog.ShowInfoAsync(SL["Dialog_Error_Title"], ex.Message);
+            if (StillCurrent())
+                await _dialog.ShowInfoAsync(SL["Dialog_Error_Title"], ex.Message);
         }
         finally
         {
@@ -812,16 +882,20 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     private async Task EditPlaylistAsync()
     {
+        if (!HasCurrentPlaylistScope() || _loadedOwnerScope is not { } scope) return;
+        string playlistId = _currentPlaylistId;
+        var generation = _playlistLoadCts;
         _lastLocalMutationTime = DateTime.Now;
         var result = await _editService.EditPlaylistAsync(
-            _currentPlaylistId,
+            playlistId,
             _mainWindow.LockNavigation,
-            _mainWindow.UnlockNavigation);
+            _mainWindow.UnlockNavigation,
+            scope);
 
-        if (result is { Changed: true })
+        if (result is { Changed: true } && IsCurrentPlaylistOperation(playlistId, scope, generation))
         {
             _lastLocalMutationTime = DateTime.Now;
-            await LoadPlaylistAsync(_currentPlaylistId);
+            await LoadPlaylistAsync(playlistId);
         }
     }
 

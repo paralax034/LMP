@@ -119,7 +119,8 @@ namespace Avalonia.Controls
                 visibleWindow = visibleWindow.WithX(0).WithY(0);
             }
 
-            return visibleWindow;
+            // Arrange subtracts the estimated layout origin. Translate back for measurement.
+            return visibleWindow.Translate(new Vector(_layoutExtent.X, _layoutExtent.Y));
         }
 
         public Rect GetLayoutRealizationWindow()
@@ -132,7 +133,7 @@ namespace Avalonia.Controls
 
                 return new Rect(
                     visibleWindow.X - horizBuffer,
-                    Math.Max(0.0, visibleWindow.Y - vertBuffer),
+                    Math.Max(_layoutExtent.Y, visibleWindow.Y - vertBuffer),
                     visibleWindow.Width + horizBuffer * 2.0,
                     visibleWindow.Height + vertBuffer * 2.0);
             }

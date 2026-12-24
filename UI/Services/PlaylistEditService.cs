@@ -33,32 +33,43 @@ public sealed class PlaylistEditService
     /// Displays the create-playlist dialog, persists the new playlist with optional initial tracks,
     /// and optionally links it to the authenticated YouTube Music account.
     /// </summary>
-    public async Task<Playlist?> CreatePlaylistAsync(
+    public Task<Playlist?> CreatePlaylistAsync(
         IReadOnlyList<TrackInfo>? initialTracks = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        CreatePlaylistAsync(initialTracks, CaptureOwnerScope(), ct);
+
+    internal TrackRegistry.OwnerScope CaptureOwnerScope() => _playlistService.CaptureOwnerScope();
+
+    internal async Task<Playlist?> CreatePlaylistAsync(IReadOnlyList<TrackInfo>? initialTracks,
+        TrackRegistry.OwnerScope scope, CancellationToken ct = default)
     {
+        if (!_playlistService.IsOwnerScopeCurrent(scope, ct)) return null;
         var result = await _dialog.ShowCreatePlaylistDialogAsync();
-        if (result == null || string.IsNullOrWhiteSpace(result.Name))
+        if (result == null || string.IsNullOrWhiteSpace(result.Name) || !_playlistService.IsOwnerScopeCurrent(scope, ct))
             return null;
 
         var trimmedName = result.Name.Trim();
-        var playlist = await _playlistService.CreatePlaylistAsync(
+        var playlist = await _playlistService.CreatePlaylistForOwnerAsync(
             name: trimmedName,
             description: result.Description,
             thumbnailUrl: result.ThumbnailUrl,
             customColor: result.CustomColor,
             computedColor: result.ComputedColor,
+            scope: scope,
             ct: ct).ConfigureAwait(false);
+        if (playlist == null || !_playlistService.IsOwnerScopeCurrent(scope, ct)) return null;
 
         if (initialTracks is { Count: > 0 })
         {
-            await _playlistService.AddTracksToPlaylistAsync(playlist.Id, initialTracks, ct)
+            await _playlistService.AddTracksToPlaylistAsync(playlist.Id, initialTracks, scope, ct)
                 .ConfigureAwait(false);
+            if (!_playlistService.IsOwnerScopeCurrent(scope, ct)) return null;
         }
 
         if (result.SyncToCloud && _auth.IsAuthenticated)
         {
-            await _playlistService.LinkToCloudAsync(playlist.Id, ct).ConfigureAwait(false);
+            await _playlistService.LinkToCloudAsync(playlist.Id, scope, ct).ConfigureAwait(false);
+            if (!_playlistService.IsOwnerScopeCurrent(scope, ct)) return null;
         }
 
         return playlist;
@@ -71,13 +82,15 @@ public sealed class PlaylistEditService
     /// <param name="lockNavigation">Delegate to lock UI navigation during long-running network operations.</param>
     /// <param name="unlockNavigation">Delegate to unlock UI navigation.</param>
     /// <returns>The editing result containing the updated playlist model, or <c>null</c> if canceled.</returns>
-    public async Task<EditResult?> EditPlaylistAsync(
-        string playlistId,
-        Action<string> lockNavigation,
-        Action unlockNavigation)
+    public Task<EditResult?> EditPlaylistAsync(string playlistId,
+        Action<string> lockNavigation, Action unlockNavigation) =>
+        EditPlaylistAsync(playlistId, lockNavigation, unlockNavigation, CaptureOwnerScope());
+
+    internal async Task<EditResult?> EditPlaylistAsync(string playlistId,
+        Action<string> lockNavigation, Action unlockNavigation, TrackRegistry.OwnerScope scope)
     {
-        var playlist = await _playlistService.GetPlaylistAsync(playlistId).ConfigureAwait(false);
-        if (playlist == null) return null;
+        var playlist = await _playlistService.GetPlaylistAsync(playlistId, scope, CancellationToken.None).ConfigureAwait(false);
+        if (playlist == null || !_playlistService.IsOwnerScopeCurrent(scope)) return null;
 
         if (!playlist.IsEditable)
         {
@@ -89,12 +102,13 @@ public sealed class PlaylistEditService
             return null;
         }
 
-        var tracks = await _playlistService.GetPlaylistTracksAsync(playlistId).ConfigureAwait(false);
+        var tracks = await _playlistService.GetPlaylistTracksAsync(playlistId, scope, CancellationToken.None).ConfigureAwait(false);
+        if (!_playlistService.IsOwnerScopeCurrent(scope)) return null;
         var result = await _dialog.ShowEditPlaylistDialogAsync(playlist, tracks);
-        if (result == null) return null;
+        if (result == null || !_playlistService.IsOwnerScopeCurrent(scope)) return null;
 
         if (result.ShouldCreateCopy)
-            return await CreateCopyAsync(playlist, result, lockNavigation, unlockNavigation).ConfigureAwait(false);
+            return await CreateCopyAsync(playlist, result, lockNavigation, unlockNavigation, scope).ConfigureAwait(false);
 
         bool changed = false;
         bool nameChanged = false;
@@ -171,10 +185,11 @@ public sealed class PlaylistEditService
         }
 
         // Save the edited metadata before changing the linking status
+        if (!_playlistService.IsOwnerScopeCurrent(scope)) return null;
         if (changed)
         {
             playlist.UpdatedAt = DateTime.Now;
-            await _playlistService.AddOrUpdatePlaylistAsync(playlist).ConfigureAwait(false);
+            if (!await _playlistService.AddOrUpdatePlaylistAsync(playlist, scope).ConfigureAwait(false)) return null;
 
             bool staysSynced = playlist.IsCloudBound &&
                                (!result.SyncToCloud.HasValue || result.SyncToCloud.Value);
@@ -187,8 +202,10 @@ public sealed class PlaylistEditService
                     newDescription: descChanged ? (playlist.Description ?? string.Empty) : null,
                     baselineDescription: baselineDesc,
                     newThumbnailUrl: playlist.ThumbnailUrl,
-                    thumbnailChanged: thumbChanged);
+                    thumbnailChanged: thumbChanged,
+                    scope: scope);
             }
+            if (!_playlistService.IsOwnerScopeCurrent(scope)) return null;
         }
 
         // 6. Sync toggle: executed strictly after committing metadata to avoid overwriting cloud identifiers
@@ -198,10 +215,12 @@ public sealed class PlaylistEditService
 
             if (wantsSync && !playlist.IsFromAccount && _auth.IsAuthenticated)
             {
-                bool linked = await TryLinkToCloudAsync(playlistId, lockNavigation, unlockNavigation).ConfigureAwait(false);
+                bool linked = await TryLinkToCloudAsync(playlistId, lockNavigation, unlockNavigation, scope).ConfigureAwait(false);
+                if (!_playlistService.IsOwnerScopeCurrent(scope)) return null;
                 if (linked)
                 {
-                    var fresh = await _playlistService.GetPlaylistAsync(playlistId).ConfigureAwait(false);
+                    var fresh = await _playlistService.GetPlaylistAsync(playlistId, scope, CancellationToken.None).ConfigureAwait(false);
+                    if (!_playlistService.IsOwnerScopeCurrent(scope)) return null;
                     if (fresh != null)
                     {
                         playlist.YoutubeId = fresh.YoutubeId;
@@ -212,7 +231,8 @@ public sealed class PlaylistEditService
             }
             else if (!wantsSync && playlist.IsFromAccount)
             {
-                bool unlinked = await TryUnlinkFromCloudAsync(playlist).ConfigureAwait(false);
+                bool unlinked = await TryUnlinkFromCloudAsync(playlist, scope).ConfigureAwait(false);
+                if (!_playlistService.IsOwnerScopeCurrent(scope)) return null;
                 if (unlinked)
                 {
                     playlist.YoutubeId = null;
@@ -222,6 +242,7 @@ public sealed class PlaylistEditService
             }
         }
 
+        if (!_playlistService.IsOwnerScopeCurrent(scope)) return null;
         if (changed)
         {
             await _notifications.ShowToastAsync(
@@ -230,6 +251,7 @@ public sealed class PlaylistEditService
                 severity: NotificationSeverity.Success,
                 durationMs: 2000);
 
+            if (!_playlistService.IsOwnerScopeCurrent(scope)) return null;
             NotificationService.PlaySuccessSound();
         }
 
@@ -240,7 +262,8 @@ public sealed class PlaylistEditService
         Playlist original,
         EditPlaylistResult editorResult,
         Action<string> lockNavigation,
-        Action unlockNavigation)
+        Action unlockNavigation,
+        TrackRegistry.OwnerScope scope)
     {
         _ = lockNavigation;
         _ = unlockNavigation;
@@ -259,7 +282,8 @@ public sealed class PlaylistEditService
                 editorResult.Description,
                 editorResult.CustomColor,
                 editorResult.ComputedColor,
-                editorResult.ThumbnailUrl).ConfigureAwait(false);
+                editorResult.ThumbnailUrl, scope).ConfigureAwait(false);
+            if (copy == null || !_playlistService.IsOwnerScopeCurrent(scope)) return null;
 
             await _notifications.ShowToastAsync(
                 titleKey: "EditPlaylist_CopyCreated",
@@ -267,12 +291,14 @@ public sealed class PlaylistEditService
                 severity: NotificationSeverity.Success,
                 durationMs: 2500);
 
+            if (!_playlistService.IsOwnerScopeCurrent(scope)) return null;
             NotificationService.PlaySuccessSound();
             return new EditResult(true, copy);
         }
         catch (Exception ex)
         {
             Log.Error($"[PlaylistEdit] Copy creation failed: {ex.Message}");
+            if (!_playlistService.IsOwnerScopeCurrent(scope)) return null;
 
             await _notifications.ShowToastAsync(
                 titleKey: "Dialog_Error_Title",
@@ -288,13 +314,15 @@ public sealed class PlaylistEditService
     private async Task<bool> TryLinkToCloudAsync(
         string localPlaylistId,
         Action<string> lockNavigation,
-        Action unlockNavigation)
+        Action unlockNavigation,
+        TrackRegistry.OwnerScope scope)
     {
         _ = lockNavigation;
         _ = unlockNavigation;
         try
         {
-            bool success = await _playlistService.LinkToCloudAsync(localPlaylistId).ConfigureAwait(false);
+            bool success = await _playlistService.LinkToCloudAsync(localPlaylistId, scope).ConfigureAwait(false);
+            if (!_playlistService.IsOwnerScopeCurrent(scope)) return false;
             if (!success)
             {
                 await _notifications.ShowToastAsync(
@@ -318,6 +346,7 @@ public sealed class PlaylistEditService
         catch (Exception ex)
         {
             Log.Error($"[PlaylistEdit] Cloud link failed: {ex.Message}");
+            if (!_playlistService.IsOwnerScopeCurrent(scope)) return false;
 
             await _notifications.ShowToastAsync(
                 titleKey: "Dialog_Error_Title",
@@ -331,7 +360,7 @@ public sealed class PlaylistEditService
         }
     }
 
-    private async Task<bool> TryUnlinkFromCloudAsync(Playlist playlist)
+    private async Task<bool> TryUnlinkFromCloudAsync(Playlist playlist, TrackRegistry.OwnerScope scope)
     {
         var confirm = await _dialog.ConfirmAsync(
             SL["Dialog_Confirm_Title"],
@@ -341,9 +370,10 @@ public sealed class PlaylistEditService
             SL["Playlist_Unlink"],
             SL["Button_Cancel"]);
 
-        if (!confirm) return false;
+        if (!confirm || !_playlistService.IsOwnerScopeCurrent(scope)) return false;
 
-        await _playlistService.UnlinkFromCloudAsync(playlist.Id).ConfigureAwait(false);
+        if (!await _playlistService.UnlinkFromCloudAsync(playlist.Id, scope).ConfigureAwait(false) ||
+            !_playlistService.IsOwnerScopeCurrent(scope)) return false;
 
         await _notifications.ShowToastAsync(
             titleKey: "EditPlaylist_Unlinked",
