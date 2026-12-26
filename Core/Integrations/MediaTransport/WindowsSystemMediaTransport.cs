@@ -1,7 +1,4 @@
 using System.Buffers;
-#if DEBUG
-using System.Diagnostics;
-#endif
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -187,13 +184,13 @@ public sealed unsafe partial class WindowsSystemMediaTransport : ISystemMediaTra
 
                 _smtc2 = QueryInterface(_smtc, IidSmtc2);
 #if DEBUG
-                Debug.WriteLine($"[SMTC-DBG] smtc=0x{_smtc:X}, smtc2=0x{_smtc2:X}");
+                Log.Trace($"[SMTC] smtc=0x{_smtc:X}, smtc2=0x{_smtc2:X}");
 #endif
 
                 nint updater = 0;
                 int hrUpdater = ((delegate* unmanaged[Stdcall]<nint, nint*, int>)GetVtableSlot(_smtc, 8))(_smtc, &updater);
 #if DEBUG
-                Debug.WriteLine($"[SMTC-DBG] DisplayUpdater hr=0x{hrUpdater:X8}, ptr=0x{updater:X}");
+                Log.Trace($"[SMTC] DisplayUpdater hr=0x{hrUpdater:X8}, ptr=0x{updater:X}");
 #endif
                 if (hrUpdater >= 0 && updater != 0)
                 {
@@ -204,7 +201,7 @@ public sealed unsafe partial class WindowsSystemMediaTransport : ISystemMediaTra
                     if (hrMusic >= 0)
                         _musicProps = musicProps;
 #if DEBUG
-                    Debug.WriteLine($"[SMTC-DBG] MusicProperties hr=0x{hrMusic:X8}, ptr=0x{_musicProps:X}");
+                    Log.Trace($"[SMTC] MusicProperties hr=0x{hrMusic:X8}, ptr=0x{_musicProps:X}");
 #endif
                 }
 
@@ -288,7 +285,7 @@ public sealed unsafe partial class WindowsSystemMediaTransport : ISystemMediaTra
                 : (byte)0;
 
 #if DEBUG
-            Debug.WriteLine($"[SMTC-DBG] UpdateState state={state}, smtcStatus={smtcStatus}, enabled={enabled}");
+            Log.Trace($"[SMTC] UpdateState state={state}, smtcStatus={smtcStatus}, enabled={enabled}");
 #endif
             _ = ((delegate* unmanaged[Stdcall]<nint, byte, int>)GetVtableSlot(_smtc, 11))(_smtc, enabled);
             _ = ((delegate* unmanaged[Stdcall]<nint, int, int>)GetVtableSlot(_smtc, 7))(_smtc, smtcStatus);
@@ -307,7 +304,7 @@ public sealed unsafe partial class WindowsSystemMediaTransport : ISystemMediaTra
                 return;
 
 #if DEBUG
-            Debug.WriteLine($"[SMTC-DBG] UpdateCapabilities Play={capabilities.CanPlay} Next={capabilities.CanGoNext} Prev={capabilities.CanGoPrevious} Seek={capabilities.CanSeek}");
+            Log.Trace($"[SMTC] UpdateCapabilities Play={capabilities.CanPlay} Next={capabilities.CanGoNext} Prev={capabilities.CanGoPrevious} Seek={capabilities.CanSeek}");
 #endif
             _ = ((delegate* unmanaged[Stdcall]<nint, byte, int>)GetVtableSlot(_smtc, 13))(_smtc, capabilities.CanPlay ? (byte)1 : (byte)0);
             _ = ((delegate* unmanaged[Stdcall]<nint, byte, int>)GetVtableSlot(_smtc, 15))(_smtc, capabilities.CanStop ? (byte)1 : (byte)0);
@@ -372,7 +369,7 @@ public sealed unsafe partial class WindowsSystemMediaTransport : ISystemMediaTra
                         return;
 
 #if DEBUG
-                    Debug.WriteLine($"[SMTC-DBG] UpdateMetadata title='{metadata.Title}' cover='{coverFilePath ?? "null"}'");
+                    Log.Trace($"[SMTC] UpdateMetadata title='{metadata.Title}' cover='{coverFilePath ?? "null"}'");
 #endif
                     SetHStringProperty(_musicProps, 7, metadata.Title);
                     SetHStringProperty(_musicProps, 11, metadata.Artist);
@@ -422,7 +419,7 @@ public sealed unsafe partial class WindowsSystemMediaTransport : ISystemMediaTra
             long posTicks = Math.Clamp(timeline.Position.Ticks, 0, durationTicks);
 
 #if DEBUG
-            Debug.WriteLine($"[SMTC-DBG] UpdateTimeline pos={posTicks} dur={durationTicks}");
+            Log.Trace($"[SMTC] UpdateTimeline pos={posTicks} dur={durationTicks}");
 #endif
             _ = ((delegate* unmanaged[Stdcall]<nint, long, int>)GetVtableSlot(_timelineProps, 7))(_timelineProps, 0);
             _ = ((delegate* unmanaged[Stdcall]<nint, long, int>)GetVtableSlot(_timelineProps, 9))(_timelineProps, durationTicks);
@@ -554,7 +551,7 @@ public sealed unsafe partial class WindowsSystemMediaTransport : ISystemMediaTra
         try
         {
 #if DEBUG
-            Debug.WriteLine($"[SMTC-DBG] ApplyThumbnailPayloadLocked rasRef=0x{rasRef:X}");
+            Log.Trace($"[SMTC] ApplyThumbnailPayloadLocked rasRef=0x{rasRef:X}");
 #endif
             _ = ((delegate* unmanaged[Stdcall]<nint, nint, int>)GetVtableSlot(_updater, 11))(_updater, rasRef);
             return rasRef != 0;
@@ -778,14 +775,14 @@ public sealed unsafe partial class WindowsSystemMediaTransport : ISystemMediaTra
 
         if (hr < 0 || iids == null)
         {
-            Debug.WriteLine($"[SMTC-DBG] {label}.GetIids failed: 0x{hr:X8}");
+            Log.Trace($"[SMTC] {label}.GetIids failed: 0x{hr:X8}");
             return;
         }
 
         try
         {
             for (uint i = 0; i < count; i++)
-                Debug.WriteLine($"[SMTC-DBG] {label} iid[{i}] = {iids[i]:B}");
+                Log.Trace($"[SMTC] {label} iid[{i}] = {iids[i]:B}");
         }
         finally
         {

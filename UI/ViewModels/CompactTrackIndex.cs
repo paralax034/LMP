@@ -41,6 +41,7 @@ public sealed class CompactTrackIndex
     /// Total number of elements loaded into the master index.
     /// </summary>
     public int Count => _count;
+    internal bool HasDuplicateIds => _duplicateIds is { Count: > 0 };
 
     public CompactTrackIndex(int initialCapacity = 256)
     {

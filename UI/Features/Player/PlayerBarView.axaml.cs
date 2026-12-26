@@ -234,7 +234,7 @@ public partial class PlayerBarView : UserControl
                 if (vm.IsTrackResetting) ApplySliderReset();
                 else RemoveSliderReset();
 
-                SparkContainer.IsVisible = vm.IsLoading;
+                SparkContainer.IsActive = vm.IsLoading;
                 return;
         }
 
@@ -269,14 +269,14 @@ public partial class PlayerBarView : UserControl
         SeekHint.Opacity = 0;
 
         _seekHintTranslate?.X = LayoutConstants.RenderTransformResetValue;
-        SparkContainer.IsVisible = _currentViewModel?.IsLoading ?? false;
+        SparkContainer.IsActive = _currentViewModel?.IsLoading ?? false;
     }
 
     private void RemoveSliderReset()
     {
         CustomProgressBar.IsVisible = true;
         bool isLoading = _currentViewModel?.IsLoading ?? false;
-        SparkContainer.IsVisible = isLoading;
+        SparkContainer.IsActive = isLoading;
 
         if (!_isSuspended) RefreshAllVisuals();
     }

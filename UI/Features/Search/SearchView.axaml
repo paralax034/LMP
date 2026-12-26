@@ -164,14 +164,10 @@
             </Grid>
         </Border>
 
-        <!-- ROW 1: NEON LOADING LINE ALONG THE HEADER BORDER -->
-        <ProgressBar Grid.Row="1"
+        <!-- ROW 1: UNIFIED LOADING SPARK ALONG THE HEADER BORDER -->
+        <controls:LoadingSparkBar Grid.Row="1"
             Height="2"
-            IsIndeterminate="{Binding IsBusy}"
-            IsVisible="{Binding IsBusy}"
-            Foreground="{DynamicResource AccentBrush}"
-            Background="Transparent"
-            BorderThickness="0" />
+            IsActive="{Binding IsBusy}" />
 
         <!-- ROW 2: HORIZONTAL SUGGESTIONS AND HISTORY RIBBON (CHIPS RIBBON) -->
         <Border Grid.Row="2"
@@ -188,7 +184,7 @@
                     IsVisible="{Binding !HasSuggestions}" />
 
                 <!-- ScrollViewer with adaptive dynamic edge mask -->
-                <ScrollViewer Name="RibbonScrollViewer"
+                <controls:RibbonScrollViewer Name="RibbonScrollViewer"
                     HorizontalScrollBarVisibility="Hidden"
                     VerticalScrollBarVisibility="Disabled"
                     IsVisible="{Binding HasSuggestions}">
@@ -215,31 +211,18 @@
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>
-                </ScrollViewer>
+                </controls:RibbonScrollViewer>
             </Panel>
         </Border>
 
         <!-- ROW 3: TRACK LIST WITH SCROLLBAR AT THE EXTREME SCREEN EDGE -->
         <Grid Grid.Row="3">
 
-            <!-- INITIAL LOADING SKELETONS (12 ITEMS) -->
-            <ScrollViewer HorizontalScrollBarVisibility="Disabled"
-                IsVisible="{Binding ShowNetworkSkeleton}">
-                <StackPanel Classes="breathing skeleton-list-container" Margin="24,12">
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                </StackPanel>
-            </ScrollViewer>
+            <!-- INITIAL LOADING SKELETONS (FILLS VIEWPORT) -->
+            <controls:TrackSkeletonList FillAvailableHeight="True"
+                FadeBottom="True"
+                Margin="16,0"
+                IsVisible="{Binding ShowNetworkSkeleton}" />
 
             <!-- MAIN TRACK SCROLLER (Scrollbar strictly at the right window edge) -->
             <ScrollViewer Name="ResultsScrollViewer"
@@ -249,11 +232,11 @@
                     <b:InfiniteScrollBehavior Command="{Binding LoadMoreCommand}" Threshold="300" />
                 </i:Interaction.Behaviors>
 
-                <controls:TrackListControl Items="{Binding Items}"
+                <controls:TrackListControl Name="ResultsTrackList"
+                    Items="{Binding Items}"
                     IsLoadingMore="{Binding IsLoadingMore}"
-                    IsFetchingFromNetwork="{Binding IsFetchingFromNetwork}"
                     ReachedEnd="{Binding ReachedEnd}"
-                    Margin="16,0,16,80" />
+                    Margin="16,0" />
             </ScrollViewer>
 
             <!-- EMPTY RESULT -->

@@ -8,26 +8,29 @@ public sealed partial class PlaybackEngine
 
     public Task SwitchQualityAsync(AudioFormat format, int bitrate)
     {
-        if (CurrentTrack is not { } track) return Task.CompletedTask;
-
-        TimeSpan livePos = CurrentPosition;
-        if (livePos.TotalSeconds > 1)
-            Volatile.Write(ref _lastSwitchPositionTicks, livePos.Ticks);
-        else
-            livePos = TimeSpan.FromTicks(Volatile.Read(ref _lastSwitchPositionTicks));
-
-        ResetSealedFailedTrack();
-        int session = BeginNewSession();
-        track.TransientFormat = format;
-        track.TransientBitrate = bitrate;
-
-        if (_library.Settings.RememberTrackFormat)
+        lock (_playerDispatchLock)
         {
-            track.PreferredFormat = format;
-            track.PreferredBitrate = bitrate;
-        }
+            if (CurrentTrack is not { } track) return Task.CompletedTask;
 
-        EnqueueCommand(new SwitchQualityCommand(track, livePos, format, bitrate, session));
+            TimeSpan livePos = CurrentPosition;
+            if (livePos.TotalSeconds > 1)
+                Volatile.Write(ref _lastSwitchPositionTicks, livePos.Ticks);
+            else
+                livePos = TimeSpan.FromTicks(Volatile.Read(ref _lastSwitchPositionTicks));
+
+            ResetSealedFailedTrack();
+            int session = BeginNewSession();
+            track.TransientFormat = format;
+            track.TransientBitrate = bitrate;
+
+            if (_library.Settings.RememberTrackFormat)
+            {
+                track.PreferredFormat = format;
+                track.PreferredBitrate = bitrate;
+            }
+
+            EnqueueCommand(new SwitchQualityCommand(track, livePos, format, bitrate, session));
+        }
         return Task.CompletedTask;
     }
 
@@ -54,15 +57,19 @@ public sealed partial class PlaybackEngine
 
         try
         {
-            var elapsed = (DateTime.UtcNow - _lastQualitySwitchTime).TotalMilliseconds;
-            if (elapsed < QualitySwitchCooldownMs &&
-                !await ct.DelayNoThrowAsync(QualitySwitchCooldownMs - (int)elapsed, continueOnCapturedContext: false).ConfigureAwait(false))
-                return;
+            bool isRecovery = cmd.Replacement.HasValue;
+            if (!isRecovery)
+            {
+                var elapsed = (DateTime.UtcNow - _lastQualitySwitchTime).TotalMilliseconds;
+                if (elapsed < QualitySwitchCooldownMs &&
+                    !await ct.DelayNoThrowAsync(QualitySwitchCooldownMs - (int)elapsed, continueOnCapturedContext: false).ConfigureAwait(false))
+                    return;
+
+                _lastQualitySwitchTime = DateTime.UtcNow;
+            }
 
             if (_session.IsStaleOrCancelled(cmd.Session, ct) || IsSealedFailedTrack(cmd.Track.Id))
                 return;
-
-            _lastQualitySwitchTime = DateTime.UtcNow;
 
             Log.Info($"[PlaybackEngine] SwitchQuality start: track={cmd.Track.Id}, requestedFormat={cmd.Track.TransientFormat?.ToContainerName() ?? "-"}, requestedBitrate={cmd.Track.TransientBitrate}");
 
@@ -86,7 +93,10 @@ public sealed partial class PlaybackEngine
                 {
                     ct.ThrowIfCancellationRequested();
 
-                    var descriptor = await _youtube.RefreshStreamAsync(cmd.Track, false, ct).ConfigureAwait(false)
+                    var local = isRecovery ? null : TryResolveLocalDownload(cmd.Track, new StreamSelectionHint(cmd.Format, cmd.Bitrate));
+                    var descriptor = (attempt == 1 ? cmd.Replacement : null)
+                                     ?? local
+                                     ?? await _youtube.RefreshStreamAsync(cmd.Track, false, ct).ConfigureAwait(false)
                                      ?? await _youtube.RefreshStreamAsync(cmd.Track, true, ct).ConfigureAwait(false);
 
                     if (descriptor == null)
@@ -109,7 +119,7 @@ public sealed partial class PlaybackEngine
                     Log.Info($"[PlaybackEngine] SwitchQuality resolved -> {d}");
 
                     var currentInfo = _player.StreamInfo;
-                    if (currentInfo.IsValid
+                    if (!isRecovery && currentInfo.IsValid
                         && string.Equals(currentInfo.TrackId, d.TrackId, StringComparison.Ordinal)
                         && currentInfo.Format == d.Format
                         && currentInfo.CodecType == d.Codec
@@ -145,7 +155,7 @@ public sealed partial class PlaybackEngine
                         shouldStartPaused = !_playIntent;
 
                         TimeSpan livePos = CurrentPosition;
-                        TimeSpan resumePosition = livePos.TotalSeconds > 1
+                        TimeSpan resumePosition = isRecovery ? cmd.Position : livePos.TotalSeconds > 1
                             ? livePos
                             : (cmd.Position.TotalSeconds > 1
                                 ? cmd.Position
@@ -157,19 +167,19 @@ public sealed partial class PlaybackEngine
                         switchPlayTask = _player.PlayAsync(
                             d,
                             ct,
-                            seekPosition: resumePosition.TotalSeconds > 1 ? resumePosition : null);
+                            seekPosition: resumePosition > TimeSpan.Zero ? resumePosition : null,
+                            waitForPreviousSource: isRecovery);
 
                         if (shouldStartPaused)
                             _player.Pause();
                     }
 
                     await switchPlayTask.ConfigureAwait(false);
-                    var switchedMedium = ResolvePlaybackMedium(cmd.Track, d, bypassLocalDownload: false);
-
                     lock (_playerDispatchLock)
                     {
-                        if (!_session.IsStaleOrCancelled(cmd.Session, ct)
-                            && !TrySyncActivePlaybackSessionLocked(
+                        if (_session.IsStaleOrCancelled(cmd.Session, ct)) return;
+                        var switchedMedium = ResolvePlaybackMedium(_player.GetActivePipeline()?.Source, d.Origin);
+                        if (!TrySyncActivePlaybackSessionLocked(
                                 cmd.Track,
                                 cmd.Session,
                                 resumeClockIfPlaying: true,

@@ -167,6 +167,13 @@ public sealed class LocalizationService : INotifyPropertyChanged
             app.Resources["L10n.ContextMenu_Copy"] = Instance["ContextMenu_Copy"];
             app.Resources["L10n.ContextMenu_Paste"] = Instance["ContextMenu_Paste"];
             app.Resources["L10n.ContextMenu_SelectAll"] = Instance["ContextMenu_SelectAll"];
+            // Shared labels stay valid while a recycled row temporarily has no DataContext.
+            app.Resources["L10n.Player_Play"] = Instance["Player_Play"];
+            app.Resources["L10n.Track_ToggleLike"] = Instance["Track_ToggleLike"];
+            app.Resources["L10n.Track_MoreOptions"] = Instance["Track_MoreOptions"];
+            app.Resources["L10n.Playlist_Private_Tooltip"] = Instance["Playlist_Private_Tooltip"];
+            app.Resources["L10n.Playlist_Unlisted_Tooltip"] = Instance["Playlist_Unlisted_Tooltip"];
+            app.Resources["L10n.Playlist_Synced_Tooltip"] = Instance["Playlist_Synced_Tooltip"];
         }
 
         if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess())

@@ -9,11 +9,11 @@
              Focusable="True">
 
     <UserControl.Styles>
-        <Style Selector="Button.radio-feedback-btn:focus">
+        <Style Selector="ctrl|TrackSurfaceButton.radio-feedback-btn:focus">
             <Setter Property="Opacity" Value="1" />
             <Setter Property="IsHitTestVisible" Value="True" />
         </Style>
-        <Style Selector="Border.track-row:pointerover Button.radio-feedback-btn:disabled">
+        <Style Selector="Border.track-row:pointerover ctrl|TrackSurfaceButton.radio-feedback-btn:disabled">
             <Setter Property="Opacity" Value="0.35" />
         </Style>
     </UserControl.Styles>
@@ -27,6 +27,11 @@
             <MenuItem Header="{Binding L[Player_Play]}" Command="{Binding PlayCommand}">
                 <MenuItem.Icon>
                     <PathIcon Data="{StaticResource Icon.Play}" Width="16" Height="16" />
+                </MenuItem.Icon>
+            </MenuItem>
+            <MenuItem Header="{Binding L[Queue_PlayNext]}" Command="{Binding PlayNextCommand}" IsVisible="{Binding ShowPlayNext}">
+                <MenuItem.Icon>
+                    <PathIcon Data="{StaticResource Icon.SkipNext}" Width="16" Height="16" />
                 </MenuItem.Icon>
             </MenuItem>
             <MenuItem Header="{Binding L[Queue_Add]}" Command="{Binding AddToQueueCommand}"
@@ -71,56 +76,29 @@
             </MenuItem>
 
             <Separator Classes="menu-separator" />
-            <MenuItem IsVisible="{Binding !RadioActive}" Header="{Binding L[Track_StartRadio]}" Command="{Binding StartRadioCommand}">
+            <MenuItem x:Name="RadioTuneRowMenuItem" Header="{Binding L[Radio_TuneRow]}" Command="{Binding TuneRadioRowCommand}"
+                      IsVisible="{Binding ShowRadioTuneMenu}" IsEnabled="{Binding CanTuneRadioMenu}"
+                      ToolTip.ShowOnDisabled="True" ToolTip.Tip="{Binding RadioTuneMenuHint}" AutomationProperties.HelpText="{Binding RadioTuneMenuHint}">
+                <MenuItem.Icon><PathIcon Data="{StaticResource Icon.MusicNote}" Width="16" Height="16" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem AutomationProperties.Name="{Binding StartRadioMenuLabel}" IsEnabled="{Binding CanStartRadioMenu}">
+                <MenuItem.Header>
+                    <Button Classes="link-btn" Focusable="False" Padding="0,5,8,5" Margin="0,-5,0,-5"
+                            Content="{Binding StartRadioMenuLabel}" Command="{Binding StartRadioCommand}"
+                            Click="OnQuickRadioClick" />
+                </MenuItem.Header>
                 <MenuItem.Icon>
                     <PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" />
                 </MenuItem.Icon>
-            </MenuItem>
-            <MenuItem Header="{Binding L[Radio_Label]}" IsVisible="{Binding RadioActive}">
-                <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" /></MenuItem.Icon>
-                <MenuItem Header="{Binding L[Radio_AddSource]}" Command="{Binding AddRadioSourcesCommand}" IsVisible="{Binding !SelectedSources}">
-                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistPlus}" Width="16" Height="16" /></MenuItem.Icon>
-                </MenuItem>
-                <MenuItem IsEnabled="{Binding CanRemoveRadioSources}" Header="{Binding L[Radio_RemoveSource]}" Command="{Binding RemoveRadioSourcesCommand}" IsVisible="{Binding SelectedSources}"
-                          ToolTip.Tip="{Binding RadioRemoveSourceHint}" ToolTip.ShowOnDisabled="True">
-                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistRemove}" Width="16" Height="16" /></MenuItem.Icon>
-                </MenuItem>
-                <MenuItem Header="{Binding L[Radio_New]}" Command="{Binding StartRadioCommand}">
-                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" /></MenuItem.Icon>
-                </MenuItem>
-            </MenuItem>
-            <MenuItem Header="{Binding VerifiedArtistLabel}" IsVisible="{Binding HasVerifiedArtist}">
-                <MenuItem.Icon><PathIcon Data="{StaticResource Icon.Account}" Width="16" Height="16" /></MenuItem.Icon>
-                <MenuItem Header="{Binding L[Radio_StartArtist]}" Command="{Binding StartVerifiedArtistRadioCommand}">
-                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" /></MenuItem.Icon>
-                </MenuItem>
-                <MenuItem Header="{Binding L[Radio_AddArtist]}" Command="{Binding AddVerifiedArtistRadioCommand}"
-                          IsVisible="{Binding CanAddVerifiedArtist}">
-                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistPlus}" Width="16" Height="16" /></MenuItem.Icon>
-                </MenuItem>
-                <MenuItem Header="{Binding L[Radio_RemoveArtist]}" Command="{Binding RemoveVerifiedArtistRadioCommand}"
-                          IsVisible="{Binding VerifiedArtistIsSource}" IsEnabled="{Binding CanRemoveVerifiedArtist}"
-                          ToolTip.Tip="{Binding VerifiedArtistRemoveHint}" ToolTip.ShowOnDisabled="True">
-                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistRemove}" Width="16" Height="16" /></MenuItem.Icon>
-                </MenuItem>
+                <MenuItem.ItemsSource>
+                    <ctrl:RadioStyleMenuItems Command="{CompiledBinding StartRadioWithStyleCommand}" DefaultCommand="{CompiledBinding StartRadioCommand}"
+                        ShowAuthenticated="{CompiledBinding ShowFamiliarRadioStyle}" />
+                </MenuItem.ItemsSource>
             </MenuItem>
             <MenuItem x:Name="RadioExcludeMenuItem" Header="{Binding RadioExcludeMenuLabel}" Command="{Binding ExcludeRadioMenuCommand}"
                       IsVisible="{Binding ShowRadioExcludeAction}" IsEnabled="{Binding CanExcludeRadioMenu}"
-                      ToolTip.ShowOnDisabled="True" AutomationProperties.HelpText="{Binding RadioExcludeMenuHint}">
+                      ToolTip.ShowOnDisabled="True" AutomationProperties.HelpText="{Binding RadioExcludeMenuHint}" ToolTip.Tip="{Binding RadioExcludeMenuHint}">
                 <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioExclude}" Width="16" Height="16" /></MenuItem.Icon>
-                <ToolTip.Tip>
-                    <StackPanel DataContext="{Binding #RadioExcludeMenuItem.((svm:TrackItemViewModel)DataContext)}"
-                                x:DataType="svm:TrackItemViewModel" Spacing="3" MaxWidth="260">
-                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                            <PathIcon Width="13" Height="13" Data="{StaticResource Icon.RadioExclude}"
-                                      Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
-                            <TextBlock Grid.Column="1" Text="{Binding RadioExcludeMenuLabel}" FontSize="13"
-                                       FontWeight="SemiBold" TextWrapping="Wrap" />
-                        </Grid>
-                        <TextBlock Text="{Binding RadioExcludeMenuHint}" FontSize="11" TextWrapping="Wrap"
-                                   Foreground="{DynamicResource TextMutedBrush}" />
-                    </StackPanel>
-                </ToolTip.Tip>
             </MenuItem>
             <MenuItem Header="{Binding CopyMenuHeader}">
                 <MenuItem.Icon>
@@ -170,7 +148,7 @@
             </MenuItem>
 
             <Separator Classes="menu-separator" IsVisible="{Binding IsPlaylistContext}" />
-            <MenuItem Header="{Binding L[Playlist_RemoveFrom]}" Classes="danger"
+            <MenuItem Header="{Binding L[Playlist_RemoveFrom]}" Classes="track-remove"
                       Command="{Binding RemoveFromPlaylistCommand}"
                       IsVisible="{Binding IsPlaylistContext}">
                 <MenuItem.Icon>
@@ -178,7 +156,7 @@
                 </MenuItem.Icon>
             </MenuItem>
             <Separator Classes="menu-separator" IsVisible="{Binding IsQueueContext}" />
-            <MenuItem Header="{Binding L[Queue_Remove]}" Classes="danger"
+            <MenuItem Header="{Binding L[Queue_Remove]}" Classes="track-remove"
                       Command="{Binding RemoveFromQueueCommand}"
                       IsVisible="{Binding IsQueueContext}">
                 <MenuItem.Icon>
@@ -195,22 +173,13 @@
 
         <!-- FOOTER -->
         <StackPanel DockPanel.Dock="Bottom"
-                    Margin="0,8,0,80"
+                    Margin="0"
                     IsHitTestVisible="False"
                     IsVisible="{Binding #Root.IsLoaderOrFooterVisible}">
 
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"
-                        Margin="0,16,0,24" Opacity="0.6"
-                        IsVisible="{Binding #Root.IsFetchingFromNetwork}">
-                <TextBlock Text="{Binding #Root.LoadingMoreText}" FontSize="13"
-                           Foreground="{DynamicResource TextMutedBrush}" />
-                <TextBlock Text="." FontSize="13" Foreground="{DynamicResource AccentBrush}"
-                           Classes="loading-dot1" Margin="2,0,0,0" />
-                <TextBlock Text="." FontSize="13" Foreground="{DynamicResource AccentBrush}"
-                           Classes="loading-dot2" />
-                <TextBlock Text="." FontSize="13" Foreground="{DynamicResource AccentBrush}"
-                           Classes="loading-dot3" />
-            </StackPanel>
+            <ctrl:TrackSkeletonList Count="4"
+                                    FadeBottom="True"
+                                    IsVisible="{Binding #Root.IsLoadingMore}" />
 
             <StackPanel Orientation="Horizontal" Spacing="8"
                         IsVisible="{Binding #Root.ReachedEnd}"
@@ -227,7 +196,7 @@
           <ir:ItemsRepeater x:Name="MainRepeater"
                               ItemsSource="{Binding #Root.Items}"
                               HorizontalCacheLength="0"
-                              VerticalCacheLength="0.3"
+                              VerticalCacheLength="0.6"
                               TextOptions.BaselinePixelAlignment="Unaligned"
                               TextOptions.TextHintingMode="None">
 
@@ -257,19 +226,19 @@
                                       Background="Transparent">
 
                                     <!-- COL 0: COVER ART / PLAY BUTTON -->
-                                    <Button Grid.Column="0"
+                                    <ctrl:TrackSurfaceButton Grid.Column="0"
                                             Classes="cover-btn"
                                             Width="44" Height="44"
                                             Margin="8,0,0,0"
                                             VerticalAlignment="Center"
                                             Background="{DynamicResource BgSkeletonBrush}"
                                             Command="{Binding PlayCommand}"
-                                            ToolTip.Tip="{Binding L[Player_Play]}">
+                                            ToolTip.Tip="{DynamicResource L10n.Player_Play}">
                                         <Panel>
                                             <Image Stretch="UniformToFill"
                                                    RenderOptions.BitmapInterpolationMode="LowQuality"
                                                    ctrl:SmartImage.Quality="Low"
-                                                   ctrl:SmartImage.Debounce="80"
+                                                   ctrl:SmartImage.Debounce="32"
                                                    ctrl:SmartImage.Source="{Binding ThumbnailUrl}" />
 
                                             <Border Classes="cover-overlay"
@@ -283,7 +252,7 @@
                                                           VerticalAlignment="Center" />
                                             </Border>
                                         </Panel>
-                                    </Button>
+                                    </ctrl:TrackSurfaceButton>
 
                                     <!-- COL 1: TITLE + ARTIST -->
                                     <StackPanel Grid.Column="1"
@@ -311,7 +280,7 @@
                                     </StackPanel>
 
                                     <!-- COL 2: STATION-ONLY FEEDBACK; AUTO COLLAPSES OUTSIDE RADIO -->
-                                    <Button x:Name="RadioExcludeRowButton" Grid.Column="2"
+                                    <ctrl:TrackSurfaceButton x:Name="RadioExcludeRowButton" Grid.Column="2"
                                             Classes="more-btn radio-feedback-btn"
                                             Width="32" Height="28"
                                             VerticalAlignment="Center"
@@ -319,23 +288,10 @@
                                             IsEnabled="{Binding CanExcludeRadioRow}"
                                             Command="{Binding ExcludeRadioRowCommand}"
                                             ToolTip.ShowOnDisabled="True" ToolTip.Placement="Top" ToolTip.VerticalOffset="-6"
-                                            AutomationProperties.Name="{Binding RadioExcludeRowLabel}" AutomationProperties.HelpText="{Binding RadioExcludeRowHint}">
-                                        <ToolTip.Tip>
-                                            <StackPanel DataContext="{Binding #RadioExcludeRowButton.((svm:TrackItemViewModel)DataContext)}"
-                                                        x:DataType="svm:TrackItemViewModel" Spacing="3" MaxWidth="260">
-                                                <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                    <PathIcon Width="13" Height="13" Data="{StaticResource Icon.RadioExclude}"
-                                                              Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="1" Text="{Binding RadioExcludeRowLabel}" FontSize="13"
-                                                               FontWeight="SemiBold" TextWrapping="Wrap" />
-                                                </Grid>
-                                                <TextBlock Text="{Binding RadioExcludeRowHint}" FontSize="11" TextWrapping="Wrap"
-                                                           Foreground="{DynamicResource TextMutedBrush}" />
-                                            </StackPanel>
-                                        </ToolTip.Tip>
+                                            AutomationProperties.Name="{Binding RadioExcludeRowLabel}" AutomationProperties.HelpText="{Binding RadioExcludeRowHint}" ToolTip.Tip="{Binding RadioExcludeRowHint}">
                                         <PathIcon Width="17" Height="17" Data="{StaticResource Icon.RadioExclude}"
-                                                  Foreground="{Binding $parent[Button].Foreground}" />
-                                    </Button>
+                                                  Foreground="{Binding $parent[ctrl:TrackSurfaceButton].Foreground}" />
+                                    </ctrl:TrackSurfaceButton>
 
                                     <!-- COL 3: CACHE STATUS / DOWNLOAD -->
                                     <Panel Grid.Column="3"
@@ -376,18 +332,18 @@
                                     </Panel>
 
                                     <!-- COL 4: LIKE -->
-                                    <Button Grid.Column="4"
+                                    <ctrl:TrackSurfaceButton Grid.Column="4"
                                             Classes="like-btn"
                                             Width="28" Height="28"
                                             VerticalAlignment="Center"
                                             Margin="6,0"
                                             Command="{Binding ToggleLikeCommand}"
-                                            ToolTip.Tip="{Binding L[Track_ToggleLike]}">
+                                            ToolTip.Tip="{DynamicResource L10n.Track_ToggleLike}">
                                         <PathIcon Classes="like-icon"
                                                   Classes.is-liked="{Binding IsLiked}"
                                                   Width="16" Height="16"
                                                   IsHitTestVisible="False" />
-                                    </Button>
+                                    </ctrl:TrackSurfaceButton>
 
                                     <!-- COL 5: DURATION AND OPTIONS -->
                                     <TextBlock Grid.Column="5"
@@ -403,7 +359,7 @@
                                                Text="{Binding FormattedDuration}"
                                                IsHitTestVisible="False" />
 
-                                    <Button Grid.Column="5"
+                                    <ctrl:TrackSurfaceButton Grid.Column="5"
                                             Classes="more-btn"
                                             Classes.active="{Binding IsMenuOpen}"
                                             Width="32" Height="32"
@@ -411,14 +367,17 @@
                                             VerticalAlignment="Center"
                                             Margin="0,0,8,0"
                                             Click="OnMoreButtonClicked"
-                                            ToolTip.Tip="{Binding L[Track_MoreOptions]}">
+                                            ToolTip.Tip="{DynamicResource L10n.Track_MoreOptions}">
                                         <PathIcon Width="20" Height="20"
-                                                  Foreground="{Binding $parent[Button].Foreground}"
+                                                  Foreground="{Binding $parent[ctrl:TrackSurfaceButton].Foreground}"
                                                   Data="{StaticResource Icon.DotsHorizontal}" />
-                                    </Button>
+                                    </ctrl:TrackSurfaceButton>
 
                                 </Grid>
 
+                                <Border IsVisible="{Binding IsMenuOpen}" Width="2" Height="32" CornerRadius="1"
+                                        Background="{DynamicResource AccentBrush}" HorizontalAlignment="Left"
+                                        Margin="-8,0,0,0" IsHitTestVisible="False" />
                                 <!-- AUDIO-REACTIVE WAVE ALONG THE BOTTOM EDGE OF THE TRACK -->
                                 <ctrl:AudioWaveBorder Margin="-8,-6"
                                                       IsActive="{Binding IsActive}"

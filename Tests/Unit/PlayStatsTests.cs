@@ -668,6 +668,98 @@ public static class PlayStatsTests
         }
     }
 
+    [TestMethod(TestCategory.Unit, "Radio: bounded top-20 SQL projection matches full history ranking", Group = TestGroups.Storage)]
+    public static async Task TestRadioTopSeedsAsync()
+    {
+        string scratch = CreateScratchDirectory();
+        try
+        {
+            var factory = new LowMemorySqliteConnectionFactory(Path.Combine(scratch, "radio-seeds.db"));
+            await using var db = await factory.OpenConnectionAsync();
+            await db.ApplySchemaMigrationAsync(DatabaseExtensions.CurrentDbVersion);
+            // Synthetic IDs and metadata only. Include excluded, malformed, whitespace-only and
+            // interrupted rows; day/week/month windows and ordinal tie-breaks are significant.
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            const long day = 86_400_000;
+            await ExecuteAsync(db, $"""
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 10000)
+                INSERT INTO Tracks (Id, Title, Author, Url, DurationTicks, ThumbnailUrl, IsOfficialArtist,
+                    IsMusic, IsDisliked, IsDownloaded, PreferredBitrate, CreatedAt, UpdatedAt)
+                SELECT CASE i%41 WHEN 0 THEN printf('local_%011d', i)
+                        WHEN 1 THEN printf('yt_bad/%06d', i)
+                        WHEN 2 THEN printf('yt_pl_%08d', i)
+                        WHEN 3 THEN printf('yt_%010d', i)
+                        WHEN 4 THEN printf('yt_%011d', i) || char(8195)
+                        WHEN 5 THEN printf('yt_%010d_', i)
+                        WHEN 6 THEN printf('yt_%010d-', i)
+                        WHEN 7 THEN printf('yt_%010d', i) || char(1046)
+                        WHEN 8 THEN printf('YT_%011d', i)
+                        ELSE printf('yt_%011d', i) END,
+                    CASE i%37 WHEN 0 THEN char(9,160,8195) ELSE printf('Track %d', i) END,
+                    'Synthetic', '', 0, '', 0, 1, 0, 0, 0, '', ''
+                FROM n;
+
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 4)
+                INSERT INTO PlaySessions (OwnerId, TrackId, StartedAtUnixMs, EndedAtUnixMs, LocalOffsetMinutes,
+                    PlayedMs, DurationMs, MaxPositionMs, StartReason, EndReason, Outcome, Source, PlaybackMedium)
+                SELECT CASE WHEN length(t.Id)%7=0 AND n.i=4 THEN 'other'
+                            WHEN n.i=1 THEN '' ELSE 'guest' END, t.Id,
+                    {now} - ((t.rowid*7+n.i) % 31)*{day} - 10,
+                    {now} - ((t.rowid*7+n.i) % 31)*{day},
+                    0, n.i*1000, 200000, n.i*1000, 0, 0,
+                    CASE WHEN (t.rowid+n.i)%5=0 THEN {(int)PlayOutcome.Interrupted} ELSE {(int)PlayOutcome.Completed} END,
+                    0, 0 FROM Tracks t CROSS JOIN n;
+
+                INSERT INTO TrackStats (OwnerId, TrackId, IsExcludedFromStats)
+                SELECT 'guest', Id, 1 FROM Tracks WHERE rowid%17=0;
+                """);
+
+            var repository = new PlayStatsRepository(factory);
+            var auth = new CookieAuthService();
+            using var analytics = new ListeningAnalyticsService(repository, auth);
+            foreach (int days in new[] { 1, 7, 30 })
+            {
+                long from = now - days * day;
+                var baseline = await repository.GetPeriodTrackAggregatesAsync("guest", from, now);
+                ListeningAnalyticsService.RankRadioCandidates(baseline);
+                var expected = baseline.Take(20).ToArray();
+                var completeProjection = await repository.GetTopRadioSeedsAsync("guest", from, now, baseline.Count + 1);
+                TestAssert.True(baseline.SequenceEqual(completeProjection), $"All candidate IDs and tie-breaks match ({days}d)");
+                var actual = await analytics.GetRadioCandidatesAsync(from, now, CancellationToken.None);
+                TestAssert.Equal(20, actual.Count, $"Only the requested top-20 should be materialized ({days}d)");
+                TestAssert.True(expected.SequenceEqual(actual), $"Ranking or eligibility changed ({days}d)");
+
+                // Warm both paths first; report the old unbounded projection versus the bounded
+                // path without making unstable timing/allocation thresholds part of unit correctness.
+                var beforeWatch = System.Diagnostics.Stopwatch.StartNew();
+                long allocatedBefore = GC.GetTotalAllocatedBytes(precise: true);
+                for (int i = 0; i < 3; i++)
+                {
+                    var all = await repository.GetPeriodTrackAggregatesAsync("guest", from, now);
+                    ListeningAnalyticsService.RankRadioCandidates(all);
+                    TestAssert.True(expected.SequenceEqual(all.Take(20)));
+                }
+                long beforeBytes = GC.GetTotalAllocatedBytes(precise: true) - allocatedBefore;
+                beforeWatch.Stop();
+
+                var afterWatch = System.Diagnostics.Stopwatch.StartNew();
+                long allocatedAfter = GC.GetTotalAllocatedBytes(precise: true);
+                for (int i = 0; i < 3; i++)
+                    TestAssert.True(expected.SequenceEqual(await analytics.GetRadioCandidatesAsync(from, now, CancellationToken.None)));
+                long afterBytes = GC.GetTotalAllocatedBytes(precise: true) - allocatedAfter;
+                afterWatch.Stop();
+                Console.WriteLine($"Radio seed projection {days}d: {baseline.Count} eligible, 3 warm runs; " +
+                    $"full {beforeWatch.Elapsed.TotalMilliseconds:F1} ms, {beforeBytes / 1024.0:F1} KiB; " +
+                    $"top-20 {afterWatch.Elapsed.TotalMilliseconds:F1} ms, {afterBytes / 1024.0:F1} KiB");
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            TryDeleteDirectory(scratch);
+        }
+    }
+
     private static DateTime AtUtc(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime;
 
     private static string CreateScratchDirectory()

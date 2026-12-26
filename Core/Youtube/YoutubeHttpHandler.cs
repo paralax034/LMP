@@ -108,27 +108,97 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
         if (string.IsNullOrWhiteSpace(sapisid)) return null;
 
         var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-
-        // 10 digits for Unix timestamp in 2026
         Span<char> timestampChars = stackalloc char[20];
         if (!timestamp.TryFormat(timestampChars, out int tsLen, provider: CultureInfo.InvariantCulture))
             return null;
 
         var activeTimestamp = timestampChars[..tsLen];
 
-        int payloadLen = tsLen + 1 + sapisid.Length + 1 + origin.Length;
+        int totalHeaderLen = 12 + tsLen + 1 + 40;
+        Span<char> headerChars = stackalloc char[totalHeaderLen];
+        int pos = 0;
+        AppendAuthScheme(headerChars, ref pos, "SAPISIDHASH", activeTimestamp, sapisid.AsSpan(), origin.AsSpan());
+        return new string(headerChars[..pos]);
+    }
+
+    /// <summary>
+    /// Generates combined SAPISIDHASH / SAPISID1PHASH / SAPISID3PHASH authorization header
+    /// sharing one Unix timestamp, required by YouTube Music personalized endpoints.
+    /// </summary>
+    internal static string? GetCombinedAuthHeader(
+        string? sapisid,
+        string? sapisid1p,
+        string? sapisid3p,
+        string origin)
+    {
+        bool hasDefault = !string.IsNullOrWhiteSpace(sapisid);
+        bool has1p = !string.IsNullOrWhiteSpace(sapisid1p);
+        bool has3p = !string.IsNullOrWhiteSpace(sapisid3p);
+        if (!hasDefault && !has1p && !has3p) return null;
+
+        var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        Span<char> timestampChars = stackalloc char[20];
+        if (!timestamp.TryFormat(timestampChars, out int tsLen, provider: CultureInfo.InvariantCulture))
+            return null;
+
+        var activeTimestamp = timestampChars[..tsLen];
+
+        int maxLen = 0;
+        if (hasDefault) maxLen += 12 + tsLen + 1 + 40;
+        if (has1p) maxLen += 15 + tsLen + 1 + 40;
+        if (has3p) maxLen += 15 + tsLen + 1 + 40;
+
+        Span<char> headerChars = stackalloc char[maxLen];
+        int pos = 0;
+
+        if (hasDefault)
+            AppendAuthScheme(headerChars, ref pos, "SAPISIDHASH", activeTimestamp, sapisid!.AsSpan(), origin.AsSpan());
+        if (has1p)
+            AppendAuthScheme(headerChars, ref pos, "SAPISID1PHASH", activeTimestamp, sapisid1p!.AsSpan(), origin.AsSpan());
+        if (has3p)
+            AppendAuthScheme(headerChars, ref pos, "SAPISID3PHASH", activeTimestamp, sapisid3p!.AsSpan(), origin.AsSpan());
+
+        return new string(headerChars[..pos]);
+    }
+
+    private static void AppendAuthScheme(
+        Span<char> dest,
+        ref int pos,
+        ReadOnlySpan<char> scheme,
+        ReadOnlySpan<char> timestamp,
+        ReadOnlySpan<char> secret,
+        ReadOnlySpan<char> origin)
+    {
+        if (pos > 0) dest[pos++] = ' ';
+        scheme.CopyTo(dest[pos..]);
+        pos += scheme.Length;
+        dest[pos++] = ' ';
+        timestamp.CopyTo(dest[pos..]);
+        pos += timestamp.Length;
+        dest[pos++] = '_';
+        WriteSapiSha1Hex(timestamp, secret, origin, dest.Slice(pos, 40));
+        pos += 40;
+    }
+
+    private static void WriteSapiSha1Hex(
+        ReadOnlySpan<char> timestamp,
+        ReadOnlySpan<char> secret,
+        ReadOnlySpan<char> origin,
+        Span<char> hexOut)
+    {
+        int payloadLen = timestamp.Length + 1 + secret.Length + 1 + origin.Length;
         Span<char> payloadChars = payloadLen <= 256
             ? stackalloc char[payloadLen]
             : new char[payloadLen];
 
-        int pos = 0;
-        activeTimestamp.CopyTo(payloadChars[pos..]);
-        pos += tsLen;
-        payloadChars[pos++] = ' ';
-        sapisid.AsSpan().CopyTo(payloadChars[pos..]);
-        pos += sapisid.Length;
-        payloadChars[pos++] = ' ';
-        origin.AsSpan().CopyTo(payloadChars[pos..]);
+        int p = 0;
+        timestamp.CopyTo(payloadChars[p..]);
+        p += timestamp.Length;
+        payloadChars[p++] = ' ';
+        secret.CopyTo(payloadChars[p..]);
+        p += secret.Length;
+        payloadChars[p++] = ' ';
+        origin.CopyTo(payloadChars[p..]);
 
         int utf8Len = Encoding.UTF8.GetByteCount(payloadChars);
         Span<byte> utf8Bytes = utf8Len <= 512
@@ -139,27 +209,14 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
         Span<byte> hash = stackalloc byte[20];
         SHA1.HashData(utf8Bytes, hash);
 
-        // "SAPISIDHASH " (12) + tsLen + "_" (1) + sha1_hex (40)
-        int totalHeaderLen = 12 + tsLen + 1 + 40;
-        Span<char> headerChars = stackalloc char[totalHeaderLen];
-
-        "SAPISIDHASH ".AsSpan().CopyTo(headerChars);
-        int idx = 12;
-
-        activeTimestamp.CopyTo(headerChars[idx..]);
-        idx += tsLen;
-
-        headerChars[idx++] = '_';
-
         ReadOnlySpan<byte> hexDigits = "0123456789abcdef"u8;
+        int idx = 0;
         for (int i = 0; i < hash.Length; i++)
         {
             byte b = hash[i];
-            headerChars[idx++] = (char)hexDigits[b >> 4];
-            headerChars[idx++] = (char)hexDigits[b & 0xF];
+            hexOut[idx++] = (char)hexDigits[b >> 4];
+            hexOut[idx++] = (char)hexDigits[b & 0xF];
         }
-
-        return new string(headerChars);
     }
 
     /// <summary>
@@ -210,6 +267,7 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
             request.Headers.Remove("Referer");
             request.Headers.Remove("Origin");
             request.Headers.Remove("X-Goog-AuthUser");
+            request.Headers.Remove("X-Youtube-Bootstrap-Logged-In");
 
             request.Headers.Add("Referer", MusicOrigin);
             request.Headers.Add("X-YouTube-Client-Name", MusicClientName);
@@ -221,6 +279,7 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
             {
                 var authUser = string.IsNullOrEmpty(authService.State.AuthUser) ? AuthState.DefaultAuthUser : authService.State.AuthUser;
                 request.Headers.Add("X-Goog-AuthUser", authUser);
+                request.Headers.Add("X-Youtube-Bootstrap-Logged-In", "true");
             }
         }
         else if (!isPlayerRequest && request.Method == HttpMethod.Post)
@@ -246,12 +305,19 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
 
             if (!string.IsNullOrWhiteSpace(sapisid))
             {
-                var authHeader = GetAuthHeader(sapisid, origin);
+                var authHeader = isMusic
+                    ? GetCombinedAuthHeader(
+                        sapisid,
+                        authService.GetCookieValue("__Secure-1PAPISID"),
+                        authService.GetCookieValue("__Secure-3PAPISID"),
+                        origin)
+                    : GetAuthHeader(sapisid, origin);
+
                 if (!string.IsNullOrWhiteSpace(authHeader))
                 {
                     if (request.Headers.Contains("Authorization"))
                         request.Headers.Remove("Authorization");
-                    request.Headers.Add("Authorization", authHeader);
+                    request.Headers.TryAddWithoutValidation("Authorization", authHeader);
 
                     if (request.Headers.Contains("Origin"))
                         request.Headers.Remove("Origin");

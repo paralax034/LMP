@@ -1,5 +1,4 @@
 using LMP.Core.Audio.Cache;
-using LMP.Core.Audio.Interfaces;
 using LMP.Core.Audio.Normalization;
 
 namespace LMP.Core.Playback;
@@ -13,9 +12,12 @@ public sealed partial class PlaybackEngine
         string Url,
         long TimestampTicks);
 
+    private readonly record struct ContinuationKey(string TrackId, int Session, StreamSelectionHint? Variant, long ContentLength);
+
     private volatile string? _lastSoftRefreshTrackId;
     private long _lastSoftRefreshTick;
     private PrimedContinuationEntry? _lastPrimedContinuation;
+    private int _automaticQualityRecoverySession = -1;
 
     /// <summary>Lifetime of the excluded client list after a CDN 403 (ms).</summary>
     private const long CdnForbiddenClientsTtlMs = 10 * 60 * 1000;
@@ -100,6 +102,30 @@ public sealed partial class PlaybackEngine
         && !string.IsNullOrEmpty(track.LocalPath)
         && File.Exists(track.LocalPath);
 
+    private static ResolvedStreamDescriptor? TryResolveLocalDownload(TrackInfo track, StreamSelectionHint requested)
+    {
+        if (!ShouldUseLocalDownload(track, bypassLocalDownload: false) || track.LocalPath is not { } path)
+            return null;
+
+        var format = AudioSourceFactory.DetectFormat(path);
+        if (format == AudioFormat.Unknown) format = AudioFormat.WebM;
+        if (requested.HasFormat && requested.Format != format)
+            return null;
+
+        long length = new FileInfo(path).Length;
+        int bitrate = track.Duration.TotalSeconds > 0
+            ? Math.Max((int)(length * 8 / track.Duration.TotalSeconds / 1000), 32)
+            : 128;
+        if (requested.HasBitrate && AudioConstants.NormalizeBitrate(requested.BitrateKbps) != AudioConstants.NormalizeBitrate(bitrate))
+            return null;
+
+        return new ResolvedStreamDescriptor
+        {
+            TrackId = track.Id, Url = path, Format = format, Codec = AudioSourceFactory.GetCodecForFormat(format),
+            BitrateKbps = bitrate, ContentLengthBytes = length, Origin = StreamSource.DiskCacheFull
+        };
+    }
+
     private async Task<ResolvedStreamDescriptor> ResolveStreamAsync(
         TrackInfo track,
         CancellationToken ct,
@@ -112,36 +138,11 @@ public sealed partial class PlaybackEngine
             $"[PlaybackEngine] ResolveStreamAsync start: track={track.Id}, seek={seekPosition?.TotalMilliseconds ?? 0}ms, requestedFormat={requested.Format?.ToContainerName() ?? "-"}, requestedBitrate={requested.BitrateKbps}");
 
         // --- Path 0: Downloaded local files (Downloads folder) ---
-        if (ShouldUseLocalDownload(track, bypassLocalDownload) && track.LocalPath is { } localDownloadPath)
+        if (!bypassLocalDownload && TryResolveLocalDownload(track, requested) is { } localDownload)
         {
-            var downloadedFormat = AudioSourceFactory.DetectFormat(localDownloadPath);
-            if (downloadedFormat == AudioFormat.Unknown) downloadedFormat = AudioFormat.WebM;
-
-            bool isUserOverrodeFormat = requested.HasFormat && requested.Format != downloadedFormat;
-
-            if (!isUserOverrodeFormat)
-            {
-                var fileInfo = new FileInfo(localDownloadPath);
-                var codec = AudioSourceFactory.GetCodecForFormat(downloadedFormat);
-                int fileBitrateKbps = track.Duration.TotalSeconds > 0
-                    ? Math.Max((int)(fileInfo.Length * 8 / track.Duration.TotalSeconds / 1000), 32)
-                    : 128;
-
-                var descriptor = new ResolvedStreamDescriptor
-                {
-                    TrackId = track.Id,
-                    Url = localDownloadPath,
-                    Format = downloadedFormat,
-                    Codec = codec,
-                    BitrateKbps = fileBitrateKbps,
-                    ContentLengthBytes = fileInfo.Length,
-                    Origin = StreamSource.DiskCacheFull
-                };
-
-                Log.Info($"[PlaybackEngine] ResolveStreamAsync LOCAL DOWNLOAD -> {descriptor}");
-                TryEnrichIntegratedLufsFromLocalSources(track);
-                return descriptor;
-            }
+            Log.Info($"[PlaybackEngine] ResolveStreamAsync LOCAL DOWNLOAD -> {localDownload}");
+            TryEnrichIntegratedLufsFromLocalSources(track);
+            return localDownload;
         }
 
         // --- Path 1: Complete file compatible with the user's current stream selection ---
@@ -165,7 +166,7 @@ public sealed partial class PlaybackEngine
         }
 
         // --- Path 2: Partial cache fast-start ---
-        var bootstrapCache = TryGetPartialBootstrapCache(track, seekPosition);
+        var bootstrapCache = TryGetPartialBootstrapCache(track, requested, seekPosition);
         if (bootstrapCache != null)
         {
             TrackNormalizationHydrator.HydrateNormalization(track, bootstrapCache);
@@ -222,31 +223,8 @@ public sealed partial class PlaybackEngine
             if (cacheEntry != null)
                 TrackNormalizationHydrator.HydrateNormalization(track, cacheEntry);
 
-            var selectedVariant = SelectBestVariantFromEntry(diskEntry.Variants, requested.Format);
-            if (selectedVariant != null)
+            if (_youtube.SelectFromSessionManifest(diskEntry, requested) is { } descriptor)
             {
-                var format = selectedVariant.Format;
-                var codec = selectedVariant.CodecType != AudioCodec.Unknown
-                    ? selectedVariant.CodecType
-                    : AudioSourceFactory.GetCodecForFormat(format);
-
-                var descriptor = new ResolvedStreamDescriptor
-                {
-                    TrackId = track.Id,
-                    Itag = selectedVariant.Itag,
-                    Format = format,
-                    Codec = codec,
-                    BitrateKbps = selectedVariant.Bitrate / 1000,
-                    ContentLengthBytes = selectedVariant.Clen,
-                    Url = selectedVariant.Url,
-                    ExpireUtc = diskEntry.ExpireUtc,
-                    CdnHost = diskEntry.CdnHost,
-                    IntegratedLufs = diskEntry.IntegratedLufs,
-                    LanguageCode = selectedVariant.LanguageCode,
-                    IsDefaultLanguage = selectedVariant.IsDefaultLanguage,
-                    Origin = StreamSource.SessionCache
-                };
-
                 Log.Info($"[PlaybackEngine] Session cache hit: {track.Id} -> {descriptor}");
                 return descriptor;
             }
@@ -303,19 +281,18 @@ public sealed partial class PlaybackEngine
         StreamSelectionHint? variant,
         long expectedContentLength)
     {
-        if (_pendingUrlAcquisitions.TryGetValue(track.Id, out var existing))
-            return existing;
-
+        int session = _session.Current;
         var sessionToken = GetSessionToken();
-        var created = AcquireContinuationUrlCoreAsync(track, variant, expectedContentLength, sessionToken);
+        var key = new ContinuationKey(track.Id, session, variant, expectedContentLength);
+        if (_pendingUrlAcquisitions.TryGetValue(key, out var pending))
+            return pending;
 
-        if (_pendingUrlAcquisitions.TryAdd(track.Id, created))
-        {
-            _ = RemovePendingContinuationAcquisitionAsync(track.Id, created);
-            return created;
-        }
+        var completion = new TaskCompletionSource<ContinuationUrlResult?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acquisition = _pendingUrlAcquisitions.GetOrAdd(key, completion.Task);
+        if (ReferenceEquals(acquisition, completion.Task))
+            _ = CompleteContinuationAcquisitionAsync(key, track, completion, sessionToken);
 
-        return _pendingUrlAcquisitions[track.Id];
+        return acquisition;
     }
 
     /// <summary>
@@ -331,19 +308,29 @@ public sealed partial class PlaybackEngine
         TrackInfo track,
         StreamSelectionHint? variant,
         long expectedContentLength,
+        int session,
         CancellationToken ct)
     {
+        if (_session.IsStaleOrCancelled(session, ct)) return null;
+        var source = _player.GetActivePipeline()?.Source as Audio.Sources.CachingStreamSource;
         var requested = variant is { HasFormat: true } exactVariant
             ? exactVariant
             : StreamSelectionHint.FromTrack(track, _library.Settings.RememberTrackFormat);
+
+        string referenceUrl = requested.HasFormat && requested.HasBitrate
+            ? AudioSourceFactory.GlobalCache.GetCacheInfo(
+                AudioSourceFactory.BuildCacheKey(track.Id, requested.Format!.Value, requested.BitrateKbps))?.OriginalUrl ?? ""
+            : "";
+        _ = int.TryParse(UrlEx.TryGetQueryParameterValue(referenceUrl, "itag"), out int expectedItag);
 
         var diskEntry = await SessionCacheStore
             .TryGetManifestAndProbeAsync(track.Id, SharedHttpClient.Instance, ct)
             .ConfigureAwait(false);
 
+        if (_session.IsStaleOrCancelled(session, ct)) return null;
         if (diskEntry != null)
         {
-            var selectedVariant = SelectContinuationVariantFromEntry(diskEntry.Variants, requested, expectedContentLength);
+            var selectedVariant = SelectContinuationVariantFromEntry(diskEntry.Variants, requested, expectedContentLength, expectedItag);
             if (selectedVariant != null)
             {
                 return new ContinuationUrlResult(
@@ -356,49 +343,24 @@ public sealed partial class PlaybackEngine
             }
         }
 
-        var descriptor = await _youtube.RefreshStreamAsync(track, false, ct, variant).ConfigureAwait(false);
-        if (descriptor is null || !descriptor.Value.HasLiveUrl)
+        var descriptor = await _youtube.RefreshStreamAsync(track, false, ct, variant,
+            expectedContentLength: expectedContentLength, expectedItag: expectedItag).ConfigureAwait(false);
+        if (_session.IsStaleOrCancelled(session, ct) || descriptor is not { HasLiveUrl: true })
             return null;
 
         var d = descriptor.Value;
 
-        if (expectedContentLength > 0 && d.ContentLengthBytes > 0 && d.ContentLengthBytes != expectedContentLength)
+        if (requested.Format is { } format)
         {
-            Log.Warn($"[PlaybackEngine] Continuation URL for {track.Id} skipped: variant {d.Format}/{d.BitrateKbps}kbps " +
-                     $"(itag={d.Itag}, clen={d.ContentLengthBytes}) does not match cached clen={expectedContentLength}");
-
-            if (!ct.IsCancellationRequested
-                && IsSameCacheBucket(requested, d.Format, d.BitrateKbps))
+            // Priming may finish before or after the bootstrap pipeline is published.
+            source ??= _player.GetActivePipeline()?.Source as Audio.Sources.CachingStreamSource;
+            var request = new StreamUrlRequest(StreamUrlRequestKind.Acquire, track.Id, format,
+                requested.BitrateKbps, expectedContentLength, referenceUrl, false);
+            if (!MatchesSourceVariant(request, d))
             {
-                string staleKey = AudioSourceFactory.BuildCacheKey(track.Id, requested.Format!.Value, requested.BitrateKbps);
-                bool isCurrentTrack = string.Equals(CurrentTrack?.Id, track.Id, StringComparison.Ordinal);
-                TimeSpan resumePosition = isCurrentTrack ? CurrentPosition : TimeSpan.Zero;
-
-                // Stop the live stale source BEFORE resetting the shared AudioCacheEntry/file handle
-                // so it cannot race on RandomAccess.SetLength(0) or accept the new clen URL into old RAM/Cues state.
-                if (_player.GetActivePipeline()?.Source is Audio.Sources.CachingStreamSource activeCs
-                    && string.Equals(activeCs.CacheKey, staleKey, StringComparison.Ordinal))
-                {
-                    activeCs.CancelPendingOperations();
-                    activeCs.CancelActiveReads();
-                    _player.Stop();
-                }
-
-                AudioSourceFactory.GlobalCache.ResetPartialEntry(staleKey, d.ContentLengthBytes);
-
-                if (!ct.IsCancellationRequested && isCurrentTrack)
-                {
-                    HandleCacheInvalidated(
-                        new Exceptions.CacheInvalidatedException(
-                            $"Partial cache size {expectedContentLength} no longer matches live stream {d.ContentLengthBytes}",
-                            Exceptions.CacheInvalidationKind.ShortRead,
-                            isRecoverable: true,
-                            trackId: track.Id),
-                        resumePositionOverride: resumePosition);
-                }
+                TryReopenChangedStream(track, request, d, source, session, ct);
+                return null;
             }
-
-            return null;
         }
 
         return new ContinuationUrlResult(
@@ -410,20 +372,26 @@ public sealed partial class PlaybackEngine
             d.IntegratedLufs);
     }
 
-    private async Task RemovePendingContinuationAcquisitionAsync(
-        string trackId,
-        Task<ContinuationUrlResult?> task)
+    private async Task CompleteContinuationAcquisitionAsync(
+        ContinuationKey key, TrackInfo track, TaskCompletionSource<ContinuationUrlResult?> completion, CancellationToken ct)
     {
         try
         {
-            await task.ConfigureAwait(false);
+            completion.TrySetResult(await AcquireContinuationUrlCoreAsync(track, key.Variant, key.ContentLength,
+                key.Session, ct).ConfigureAwait(false));
         }
-        catch
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            completion.TrySetResult(null);
         }
-
-        _pendingUrlAcquisitions.TryRemove(
-            new KeyValuePair<string, Task<ContinuationUrlResult?>>(trackId, task));
+        catch (Exception ex)
+        {
+            completion.TrySetException(ex);
+        }
+        finally
+        {
+            _pendingUrlAcquisitions.TryRemove(new KeyValuePair<ContinuationKey, Task<ContinuationUrlResult?>>(key, completion.Task));
+        }
     }
 
     private async ValueTask<TrackInfo?> TryResolveActiveTrackForCallbackAsync(
@@ -451,29 +419,37 @@ public sealed partial class PlaybackEngine
     internal static VariantEntry? SelectContinuationVariantFromEntry(
         List<VariantEntry> variants,
         StreamSelectionHint requested,
-        long expectedContentLength)
+        long expectedContentLength,
+        int expectedItag = 0)
     {
         ArgumentNullException.ThrowIfNull(variants);
 
-        if (expectedContentLength <= 0 || !requested.HasFormat)
-            return SelectBestVariantFromEntry(variants, requested.Format);
-
         var blacklist = AudioSourceFactory.CdnBlacklist;
-        VariantEntry? blockedMatch = null;
+        VariantEntry? best = null;
+        bool bestBlocked = true;
+        double bestDelta = double.MaxValue;
 
         for (int i = 0; i < variants.Count; i++)
         {
             var v = variants[i];
-            if (v.Format != requested.Format || v.Clen != expectedContentLength)
+            if ((requested.HasFormat && v.Format != requested.Format)
+                || (expectedContentLength > 0 && v.Clen != expectedContentLength)
+                || (expectedItag > 0 && v.Itag != expectedItag)
+                || UrlEx.IsUrlExpiredOrExpiringSoon(v.Url)
+                || !Youtube.Utils.StreamUrlEgressGuard.Shared.IsBoundToCurrentEgress(v.Url))
                 continue;
 
-            if (!blacklist.IsBlockedUrl(v.Url))
-                return v;
+            bool blocked = blacklist.IsBlockedUrl(v.Url);
+            double delta = requested.HasBitrate ? Math.Abs(v.Bitrate / 1000.0 - requested.BitrateKbps) : 0;
+            if (best != null && (blocked == bestBlocked ? delta >= bestDelta : blocked))
+                continue;
 
-            blockedMatch ??= v;
+            best = v;
+            bestBlocked = blocked;
+            bestDelta = delta;
         }
 
-        return blockedMatch;
+        return best;
     }
 
     /// <summary>
@@ -528,7 +504,7 @@ public sealed partial class PlaybackEngine
         if (descriptor is not { HasLiveUrl: true } d)
             return null;
 
-        if (!request.IsCompatible(d.Format, d.ContentLengthBytes))
+        if (!MatchesSourceVariant(request, d))
         {
             Log.Warn($"[PlaybackEngine] {stage} refresh for {trackId} returned incompatible variant " +
                      $"({d.Format}/{d.BitrateKbps}kbps, itag={d.Itag}, clen={d.ContentLengthBytes}); source expects " +
@@ -537,6 +513,15 @@ public sealed partial class PlaybackEngine
         }
 
         return d.Url;
+    }
+
+    internal static bool MatchesSourceVariant(StreamUrlRequest request, ResolvedStreamDescriptor descriptor)
+    {
+        if (!request.IsCompatible(descriptor.Format, descriptor.ContentLengthBytes))
+            return false;
+
+        return !int.TryParse(UrlEx.TryGetQueryParameterValue(request.CurrentUrl, "itag"), out int itag)
+            || descriptor.Itag == itag;
     }
 
     /// <summary>
@@ -548,11 +533,13 @@ public sealed partial class PlaybackEngine
     private async ValueTask<string?> RefreshUrlCallbackAsync(StreamUrlRequest request, CancellationToken ct)
     {
         string trackId = request.TrackId;
+        int session = _session.Current;
+        var activeSource = _player.GetActivePipeline()?.Source as Audio.Sources.CachingStreamSource;
 
         var track = await TryResolveActiveTrackForCallbackAsync(trackId, ct).ConfigureAwait(false);
-        if (track == null)
+        if (track == null || _session.IsStaleOrCancelled(session, ct))
         {
-            Log.Warn($"[PlaybackEngine] URL refresh skipped for {trackId}: track is sealed after a fatal error or unresolvable");
+            Log.Warn($"[PlaybackEngine] URL refresh skipped for {trackId}: track is stale, sealed or unresolvable");
             return null;
         }
 
@@ -561,7 +548,8 @@ public sealed partial class PlaybackEngine
 
         // Refresh the exact variant (container/bitrate) whose bytes are already stored in source and partial cache,
         // rather than the current user preference: swapping WebM for MP4 breaks byte offsets.
-        StreamSelectionHint? variant = request.ToSelectionHint();
+        var variant = request.ToSelectionHint();
+        _ = int.TryParse(UrlEx.TryGetQueryParameterValue(request.CurrentUrl, "itag"), out int itag);
 
         bool isForbiddenDriven = request.IsForbiddenDriven;
 
@@ -607,8 +595,12 @@ public sealed partial class PlaybackEngine
                 Log.Info($"[PlaybackEngine] {(isForbiddenDriven ? "403" : "TTL")} refresh: per-track caches invalidated for {trackId}");
 
                 var descriptor = await _youtube
-                    .RefreshStreamAsync(track, false, linked.Token, variant, excludedClients.Length > 0 ? excludedClients : null)
+                    .RefreshStreamAsync(track, false, linked.Token, variant, excludedClients.Length > 0 ? excludedClients : null,
+                        request.ContentLength, itag)
                     .ConfigureAwait(false);
+
+                if (_session.IsStaleOrCancelled(session, linked.Token))
+                    return null;
 
                 string? softUrl = AcceptRefreshedUrl(request, descriptor, trackId, "Soft");
                 if (softUrl != null)
@@ -616,6 +608,10 @@ public sealed partial class PlaybackEngine
                     Log.Info($"[PlaybackEngine] Soft refresh returned new URL for {trackId}");
                     return softUrl;
                 }
+
+                if ((!isForbiddenDriven || UrlEx.IsUrlExpiredOrExpiringSoon(request.CurrentUrl))
+                    && TryReopenChangedStream(track, request, descriptor, activeSource, session, linked.Token))
+                    return null;
             }
 
             if (blameClient)
@@ -633,10 +629,17 @@ public sealed partial class PlaybackEngine
                 : null;
 
             var forcedDescriptor = await _youtube
-                .RefreshStreamAsync(track, true, linked.Token, variant, forcedExclusions)
+                .RefreshStreamAsync(track, true, linked.Token, variant, forcedExclusions, request.ContentLength, itag)
                 .ConfigureAwait(false);
 
-            return AcceptRefreshedUrl(request, forcedDescriptor, trackId, "Force");
+            if (_session.IsStaleOrCancelled(session, linked.Token))
+                return null;
+
+            var forcedUrl = AcceptRefreshedUrl(request, forcedDescriptor, trackId, "Force");
+            if (forcedUrl == null)
+                TryReopenChangedStream(track, request, forcedDescriptor, activeSource, session, linked.Token);
+
+            return forcedUrl;
         }
         catch (Exception) when (linked.IsCancellationRequested
                                 || sessionToken.IsCancellationRequested
@@ -651,6 +654,33 @@ public sealed partial class PlaybackEngine
             // returning null allows CachingStreamSource to enter a waiting state until network recovers.
             Log.Warn($"[PlaybackEngine] URL refresh failed for {trackId} (non-fatal, awaiting network recovery): {ex.Message}");
             return null;
+        }
+    }
+
+    private bool TryReopenChangedStream(
+        TrackInfo track, StreamUrlRequest request, ResolvedStreamDescriptor? descriptor,
+        Audio.Sources.CachingStreamSource? source, int session, CancellationToken ct)
+    {
+        if (descriptor is not { HasLiveUrl: true } replacement || MatchesSourceVariant(request, replacement))
+            return false;
+
+        lock (_playerDispatchLock)
+        {
+            if (_session.IsStaleOrCancelled(session, ct) || IsSealedFailedTrack(track.Id)
+                || _automaticQualityRecoverySession == session || CurrentTrack?.Id != track.Id
+                || !ReferenceEquals(_player.GetActivePipeline()?.Source, source)
+                || (source != null && (source.TrackId != track.Id
+                    || (request.Kind == StreamUrlRequestKind.Refresh && source.CurrentUrl != request.CurrentUrl)
+                    || (request.Kind == StreamUrlRequestKind.Acquire && !string.IsNullOrEmpty(source.CurrentUrl)))))
+                return false;
+
+            var position = CurrentPosition;
+            int replacementSession = BeginNewSession();
+            _automaticQualityRecoverySession = replacementSession;
+            Log.Info($"[PlaybackEngine] Reopening changed stream at {position}: {replacement}");
+            EnqueueCommand(new SwitchQualityCommand(track, position, replacement.Format, replacement.BitrateKbps,
+                replacementSession, replacement));
+            return true;
         }
     }
 
@@ -670,6 +700,8 @@ public sealed partial class PlaybackEngine
         if (primed != null
             && string.Equals(primed.TrackId, trackId, StringComparison.Ordinal)
             && request.IsCompatible(primed.Format, primed.ContentLength)
+            && !UrlEx.IsUrlExpiredOrExpiringSoon(primed.Url)
+            && Youtube.Utils.StreamUrlEgressGuard.Shared.IsBoundToCurrentEgress(primed.Url)
             && Environment.TickCount64 - primed.TimestampTicks < 60_000)
         {
             return primed.Url;
@@ -713,7 +745,7 @@ public sealed partial class PlaybackEngine
         return Math.Clamp(bytes, PartialCacheBootstrapMinBytes, PartialCacheBootstrapMaxBytes);
     }
 
-    private AudioCacheEntry? TryGetPartialBootstrapCache(TrackInfo track, TimeSpan? seekPosition)
+    private static AudioCacheEntry? TryGetPartialBootstrapCache(TrackInfo track, StreamSelectionHint requested, TimeSpan? seekPosition)
     {
         if (seekPosition is { TotalMilliseconds: > 0 })
             return null;
@@ -722,12 +754,8 @@ public sealed partial class PlaybackEngine
         if (cacheManager == null)
             return null;
 
-        int bitrateHint = StreamSelectionHint.FromTrack(track, _library.Settings.RememberTrackFormat).BitrateKbps;
-        if (bitrateHint <= 0)
-            bitrateHint = 160;
-
-        int requiredBytes = ComputePartialCacheBootstrapBytes(bitrateHint);
-        return cacheManager.FindBestStartupCache(track.Id, requiredBytes);
+        int requiredBytes = ComputePartialCacheBootstrapBytes(requested.HasBitrate ? requested.BitrateKbps : 160);
+        return cacheManager.FindBestStartupCache(track.Id, requiredBytes, requested);
     }
 
     private bool TryAttachPrimedContinuationUrlToActiveSource(TrackInfo track, string url)
@@ -877,57 +905,6 @@ public sealed partial class PlaybackEngine
     }
 
     /// <summary>
-    /// Selects a suitable stereo variant from a manifest entry, filtering out multichannel (Surround 5.1) streams and CDN blacklisted hosts.
-    /// </summary>
-    private static VariantEntry? SelectBestVariantFromEntry(
-        List<VariantEntry> variants,
-        AudioFormat? preferredFormat)
-    {
-        if (variants.Count == 0) return null;
-
-        var blacklist = AudioSourceFactory.CdnBlacklist;
-
-        // Admissibility predicate: stereo/mono streams only (YouTube itags 328/338 and 5.1 surround are excluded)
-        static bool IsStereoCompatible(VariantEntry v) =>
-            v.Itag is not (325 or 328 or 338);
-
-        // 1. Search by preferred format among non-blacklisted stereo streams
-        if (preferredFormat is { } fmt && fmt != AudioFormat.Unknown)
-        {
-            for (int i = 0; i < variants.Count; i++)
-            {
-                var v = variants[i];
-                if (v.Format != fmt || !IsStereoCompatible(v)) continue;
-                if (!blacklist.IsBlockedUrl(v.Url)) return v;
-            }
-
-            for (int i = 0; i < variants.Count; i++)
-            {
-                var v = variants[i];
-                if (v.Format == fmt && IsStereoCompatible(v)) return v;
-            }
-        }
-
-        // 2. Format-agnostic: any compatible non-blacklisted stereo stream
-        for (int i = 0; i < variants.Count; i++)
-        {
-            var v = variants[i];
-            if (IsStereoCompatible(v) && !blacklist.IsBlockedUrl(v.Url)) return v;
-        }
-
-        // 3. Fallback: any stereo stream (even if CDN is blacklisted)
-        for (int i = 0; i < variants.Count; i++)
-        {
-            var v = variants[i];
-            if (IsStereoCompatible(v)) return v;
-        }
-
-        // 4. Extreme fallback to the first element in the list
-        Log.Warn("[PlaybackEngine] No stereo-compatible variants found in manifest — falling back to first variant");
-        return variants[0];
-    }
-
-    /// <summary>
     /// Returns <c>true</c> if the candidate stream maps to the exact same format and normalized bitrate cache bucket
     /// as the requested partial-cache variant.
     /// </summary>
@@ -981,7 +958,9 @@ public sealed partial class PlaybackEngine
             for (int i = 0; i < manifest.Variants.Count; i++)
             {
                 var variant = manifest.Variants[i];
-                if (IsContinuationVariantCompatible(expectedEntry, variant.Format, variant.Bitrate / 1000, variant.Clen))
+                if (IsContinuationVariantCompatible(expectedEntry, variant.Format, variant.Bitrate / 1000, variant.Clen)
+                    && !UrlEx.IsUrlExpiredOrExpiringSoon(variant.Url)
+                    && !AudioCacheManager.HasDifferentStreamItag(expectedEntry.OriginalUrl, variant.Url))
                 {
                     url = variant.Url;
                     return true;
@@ -996,7 +975,8 @@ public sealed partial class PlaybackEngine
             expectedEntry.Bitrate);
 
         if (descriptor is { HasLiveUrl: true } d &&
-            IsContinuationVariantCompatible(expectedEntry, d.Format, d.BitrateKbps, d.ContentLengthBytes))
+            IsContinuationVariantCompatible(expectedEntry, d.Format, d.BitrateKbps, d.ContentLengthBytes)
+            && !AudioCacheManager.HasDifferentStreamItag(expectedEntry.OriginalUrl, d.Url))
         {
             if (d.ExpireUtc == default || DateTime.UtcNow.AddMinutes(5) < d.ExpireUtc)
             {

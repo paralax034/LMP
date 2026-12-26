@@ -1,4 +1,5 @@
 using LMP.Core.Youtube.Bridge;
+using LMP.Core.Youtube.Music;
 using LMP.Core.Youtube.Search;
 using LMP.Tests.Framework;
 
@@ -6,25 +7,146 @@ namespace LMP.Tests.Unit;
 
 public static class RadioQueueTests
 {
-    [TestMethod(TestCategory.Unit, "Radio: draft edits preserve active sources and rotate requests", Group = TestGroups.Playlists)]
-    public static Task TestRadioSourceEditAsync()
-    {
-        var items = new[] { Seed(1), Seed(2), Seed(3), Seed(4) };
-        var original = new RadioSession(items.Select(RadioSource.Single).ToArray());
-        var changed = original.Edit([RadioSource.Single(items[0])], true)!;
-        TestAssert.Equal(4, original.Sources.Count);
-        TestAssert.Equal(3, changed.Sources.Count);
-        TestAssert.True(changed.Edit(changed.Sources, true) == null);
-        TestAssert.True(original.Seeds().SequenceEqual(items[..3]));
-        TestAssert.True((original with { Round = 1 }).Seeds().SequenceEqual(items[1..]));
-        TestAssert.Equal(4, changed.Edit(original.Sources, false)!.Sources.Count);
-        return Task.CompletedTask;
-    }
-
     private static TrackInfo Track(string id) => new() { Id = "local_" + id, Title = id };
 
     private static TrackInfo Seed(int id) => new() { Id = id.ToString("D11"), Title = $"seed-{id}" };
 
+    [TestMethod(TestCategory.Unit, "Ribbon: fast and fractional wheel input stays inside the viewport", Group = TestGroups.Playlists)]
+    public static Task TestRibbonWheelAsync()
+    {
+        TestAssert.Equal(96.0, UI.Controls.RibbonWheel.Target(0, 1000, -1));
+        TestAssert.Equal(120.0, UI.Controls.RibbonWheel.Target(96, 1000, -0.25));
+        TestAssert.Equal(1000.0, UI.Controls.RibbonWheel.Target(120, 1000, -15));
+        TestAssert.Equal(0.0, UI.Controls.RibbonWheel.Target(1000, 1000, 15));
+        TestAssert.Equal(0.0, UI.Controls.RibbonWheel.Target(100, -1, 1));
+        TestAssert.Equal(140.0, UI.Controls.RibbonWheel.Target(0, 1000, -1, 140));
+        TestAssert.Equal(420.0, UI.Controls.RibbonWheel.Target(140, 1000, -2, 140));
+        TestAssert.Equal(980.0, UI.Controls.RibbonWheel.Target(1000, 1000, 1, 140));
+        TestAssert.Equal(35.0, UI.Controls.RibbonWheel.Target(0, 1000, -0.25, 140));
+        TestAssert.Equal(0.0, UI.Controls.RibbonWheel.Target(0, 0, -1, 140));
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Radio: playlist styles retain the playlist anchor and respect guest availability", Group = TestGroups.Playlists)]
+    public static Task TestPlaylistStartingStyleAsync()
+    {
+        var seed = new TrackInfo { Id = "yt_12345678901", Title = "seed" };
+        var local = Track("local");
+        var auth = new RadioOwnerContext("fixture", true);
+        var guest = new RadioOwnerContext(null, false);
+        TestAssert.True(YtmRadioFilterCatalog.TryGetKnown("eY", out var energetic));
+        TestAssert.True(YtmRadioFilterCatalog.TryGetKnown("iY", out var familiar));
+        var selected = PlaybackController.PreparePlaylistRadio("local-list", "PLfixture", "My list", [local, seed], auth, energetic)!;
+        TestAssert.Equal("playlist:local-list", selected.Anchor.DirectionKey);
+        TestAssert.Equal("PLfixture", selected.Anchor.YoutubePlaylistId);
+        TestAssert.Equal("local-list", selected.Anchor.LocalPlaylistId);
+        TestAssert.Equal("My list", selected.Title);
+        TestAssert.True(ReferenceEquals(seed, selected.Anchor.SeedTrack));
+        TestAssert.Equal("eY", selected.ActiveFilters[0].Code);
+        TestAssert.Equal("RDATeYv12345678901", selected.ActivePlaylistId);
+        var baseline = PlaybackController.PreparePlaylistRadio("local-list", "PLfixture", "My list", [seed], guest, null)!;
+        TestAssert.Equal(YtmRadioPlaylistIdBuilder.PlaylistMixPrefix + "PLfixture", baseline.ActivePlaylistId);
+        var denied = PlaybackController.PreparePlaylistRadio("local-list", "PLfixture", "My list", [seed], guest, familiar)!;
+        TestAssert.Equal(0, denied.ActiveFilters.Count);
+        TestAssert.Equal(baseline.ActivePlaylistId, denied.ActivePlaylistId);
+        TestAssert.Equal(1, PlaybackController.PreparePlaylistRadio("local-list", null, "My list", [seed], auth, familiar)!.ActiveFilters.Count);
+        TestAssert.True(PlaybackController.PreparePlaylistRadio("empty", null, "Empty", [local], auth, energetic) is null);
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Radio: every chip replacement preview agrees with the actual toggle and FIFO limit", Group = TestGroups.Playlists)]
+    public static Task TestRadioReplacementPreviewAsync()
+    {
+        var tokens = YtmRadioFilterCatalog.MergeDisplayChips([], true).Where(c => c.Token.HasValue)
+            .Select(c => c.Token!.Value).ToArray();
+        List<YtmFilterToken> selection = [];
+        foreach (var active in tokens)
+        {
+            foreach (var option in tokens)
+            {
+                var next = YtmRadioFilterCatalog.ApplyToggle(selection, option);
+                bool remove = selection.Any(v => v.Code == option.Code);
+                int gone = remove ? -1 : selection.FindIndex(v => !next.Any(n => n.Code == v.Code));
+                TestAssert.Equal(gone, YtmRadioFilterCatalog.PreviewReplacement(selection, option));
+            }
+            selection = YtmRadioFilterCatalog.ApplyToggle(selection, active);
+        }
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Radio: discovery ranks eligible seeds by valid plays and recent ties", Group = TestGroups.Playlists)]
+    public static Task TestRadioDiscoveryRankingAsync()
+    {
+        static PeriodTrackAggregate Row(int id, int plays, long latest) =>
+            new(Seed(id).Id, "title", "artist", null, "", 0, 100, 8, plays, 0, 0, latest, false);
+        List<PeriodTrackAggregate> rows =
+        [
+            Row(1, 0, 10), Row(2, 1, 15), Row(3, 5, 1), Row(4, 1, 20),
+            Row(5, 7, 10) with { IsExcludedFromStats = true },
+            Row(6, 8, 10) with { TrackId = "local_track" }, Row(7, 8, 10) with { Title = "" }
+        ];
+        ListeningAnalyticsService.RankRadioCandidates(rows);
+        TestAssert.Equal(3, rows.Count);
+        TestAssert.Equal(Seed(3).Id, rows[0].TrackId);
+        TestAssert.Equal(Seed(4).Id, rows[1].TrackId);
+        TestAssert.Equal(Seed(2).Id, rows[2].TrackId);
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Queue: play next requires an anchor and a different track, including multi-selection", Group = TestGroups.Playlists)]
+    public static Task TestCanPlaceNextAsync()
+    {
+        var current = Seed(2);
+        var other = Seed(3);
+        TrackInfo[] queue = [Seed(1), current, other];
+        TestAssert.True(!PlaybackEngine.CanPlaceNext([], -1, [other]));
+        TestAssert.True(!PlaybackEngine.CanPlaceNext(queue, -1, [other]));
+        TestAssert.True(!PlaybackEngine.CanPlaceNext(queue, queue.Length, [other]));
+        TestAssert.True(!PlaybackEngine.CanPlaceNext(queue, 1, []));
+        TestAssert.True(!PlaybackEngine.CanPlaceNext(queue, 1, [current, Seed(2)]));
+        TestAssert.False(PlaybackEngine.CanPlaceNext(queue, 1, [Seed(3)]));
+        TestAssert.False(PlaybackEngine.CanPlaceNext(queue, 1, [current, other]));
+        TestAssert.True(PlaybackEngine.CanPlaceNext(queue, 1, [other, Seed(4)]));
+        TestAssert.True(PlaybackEngine.CanPlaceNext(queue, 2, [Seed(1)]));
+        TestAssert.True(PlaybackEngine.CanPlaceNext(queue, 1, [Seed(4)]));
+        TestAssert.True(!PlaybackEngine.CanPlaceNext(queue, 2, [other]));
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Queue: play next preserves current, order and manual promotions", Group = TestGroups.Playlists)]
+    public static Task TestPlaceNextAsync()
+    {
+        var a = Seed(1);
+        var current = Seed(2);
+        var tail = Seed(3);
+        var last = Seed(4);
+        var added = Seed(5);
+        var index = 1;
+        List<TrackInfo> queue = [a, current, last, tail];
+        HashSet<TrackInfo> automatic = new(ReferenceEqualityComparer.Instance) { tail, last };
+        TestAssert.Equal(3, PlaybackEngine.PlaceNext(queue, ref index, automatic, [added, current, Seed(3), a, added]));
+        TestAssert.Equal(0, index);
+        TestAssert.True(queue.SequenceEqual([current, added, tail, a, last]));
+        TestAssert.True(automatic.SetEquals([last]));
+        TestAssert.Equal(0, PlaybackEngine.PlaceNext(queue, ref index, automatic, [current]));
+        index = -1;
+        queue.Clear();
+        TestAssert.Equal(1, PlaybackEngine.PlaceNext(queue, ref index, automatic, [added, added]));
+        TestAssert.True(queue.Count == 1 && queue[0] == added);
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Radio: preparation rejects stale version and replacement station", Group = TestGroups.Playlists)]
+    public static Task TestRadioPreparationIdentityAsync()
+    {
+        var owner = new RadioOwnerContext("fixture", true);
+        var station = new RadioSession(RadioAnchor.ForTrack(Seed(1))) { Owner = owner };
+        var intent = new PlaybackController.RadioIntent(7, station, station, owner);
+        TestAssert.True(PlaybackController.MatchesRadioPreparation(intent, 7, station));
+        TestAssert.True(!PlaybackController.MatchesRadioPreparation(intent, 8, station));
+        TestAssert.True(!PlaybackController.MatchesRadioPreparation(intent, 7, new RadioSession(station.Anchor) { Owner = owner }));
+        return Task.CompletedTask;
+    }
     [TestMethod(TestCategory.Unit, "Radio: preserve manual queue and deduplicate selected tracks", Group = TestGroups.Playlists)]
     public static Task TestRadioPriorityAsync()
     {
@@ -74,39 +196,14 @@ public static class RadioQueueTests
         return Task.CompletedTask;
     }
 
-    [TestMethod(TestCategory.Unit, "Radio: only identical ordered source snapshots cancel a draft", Group = TestGroups.Playlists)]
-    public static Task TestRadioDraftRestorationAsync()
-    {
-        var a = RadioSource.Single(Track("a"));
-        var b = RadioSource.Single(Track("b"));
-        var active = new RadioSession([a], Round: 7);
-        var draft = active.Edit([b], false)!;
-        var restored = draft.Edit([b], true)!;
-        TestAssert.True(restored.HasSameSources(active));
-        TestAssert.True(!draft.HasSameSources(active));
-        TestAssert.True(!new RadioSession([a, b]).HasSameSources(new([b, a])));
-        var playlist = new RadioSource("playlist:p", "playlist", [Track("a"), Track("b")], RadioSourceKind.Playlist);
-        var changedPlaylist = new RadioSource("playlist:p", "playlist", [Track("b"), Track("a")], RadioSourceKind.Playlist);
-        TestAssert.True(!new RadioSession([playlist]).HasSameSources(new([changedPlaylist])));
-        var ticket = new PlaybackController.RadioIntent(12, active, active);
-        TestAssert.True(PlaybackController.MatchesRadioPreparation(ticket, 12, active with { Round = 8 }));
-        TestAssert.True(!PlaybackController.MatchesRadioPreparation(ticket, 13, active));
-        TestAssert.True(!PlaybackController.MatchesRadioPreparation(ticket, 12, draft));
-        TestAssert.True(PlaybackController.MatchesCommittedRadioPlan(ticket, active));
-        TestAssert.True(!PlaybackController.MatchesCommittedRadioPlan(ticket, draft));
-        TestAssert.True(!PlaybackController.MatchesCommittedRadioPlan(ticket, active with { Round = 8 }));
-        return Task.CompletedTask;
-    }
-
     [TestMethod(TestCategory.Unit, "Radio: refresh and append cannot supersede foreground work", Group = TestGroups.Playlists)]
     public static Task TestRadioReloadExclusionAsync()
     {
         foreach (var work in new[] { RadioWork.Starting, RadioWork.Editing, RadioWork.Refreshing, RadioWork.Adding })
-            TestAssert.True(!PlaybackController.CanReloadRadioWork(work, false));
+            TestAssert.True(!PlaybackController.CanReloadRadioWork(work));
         foreach (var work in new[] { RadioWork.Idle, RadioWork.Background, RadioWork.Empty, RadioWork.Failed, RadioWork.Interrupted })
         {
-            TestAssert.True(PlaybackController.CanReloadRadioWork(work, false));
-            TestAssert.True(!PlaybackController.CanReloadRadioWork(work, true));
+            TestAssert.True(PlaybackController.CanReloadRadioWork(work));
         }
         TestAssert.True(PlaybackController.IsNearRadioEnd(20, 16));
         TestAssert.True(!PlaybackController.IsNearRadioEnd(20, 15));
@@ -122,11 +219,11 @@ public static class RadioQueueTests
         var manual = Track("manual");
         var old = Track("old-radio");
         var suggestion = Track("new-radio");
-        var active = new RadioSession([RadioSource.Single(before)]);
+        var active = new RadioSession(RadioAnchor.ForTrack(before));
         TestAssert.True(!PlaybackEngine.CanApplyRadioTail(4, 4, active, active, before, now));
         TestAssert.True(PlaybackEngine.CanApplyRadioTail(4, 4, active, active, now, now));
         TestAssert.True(!PlaybackEngine.CanApplyRadioTail(4, 5, active, active, now, now));
-        TestAssert.True(!PlaybackEngine.CanApplyRadioTail(4, 4, active, active with { Round = 1 }, now, now));
+        TestAssert.True(!PlaybackEngine.CanApplyRadioTail(4, 4, active, active with { ContinuationToken = "changed" }, now, now));
 
         List<TrackInfo> queue = [before, now, manual, old];
         HashSet<TrackInfo> automatic = new(ReferenceEqualityComparer.Instance) { now, old };
@@ -146,6 +243,69 @@ public static class RadioQueueTests
         return Task.CompletedTask;
     }
 
+    [TestMethod(TestCategory.Unit, "Radio: strict replacement preserves manual tracks, current and history", Group = TestGroups.Playlists)]
+    public static Task TestStrictRadioTailAsync()
+    {
+        var history = Track("history");
+        var current = Track("current");
+        var manual = Track("manual");
+        var oldFirst = Track("old-first");
+        var oldLast = Track("old-last");
+        var suggestion = Track("new-style");
+        List<TrackInfo> queue = [history, current, oldFirst, manual, oldLast];
+        HashSet<TrackInfo> automatic = new(ReferenceEqualityComparer.Instance) { current, oldFirst, oldLast };
+        var source = QueueSource.CreatePlaylist("test", "test", [manual.Id], 1);
+
+        TestAssert.True(PlaybackEngine.ApplyRadioTail(queue, 1, source, automatic, [],
+            [Track("manual"), suggestion], append: false, reset: false, strictReplace: true));
+        TestAssert.True(queue.SequenceEqual([history, current, suggestion, manual]));
+        TestAssert.True(automatic.SetEquals([current, suggestion]));
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Radio: previous filter tail is scoped and readmitted against the live queue", Group = TestGroups.Playlists)]
+    public static Task TestPreviousFilterTailAdmissionAsync()
+    {
+        var owner = new RadioOwnerContext("fixture", true);
+        var station = new RadioSession(RadioAnchor.ForTrack(Seed(1))) { Owner = owner, ActivePlaylistId = "RDATpY" };
+        var history = Track("played");
+        var current = Track("playing");
+        var manual = Track("manual");
+        var excluded = Track("excluded");
+        var radio = Track("other-style");
+        var candidate = Track("previous-style");
+        var cached = new PlaybackEngine.RadioFilterTail(station, 7, [history, manual, excluded, candidate], 1);
+        TestAssert.True(cached.Matches(station with { ContinuationToken = null }, 7));
+        TestAssert.True(!cached.Matches(station, 8));
+        TestAssert.True(!cached.Matches(station with { Owner = new RadioOwnerContext("other", true) }, 7));
+        TestAssert.True(!cached.Matches(station with { StationId = Guid.NewGuid() }, 7));
+        TestAssert.True(!cached.Matches(station with { ActivePlaylistId = "RDATpX" }, 7));
+
+        var reserveOnly = cached with { VisibleCount = 0, Station = station with { ContinuationToken = "cached-cursor" } };
+        var currentStyle = station with
+        {
+            ContinuationToken = "current-cursor",
+            ServerChips = [LMP.Core.Youtube.Music.YtmRadioFilterCatalog.DefaultAllChip]
+        };
+        var restored = reserveOnly.RestoreSession(station, currentStyle);
+        TestAssert.Equal(PlaybackEngine.RadioPageSize, reserveOnly.RestoreLimit);
+        TestAssert.Equal(1, cached.RestoreLimit);
+        TestAssert.Equal("cached-cursor", restored.ContinuationToken);
+        TestAssert.True(ReferenceEquals(currentStyle.ServerChips, restored.ServerChips));
+        TestAssert.True(ReferenceEquals(currentStyle.ServerChips,
+            (reserveOnly with { Station = currentStyle }).RestoreSession(station, station).ServerChips));
+
+        List<TrackInfo> queue = [history, current, manual, radio];
+        HashSet<TrackInfo> automatic = new(ReferenceEqualityComparer.Instance) { radio };
+        TestAssert.True(!PlaybackEngine.ApplyRadioTail(queue, 1, QueueSource.EmptyManual, automatic, [],
+            [history, manual, excluded], append: false, reset: false, explicitRejected: [excluded.Id], strictReplace: true));
+        TestAssert.True(queue.SequenceEqual([history, current, manual, radio]));
+        TestAssert.True(PlaybackEngine.ApplyRadioTail(queue, 1, QueueSource.EmptyManual, automatic, [],
+            cached.Candidates, append: false, reset: false, explicitRejected: [excluded.Id], limit: cached.VisibleCount, strictReplace: true));
+        TestAssert.True(queue.SequenceEqual([history, current, manual, candidate]));
+        return Task.CompletedTask;
+    }
+
     [TestMethod(TestCategory.Unit, "Radio: a queued start must retain its live epoch, session and token", Group = TestGroups.Playlists)]
     public static Task TestRadioStartAdmissionAsync()
     {
@@ -158,26 +318,10 @@ public static class RadioQueueTests
         return Task.CompletedTask;
     }
 
-    [TestMethod(TestCategory.Unit, "Radio: stale playlist menu actions cannot invert their meaning", Group = TestGroups.Playlists)]
-    public static Task TestPlaylistRadioActionAsync()
-    {
-        var a = new RadioSource("playlist:a", "a", [Track("a")], RadioSourceKind.Playlist);
-        var b = new RadioSource("playlist:b", "b", [Track("b")], RadioSourceKind.Playlist);
-        var session = new RadioSession([a, b]);
-        var single = new RadioSession([a]);
-        TestAssert.True(UI.Features.Library.LibraryViewModel.IsPlaylistRadioActionValid(UI.Features.Library.PlaylistRadioAction.Remove, session, a.Key));
-        TestAssert.True(!UI.Features.Library.LibraryViewModel.IsPlaylistRadioActionValid(UI.Features.Library.PlaylistRadioAction.Remove, single, a.Key));
-        TestAssert.True(!UI.Features.Library.LibraryViewModel.IsPlaylistRadioActionValid(UI.Features.Library.PlaylistRadioAction.Remove, single, b.Key));
-        TestAssert.True(!UI.Features.Library.LibraryViewModel.IsPlaylistRadioActionValid(UI.Features.Library.PlaylistRadioAction.Add, session, a.Key));
-        TestAssert.True(UI.Features.Library.LibraryViewModel.IsPlaylistRadioActionValid(UI.Features.Library.PlaylistRadioAction.Add, single, b.Key));
-        TestAssert.True(!UI.Features.Library.LibraryViewModel.IsPlaylistRadioActionValid(UI.Features.Library.PlaylistRadioAction.Add, null, b.Key));
-        return Task.CompletedTask;
-    }
-
     [TestMethod(TestCategory.Unit, "Radio: deferred admission rejects replaced transport and canceled radio work", Group = TestGroups.Playlists)]
     public static Task TestRadioDeferredAdmissionAsync()
     {
-        var station = new RadioSession([RadioSource.Single(Track("source"))]);
+        var station = new RadioSession(RadioAnchor.ForTrack(Track("source")));
         var old = new PlaybackEngine.RadioStartSnapshot(8, 41, 9, 3, station, "old-track");
         using var request = new CancellationTokenSource();
         TestAssert.True(PlaybackEngine.CanAdmitRadioStart(old, old, request.Token));
@@ -185,7 +329,7 @@ public static class RadioQueueTests
         TestAssert.True(!PlaybackEngine.CanAdmitRadioStart(old, old with { Session = 10 }, request.Token));
         TestAssert.True(!PlaybackEngine.CanAdmitRadioStart(old, old with { ReplaceSequence = 42 }, request.Token));
         TestAssert.True(!PlaybackEngine.CanAdmitRadioStart(old, old with { PauseEpoch = 4 }, request.Token));
-        TestAssert.True(!PlaybackEngine.CanAdmitRadioStart(old, old with { Station = station with { Round = 1 } }, request.Token));
+        TestAssert.True(!PlaybackEngine.CanAdmitRadioStart(old, old with { Station = station with { ContinuationToken = "changed" } }, request.Token));
         TestAssert.True(!PlaybackEngine.CanAdmitRadioStart(old, old with { TrackId = "next-track" }, request.Token));
         request.Cancel();
         TestAssert.True(!PlaybackEngine.CanAdmitRadioStart(old, old, request.Token));
@@ -248,18 +392,6 @@ public static class RadioQueueTests
     private const string ArtistChannel = "UCaaaaaaaaaaaaaaaaaaaaaa";
     private const string OtherArtistChannel = "UCbbbbbbbbbbbbbbbbbbbbbb";
 
-    private static TrackInfo ArtistTrack(string id, string? channel = ArtistChannel, bool official = true, bool music = true) =>
-        new()
-        {
-            Id = id,
-            Title = id,
-            Author = "Same artist name",
-            ChannelId = channel,
-            IsOfficialArtist = official,
-            IsMusic = music,
-            ArtistEvidence = new("Same artist name", channel)
-        };
-
     [TestMethod(TestCategory.Unit, "Radio: music parser never combines two different artist runs", Group = TestGroups.Playlists)]
     public static Task TestRadioArtistParserIdentityAsync()
     {
@@ -296,297 +428,11 @@ public static class RadioQueueTests
         TestAssert.Equal(5, tracks.Length);
         TestAssert.Equal("First artist", tracks[0].Author);
         TestAssert.Equal("First artist", tracks[1].Author);
-        TestAssert.True(tracks[0].ChannelId == null && RadioSource.Artist(tracks[0]) == null);
-        TestAssert.True(tracks[1].ChannelId == null && RadioSource.Artist(tracks[1]) == null);
+        TestAssert.Null(tracks[0].ChannelId);
+        TestAssert.Null(tracks[1].ChannelId);
         TestAssert.Equal(ArtistChannel, tracks[2].ChannelId);
-        TestAssert.Equal("artist:" + ArtistChannel, RadioSource.Artist(tracks[2])!.Key);
-        TestAssert.Equal("First artist", RadioSource.Artist(tracks[2])!.Title);
-        TestAssert.True(RadioSource.Artist(tracks[3]) == null);
         TestAssert.Equal("Uploader", tracks[4].Author);
         TestAssert.Equal(ArtistChannel, tracks[4].ChannelId);
-        TestAssert.True(RadioSource.Artist(tracks[4]) == null);
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: legacy and mismatched merged metadata cannot supply artist identity", Group = TestGroups.Playlists)]
-    public static Task TestRadioArtistEvidenceMergeAsync()
-    {
-        var legacy = ArtistTrack("aaaaaaaaaaa");
-        legacy.ArtistEvidence = null;
-        TestAssert.True(RadioSource.Artist(legacy) == null);
-        var verified = ArtistTrack("aaaaaaaaaaa");
-        legacy.UpdateMetadata(verified);
-        TestAssert.True(RadioSource.Artist(legacy) != null);
-
-        var conflicting = ArtistTrack("aaaaaaaaaaa", OtherArtistChannel);
-        conflicting.ArtistEvidence = null;
-        legacy.UpdateMetadata(conflicting);
-        TestAssert.True(RadioSource.Artist(legacy) == null);
-        legacy.UpdateMetadata(verified);
-        TestAssert.True(RadioSource.Artist(legacy) != null);
-
-        var ambiguous = ArtistTrack("aaaaaaaaaaa");
-        ambiguous.ChannelId = null;
-        ambiguous.ArtistEvidence = RadioArtistEvidence.Unverified;
-        legacy.UpdateMetadata(ambiguous);
-        TestAssert.Equal(ArtistChannel, legacy.ChannelId); // Existing metadata merge may retain the channel.
-        TestAssert.True(RadioSource.Artist(legacy) == null); // But the fresh lookup revoked evidence.
-        var mismatch = ArtistTrack("aaaaaaaaaaa");
-        mismatch.Author = "Different artist";
-        TestAssert.True(RadioSource.Artist(mismatch) == null);
-        legacy.UpdateMetadata(mismatch);
-        TestAssert.True(RadioSource.Artist(legacy) == null);
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: artist identity needs a known music channel and keeps the selected recording", Group = TestGroups.Playlists)]
-    public static Task TestRadioArtistIdentityAsync()
-    {
-        var selected = ArtistTrack("aaaaaaaaaaa");
-        var other = ArtistTrack("bbbbbbbbbbb");
-        var source = RadioSource.Artist(selected)!;
-        TestAssert.Equal(RadioSourceKind.Artist, source.Kind);
-        TestAssert.Equal("artist:" + ArtistChannel, source.Key);
-        TestAssert.Equal(source.Key, RadioSource.Artist(other)!.Key);
-        TestAssert.True(RadioSource.Artist(ArtistTrack("ccccccccccc", OtherArtistChannel))!.Key != source.Key);
-        TestAssert.True(RadioSource.Artist(ArtistTrack("ddddddddddd", null)) == null);
-        TestAssert.True(RadioSource.Artist(ArtistTrack("eeeeeeeeeee", "not-a-channel")) == null);
-        TestAssert.True(RadioSource.Artist(ArtistTrack("ffffffffff", ArtistChannel)) == null);
-        TestAssert.True(RadioSource.Artist(ArtistTrack("ggggggggggg", official: false)) == null);
-        TestAssert.True(RadioSource.Artist(ArtistTrack("hhhhhhhhhhh", music: false)) == null);
-
-        var resolved = source.ResolveArtistSeeds([other, selected, ArtistTrack("ccccccccccc", OtherArtistChannel)]);
-        TestAssert.True(resolved.Tracks.SequenceEqual([selected, other]));
-        TestAssert.True(resolved.ArtistSeedsResolved);
-        TestAssert.True(source.ResolveArtistSeeds([]).Tracks.SequenceEqual([selected]));
-        TestAssert.True(new RadioSession([source]).HasSameSources(new([resolved])));
-        TestAssert.True(!new RadioSession([source]).HasSameSources(new([RadioSource.Single(selected)])));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: mixed sources share seed pages but receive separate turns", Group = TestGroups.Playlists)]
-    public static Task TestRadioMixedSourceFairnessAsync()
-    {
-        var recording = ArtistTrack("aaaaaaaaaaa");
-        var recording2 = ArtistTrack("bbbbbbbbbbb");
-        var artist = RadioSource.Artist(recording)!.ResolveArtistSeeds([recording2]);
-        var playlistTrack = ArtistTrack("ccccccccccc", OtherArtistChannel);
-        var playlist = new RadioSource("playlist:p", "playlist", [playlistTrack], RadioSourceKind.Playlist);
-        var station = new RadioSession([artist, RadioSource.Single(recording), playlist]);
-        var seeds = station.SeedGroups().ToArray();
-        TestAssert.Equal(3, seeds.Length);
-        TestAssert.True(seeds.Select(seed => seed.SourceIndex).SequenceEqual([0, 1, 2]));
-        TestAssert.Equal(2, seeds.Select(seed => seed.Track.Id).Distinct().Count());
-
-        var common = Track("common");
-        var a = Track("a");
-        var b = Track("b");
-        var c = Track("c");
-        Dictionary<string, List<TrackInfo>> pages = new()
-        {
-            [recording.Id] = [common, a, b],
-            [playlistTrack.Id] = [common, c]
-        };
-        var suggestions = RadioSession.MixSuggestions(seeds, pages, new(StringComparer.Ordinal));
-        TestAssert.True(suggestions.SequenceEqual([common, a, c, b]));
-
-        var two = new RadioSession([artist, playlist]);
-        var twoSeeds = two.SeedGroups().ToArray();
-        TestAssert.True(twoSeeds.Select(seed => seed.SourceIndex).SequenceEqual([0, 1, 0]));
-        TestAssert.Equal(3, twoSeeds.Select(seed => seed.Track.Id).Distinct().Count());
-        var many = new RadioSession([artist, playlist, RadioSource.Single(recording), RadioSource.Single(Seed(5)), RadioSource.Single(Seed(6))]);
-        var seen = Enumerable.Range(0, 5).SelectMany(round => (many with { Round = round }).SeedGroups())
-            .Select(seed => seed.SourceIndex).Distinct().ToArray();
-        TestAssert.Equal(5, seen.Length);
-        TestAssert.True(Enumerable.Range(0, 5).All(round => (many with { Round = round }).SeedGroups().Count() <= 3));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: stale artist menu actions cannot invert intent or remove the last source", Group = TestGroups.Playlists)]
-    public static Task TestRadioArtistActionAsync()
-    {
-        var artist = RadioSource.Artist(ArtistTrack("aaaaaaaaaaa"))!;
-        var song = RadioSource.Single(Track("song"));
-        var active = new RadioSession([artist, song]);
-        var onlyArtist = new RadioSession([artist]);
-        var onlyTrack = new RadioSession([song]);
-        TestAssert.True(PlaybackController.IsArtistRadioActionValid(PlaybackController.ArtistRadioAction.Start, null, artist.Key));
-        TestAssert.True(PlaybackController.IsArtistRadioActionValid(PlaybackController.ArtistRadioAction.Add, onlyTrack, artist.Key));
-        TestAssert.True(!PlaybackController.IsArtistRadioActionValid(PlaybackController.ArtistRadioAction.Add, active, artist.Key));
-        TestAssert.True(!PlaybackController.IsArtistRadioActionValid(PlaybackController.ArtistRadioAction.Add, null, artist.Key));
-        TestAssert.True(PlaybackController.IsArtistRadioActionValid(PlaybackController.ArtistRadioAction.Remove, active, artist.Key));
-        TestAssert.True(!PlaybackController.IsArtistRadioActionValid(PlaybackController.ArtistRadioAction.Remove, onlyArtist, artist.Key));
-        TestAssert.True(!PlaybackController.IsArtistRadioActionValid(PlaybackController.ArtistRadioAction.Remove, onlyTrack, artist.Key));
-        var ticket = new PlaybackController.RadioIntent(3, active, active);
-        TestAssert.True(!PlaybackController.MatchesRadioPreparation(ticket, 4, onlyTrack));
-        TestAssert.True(!PlaybackController.MatchesCommittedRadioPlan(ticket, onlyTrack));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: station memory records only committed source removals and bounds history", Group = TestGroups.Playlists)]
-    public static Task TestRadioMemoryCommittedEditAsync()
-    {
-        var sources = new[] { "a", "b", "c", "d", "e" }.Select(id => RadioSource.Single(Track(id))).ToArray();
-        var station = new RadioSession(sources);
-        var owner = new RadioOwnerContext("guest", false);
-        var memory = new RadioMemoryState();
-        memory.Synchronize(station, owner);
-        var draft = station.Edit(sources[..4], true)!;
-        TestAssert.Equal(station.StationId, draft.StationId);
-        TestAssert.Equal(station.StationId, (station with { Round = 4 }).StationId);
-        TestAssert.True(station.StationId != new RadioSession(sources).StationId);
-        TestAssert.True(!PlaybackController.MatchesRadioPreparation(new(3, station, station, owner), 3, new(sources)));
-        TestAssert.Equal(0, memory.Snapshot(station, draft, owner, false).RemovedSources.Count);
-        TestAssert.Equal(0, memory.Snapshot(station, station, owner, true).RemovedSources.Count); // Canceled draft.
-
-        memory.CommitEdit(station, draft, owner);
-        var snapshot = memory.Snapshot(draft, draft, owner, true);
-        TestAssert.Equal(3, snapshot.RemovedSources.Count);
-        TestAssert.True(snapshot.RemovedSources.Select(item => item.Source).SequenceEqual(sources[..3]));
-        var token = snapshot.RemovedSources[0];
-        TestAssert.True(memory.CanRestore(token, draft, draft, owner, true));
-        TestAssert.True(!memory.CanRestore(token with { }, draft, draft, owner, true)); // A copied/stale token is not authority.
-        TestAssert.True(!memory.CanRestore(token, draft, draft, owner, false));
-        var restoreDraft = draft.Edit([token.Source], false)!;
-        TestAssert.True(!memory.CanRestore(token, draft, restoreDraft, owner, true));
-        TestAssert.True(memory.CanRestore(token, draft, draft, owner, true)); // Failed restore did not consume it.
-        memory.CommitEdit(draft, restoreDraft, owner);
-        TestAssert.True(!memory.CanRestore(token, restoreDraft, restoreDraft, owner, true));
-        TestAssert.Equal(2, memory.Snapshot(restoreDraft, restoreDraft, owner, true).RemovedSources.Count);
-
-        var removeAgain = restoreDraft.Edit([token.Source], true)!;
-        memory.CommitEdit(restoreDraft, removeAgain, owner);
-        var newToken = memory.Snapshot(removeAgain, removeAgain, owner, true).RemovedSources[0];
-        TestAssert.True(newToken.Source == token.Source && !ReferenceEquals(token, newToken));
-        TestAssert.True(!memory.CanRestore(token, removeAgain, removeAgain, owner, true));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: station memory tracks only explicit current-track events and ordered local like completions", Group = TestGroups.Playlists)]
-    public static Task TestRadioMemoryExplicitEvidenceAsync()
-    {
-        var a = ArtistTrack("aaaaaaaaaaa");
-        var b = ArtistTrack("bbbbbbbbbbb");
-        var c = ArtistTrack("ccccccccccc");
-        var station = new RadioSession([RadioSource.Single(ArtistTrack("ddddddddddd"))]);
-        var owner = new RadioOwnerContext("guest", false);
-        var memory = new RadioMemoryState();
-        a.IsLiked = true;
-        TestAssert.Equal(0, memory.Snapshot(station, station, owner, true).TrackSuggestions.Count);
-        TestAssert.True(memory.CaptureLike(station, owner, a, b.Id) == null);
-        var failed = memory.CaptureLike(station, owner, a, a.Id)!.Value;
-        memory.DropLike(failed);
-        TestAssert.True(!memory.CompleteLike(failed, station, owner, a, true, true));
-
-        var old = memory.CaptureLike(station, owner, a, a.Id)!.Value;
-        var newer = memory.CaptureLike(station, owner, a, a.Id)!.Value;
-        TestAssert.True(!memory.CompleteLike(old, station, owner, a, true, false));
-        TestAssert.True(!memory.CompleteLike(newer, station, owner, a, false, false));
-        var like = memory.CaptureLike(station, owner, a, a.Id)!.Value;
-        TestAssert.True(memory.CompleteLike(like, station with { Round = 2 }, owner, a, true, true));
-        var liked = memory.Snapshot(station, station, owner, true).TrackSuggestions[0];
-        TestAssert.Equal(RadioMemoryReason.Liked, liked.Reason);
-        TestAssert.True(memory.RecordRepeat(station, owner, a));
-        TestAssert.True(!memory.CanRestore(liked, station, station, owner, true)); // Reason changed; old token is stale.
-        var unlike = memory.CaptureLike(station, owner, a, b.Id)!.Value;
-        TestAssert.True(memory.CompleteLike(unlike, station, owner, a, false, false));
-        TestAssert.Equal(RadioMemoryReason.Repeated, memory.Snapshot(station, station, owner, true).TrackSuggestions[0].Reason);
-
-        TestAssert.True(memory.RecordRepeat(station, owner, b));
-        TestAssert.True(memory.RecordRepeat(station, owner, c));
-        var bounded = memory.Snapshot(station, station, owner, true).TrackSuggestions;
-        TestAssert.True(bounded.Select(item => item.Source.Key).SequenceEqual([c.Id, b.Id]));
-        var seed = station.Sources[0].Tracks[0];
-        TestAssert.True(!memory.RecordRepeat(station, owner, seed));
-        var seedLike = memory.CaptureLike(station, owner, seed, seed.Id)!.Value;
-        TestAssert.True(!memory.CompleteLike(seedLike, station, owner, seed, true, true));
-        TestAssert.True(memory.Snapshot(station, station, owner, true).TrackSuggestions
-            .Select(item => item.Source.Key).SequenceEqual([c.Id, b.Id]));
-        var active = station.Edit([RadioSource.Single(c)], false)!;
-        TestAssert.Equal(1, memory.Snapshot(station, active, owner, false).TrackSuggestions.Count);
-        TestAssert.Equal(2, memory.Snapshot(station, station, owner, true).TrackSuggestions.Count); // Failed add keeps evidence.
-        memory.CommitEdit(station, active, owner);
-        TestAssert.True(memory.Snapshot(active, active, owner, true).TrackSuggestions.All(item => item.Source.Key != c.Id));
-        TestAssert.True(memory.RecordRepeat(active, owner, a));
-        TestAssert.True(memory.Snapshot(active, active, owner, true).TrackSuggestions
-            .Select(item => item.Source.Key).SequenceEqual([a.Id, b.Id]));
-        var removed = active.Edit([RadioSource.Single(c)], true)!;
-        memory.CommitEdit(active, removed, owner);
-        TestAssert.True(!memory.RecordRepeat(removed, owner, c));
-        var afterRemoval = memory.Snapshot(removed, removed, owner, true);
-        TestAssert.Equal(c.Id, afterRemoval.RemovedSources[0].Source.Key);
-        TestAssert.True(afterRemoval.TrackSuggestions.Select(item => item.Source.Key).SequenceEqual([a.Id, b.Id]));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: newly committed queue must match the captured playback track before recording evidence", Group = TestGroups.Playlists)]
-    public static Task TestRadioMemoryCurrentCaptureAsync()
-    {
-        var old = ArtistTrack("aaaaaaaaaaa");
-        var next = ArtistTrack("bbbbbbbbbbb");
-        var station = new RadioSession([RadioSource.Single(next)]);
-        TrackInfo[] queue = [next, old];
-        TestAssert.True(!PlaybackEngine.IsRadioMemoryCurrent(station, queue, 0, old));
-        TestAssert.True(!PlaybackEngine.IsRadioMemoryCurrent(station, queue, -1, next));
-        TestAssert.True(!PlaybackEngine.IsRadioMemoryCurrent(station, queue, 2, next));
-        TestAssert.True(!PlaybackEngine.IsRadioMemoryCurrent(station, queue, 0, null));
-        TestAssert.True(!PlaybackEngine.IsRadioMemoryCurrent(null, queue, 0, next));
-        TestAssert.True(PlaybackEngine.IsRadioMemoryCurrent(station, queue, 0, next));
-        TestAssert.True(PlaybackEngine.IsRadioMemoryCurrent(station, queue, 1, old));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: confirmed external unlike revokes only the recorded like, never repeat", Group = TestGroups.Playlists)]
-    public static Task TestRadioMemoryExternalUnlikeAsync()
-    {
-        var a = ArtistTrack("aaaaaaaaaaa");
-        var b = ArtistTrack("bbbbbbbbbbb");
-        var station = new RadioSession([RadioSource.Single(b)]);
-        var owner = new RadioOwnerContext("guest", false);
-        var memory = new RadioMemoryState();
-        a.IsLiked = true;
-        TestAssert.True(!memory.RevokeUnliked(station, owner, a)); // Passive positive state never creates evidence.
-        var like = memory.CaptureLike(station, owner, a, a.Id)!.Value;
-        TestAssert.True(memory.CompleteLike(like, station, owner, a, true, true));
-        TestAssert.True(memory.RecordRepeat(station, owner, a));
-        var pending = memory.CaptureLike(station, owner, a, a.Id)!.Value;
-        a.IsLiked = false;
-        TestAssert.True(!memory.RevokeUnliked(station, owner)); // Do not observe optimism while explicit local write is pending.
-        memory.DropLike(pending);
-        TestAssert.True(!memory.RevokeUnliked(station, owner, b)); // Unrelated track notification.
-        TestAssert.True(memory.RevokeUnliked(station, owner)); // A confirmed liked-playlist removal.
-        TestAssert.Equal(RadioMemoryReason.Repeated, memory.Snapshot(station, station, owner, true).TrackSuggestions[0].Reason);
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: station memory rejects old accounts, ended stations and pending like tickets", Group = TestGroups.Playlists)]
-    public static Task TestRadioMemoryContextAsync()
-    {
-        var a = ArtistTrack("aaaaaaaaaaa");
-        var seed = RadioSource.Single(ArtistTrack("bbbbbbbbbbb"));
-        var station = new RadioSession([seed]);
-        var guest = new RadioOwnerContext("guest", false);
-        var loggingIn = new RadioOwnerContext("guest", true);
-        TestAssert.True(guest != loggingIn); // Profile can still be guest while actual authorization changes.
-        var memory = new RadioMemoryState();
-        memory.RecordRepeat(station, guest, a);
-        var token = memory.Snapshot(station, station, guest, true).TrackSuggestions[0];
-        var like = memory.CaptureLike(station, guest, a, a.Id)!.Value;
-        TestAssert.True(!memory.CanRestore(token, station, station, loggingIn, true));
-        TestAssert.True(!memory.CompleteLike(like, station, loggingIn, a, true, true));
-        TestAssert.True(!memory.RecordRepeat(station, loggingIn, a));
-        TestAssert.Equal(Guid.Empty, memory.Snapshot(station, station, loggingIn, true).StationId);
-
-        var newStation = new RadioSession([seed]);
-        TestAssert.True(memory.RecordRepeat(newStation, loggingIn, a));
-        var second = memory.Snapshot(newStation, newStation, loggingIn, true).TrackSuggestions[0];
-        TestAssert.True(!memory.CanRestore(token, newStation, newStation, loggingIn, true));
-        TestAssert.True(memory.CanRestore(second, newStation, newStation, loggingIn, true));
-        memory.Synchronize(null, loggingIn);
-        TestAssert.Equal(Guid.Empty, memory.Snapshot(null, null, loggingIn, true).StationId);
-        TestAssert.True(!memory.CanRestore(second, null, null, loggingIn, true));
-        var third = new RadioSession([seed]);
-        TestAssert.Equal(0, memory.Snapshot(third, third, loggingIn, true).TrackSuggestions.Count);
         return Task.CompletedTask;
     }
 
@@ -600,14 +446,14 @@ public static class RadioQueueTests
         var next = Track("next");
         var seed = Track("seed");
         var owner = new RadioOwnerContext("guest", false);
-        var station = new RadioSession([RadioSource.Single(seed)]) { Owner = owner };
+        var station = new RadioSession(RadioAnchor.ForTrack(seed)) { Owner = owner };
         List<TrackInfo> queue = [played, current, manual, automaticBad, next, seed];
         HashSet<TrackInfo> automatic = new(ReferenceEqualityComparer.Instance) { played, current, automaticBad, next };
         Dictionary<string, RadioExcludedTrack> rejected = new(StringComparer.Ordinal);
         var ticket = new RadioExclusionTicket(station, automaticBad, automaticBad.Id, 7, owner);
         TestAssert.True(PlaybackEngine.CanExcludeRadioTrack(ticket, station, 7, queue, 1, current, rejected));
         TestAssert.True(!PlaybackEngine.CanExcludeRadioTrack(ticket, station, 8, queue, 1, current, rejected));
-        TestAssert.True(!PlaybackEngine.CanExcludeRadioTrack(ticket, station with { Round = 1 }, 7, queue, 1, current, rejected));
+        TestAssert.True(!PlaybackEngine.CanExcludeRadioTrack(ticket, station with { ContinuationToken = "changed" }, 7, queue, 1, current, rejected));
         TestAssert.True(!PlaybackEngine.CanExcludeRadioTrack(ticket with { Track = Track("bad") }, station, 7, queue, 1, current, rejected));
         TestAssert.True(!PlaybackEngine.CanExcludeRadioTrack(ticket, station, 7, queue, 1, played, rejected));
         var protectedSeed = new RadioExclusionTicket(station, seed, seed.Id, 7, owner);
@@ -621,9 +467,9 @@ public static class RadioQueueTests
         TestAssert.True(!PlaybackEngine.RemoveExcludedFutureAutomatic(queue, 1, automatic, current.Id));
         TestAssert.True(!PlaybackEngine.RemoveExcludedFutureAutomatic(queue, 1, automatic, played.Id));
         TestAssert.True(queue.SequenceEqual([played, current, manual, next, seed]));
-        TestAssert.True(PlaybackEngine.CanUndoRadioExclusion(item, station with { Round = 2 }, rejected));
+        TestAssert.True(PlaybackEngine.CanUndoRadioExclusion(item, station with { ContinuationToken = "changed" }, rejected));
         TestAssert.True(!PlaybackEngine.CanUndoRadioExclusion(item with { }, station, rejected));
-        TestAssert.True(!PlaybackEngine.CanUndoRadioExclusion(item, new RadioSession(station.Sources), rejected));
+        TestAssert.True(!PlaybackEngine.CanUndoRadioExclusion(item, new RadioSession(station.Anchor), rejected));
         return Task.CompletedTask;
     }
 
@@ -636,7 +482,7 @@ public static class RadioQueueTests
         var removedNormally = Track("removed");
         var good = Track("good");
         var owner = new RadioOwnerContext("guest", false);
-        var station = new RadioSession([RadioSource.Single(current)]) { Owner = owner };
+        var station = new RadioSession(RadioAnchor.ForTrack(current)) { Owner = owner };
         var item = new RadioExcludedTrack(station.StationId, bad, bad.Id, owner, 1);
         Dictionary<string, RadioExcludedTrack> explicitRejected = new(StringComparer.Ordinal)
         {
@@ -652,9 +498,6 @@ public static class RadioQueueTests
         TestAssert.True(!PlaybackEngine.ApplyRadioTail(queue, 0, QueueSource.EmptyManual, automatic,
             ordinaryRejected, [bad, otherBad, removedNormally], append: false, reset: false, explicitRejected.Keys));
         TestAssert.True(explicitRejected.ContainsKey(bad.Id)); // No successful source commit yet.
-        var playlist = new RadioSource("playlist:p", "playlist", [bad], RadioSourceKind.Playlist);
-        PlaybackEngine.CommitRadioExclusions(explicitRejected, station.Edit([playlist], false), reset: false);
-        TestAssert.True(explicitRejected.ContainsKey(bad.Id)); // A group is not an explicit direct-track override.
         TestAssert.True(PlaybackEngine.CanUndoRadioExclusion(item, station, explicitRejected));
         explicitRejected.Remove(item.TrackId);
         TestAssert.True(queue.SequenceEqual([current, good])); // Undo permits future suggestions, not insertion.
@@ -664,30 +507,8 @@ public static class RadioQueueTests
         TestAssert.True(ordinaryRejected.Contains(removedNormally.Id));
 
         explicitRejected.Add(bad.Id, item);
-        var draft = station.Edit([RadioSource.Single(bad)], false)!;
-        TestAssert.True(explicitRejected.ContainsKey(bad.Id)); // A failed/canceled draft does not override.
-        PlaybackEngine.CommitRadioExclusions(explicitRejected, draft, reset: false);
-        TestAssert.True(!explicitRejected.ContainsKey(bad.Id) && explicitRejected.ContainsKey(otherBad.Id));
-        TestAssert.True(ordinaryRejected.Contains(removedNormally.Id));
-        PlaybackEngine.CommitRadioExclusions(explicitRejected, new RadioSession(station.Sources), reset: true);
+        PlaybackEngine.CommitRadioExclusions(explicitRejected, new RadioSession(station.Anchor), reset: true);
         TestAssert.Equal(0, explicitRejected.Count);
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: station exclusion removes positive memory evidence and invalidates a pending like", Group = TestGroups.Playlists)]
-    public static Task TestRadioExclusionMemoryAsync()
-    {
-        var selected = ArtistTrack("aaaaaaaaaaa");
-        var station = new RadioSession([RadioSource.Single(ArtistTrack("bbbbbbbbbbb"))]);
-        var owner = new RadioOwnerContext("guest", false);
-        var memory = new RadioMemoryState();
-        TestAssert.True(memory.RecordRepeat(station, owner, selected));
-        var token = memory.Snapshot(station, station, owner, true).TrackSuggestions[0];
-        var like = memory.CaptureLike(station, owner, selected, selected.Id)!.Value;
-        memory.SuppressTrack(station, owner, selected.Id);
-        TestAssert.True(!memory.CanRestore(token, station, station, owner, true));
-        TestAssert.True(!memory.CompleteLike(like, station, owner, selected, true, true));
-        TestAssert.Equal(0, memory.Snapshot(station, station, owner, true).TrackSuggestions.Count);
         return Task.CompletedTask;
     }
 
@@ -699,7 +520,7 @@ public static class RadioQueueTests
         var current = Track("current");
         var raw = Track("raw");
         var canonicalRow = Track("raw");
-        var station = new RadioSession([RadioSource.Single(current)]) { Owner = owner };
+        var station = new RadioSession(RadioAnchor.ForTrack(current)) { Owner = owner };
         var rejected = new Dictionary<string, RadioExcludedTrack>(StringComparer.Ordinal);
         TrackInfo[] queue = [current, raw];
         var ticket = PlaybackEngine.CreateRadioExclusionTicket(station, station, 7, owner, queue, 0,
@@ -709,7 +530,7 @@ public static class RadioQueueTests
         TestAssert.True(!PlaybackEngine.CanExcludeRadioTrack(ticket, station, 7, [current, canonicalRow], 0, current, rejected));
         TestAssert.True(PlaybackEngine.CreateRadioExclusionTicket(station, station, 7, login, queue, 0,
             current, rejected, canonicalRow.Id) == null);
-        var replacement = new RadioSession(station.Sources) { Owner = owner };
+        var replacement = new RadioSession(station.Anchor) { Owner = owner };
         TestAssert.True(PlaybackEngine.CreateRadioExclusionTicket(replacement, station, 7, owner, queue, 0,
             current, rejected, canonicalRow.Id) == null); // Old displayed queue/hover scope.
         TestAssert.True(!PlaybackEngine.CanExcludeRadioTrack(ticket, replacement, 7, queue, 0, current, rejected));
@@ -720,36 +541,8 @@ public static class RadioQueueTests
         TestAssert.Equal(0, PlaybackEngine.ScopedRadioExclusionIds(rejected.Values, station, login).Count());
         TestAssert.Equal(0, PlaybackEngine.ScopedRadioExclusionIds(rejected.Values, replacement, owner).Count());
         TestAssert.True(!PlaybackEngine.CanUndoRadioExclusion(old, station with { Owner = login }, rejected));
-        TestAssert.Equal(owner, station.Edit([RadioSource.Single(raw)], false)!.Owner);
-        TestAssert.Equal(owner, (station with { Round = 4 }).Owner);
-        var memory = new RadioMemoryState();
-        TestAssert.Equal(Guid.Empty, memory.Snapshot(station, station, login, true).StationId); // Even first observation cannot bind old station to new owner.
         return Task.CompletedTask;
     }
-    [TestMethod(TestCategory.Unit, "Radio: independent source visit cursors cover aligned groups and skip excluded group recordings", Group = TestGroups.Playlists)]
-    public static Task TestRadioIndependentVisitsAsync()
-    {
-        var groups = Enumerable.Range(0, 4)
-            .Select(i => new RadioSource($"playlist:{i}", $"playlist {i}",
-                Enumerable.Range(0, 4).Select(j => Seed(i * 4 + j)).ToArray(), RadioSourceKind.Playlist)).ToArray();
-        var station = new RadioSession(groups);
-        for (int i = 0; i < groups.Length; i++)
-        {
-            var seen = Enumerable.Range(0, 16)
-                .SelectMany(round => (station with { Round = round }).SeedGroups())
-                .Where(seed => seed.SourceIndex == i).Select(seed => seed.Track.Id).ToHashSet(StringComparer.Ordinal);
-            TestAssert.True(seen.SetEquals(groups[i].Tracks.Select(track => track.Id)));
-        }
-
-        HashSet<string> rejected = [groups[0].Tracks[0].Id, groups[0].Tracks[1].Id];
-        TestAssert.True(Enumerable.Range(0, 16).SelectMany(round => (station with { Round = round }).SeedGroups(rejected))
-            .All(seed => !rejected.Contains(seed.Track.Id)));
-        var anchor = station.Edit([RadioSource.Single(groups[0].Tracks[0])], remove: false)!;
-        TestAssert.Equal(station.StationId, anchor.StationId);
-        TestAssert.True(anchor.SeedGroups(rejected).Any(seed => seed.SourceIndex == 0 && seed.Track.Id == groups[0].Tracks[0].Id));
-        return Task.CompletedTask;
-    }
-
     [TestMethod(TestCategory.Unit, "Radio: limit follows live filtering and reserve contains only eligible unqueued candidates", Group = TestGroups.Playlists)]
     public static Task TestRadioCandidateLimitAsync()
     {
@@ -770,147 +563,6 @@ public static class RadioQueueTests
         TestAssert.True(reserve.SequenceEqual(valid.Skip(PlaybackEngine.RadioPageSize).Take(PlaybackEngine.RadioReserveLimit)));
         TestAssert.True(reserve.All(track => !queue.Any(item => item.Id == track.Id)));
 
-        // The controller must keep candidates after the original page-size cutoff for final admission.
-        var seed = RadioSource.Single(Seed(1));
-        var station = new RadioSession([seed]);
-        Dictionary<string, List<TrackInfo>> pages = new() { [seed.Key] = page };
-        var pooled = RadioSession.MixSuggestions(station.SeedGroups(), pages, [], int.MaxValue);
-        TestAssert.True(pooled.SequenceEqual(page));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: same metadata yields bounded, repeatable discovery across station starts and refreshes", Group = TestGroups.Playlists)]
-    public static Task TestRadioDiscoveryBandsAsync()
-    {
-        var seed = Seed(140);
-        var ranked = Enumerable.Range(0, 24).Select(i => Track($"rank-{i}")).ToArray();
-        var station = new RadioSession([RadioSource.Single(seed)]) { StationId = Guid.Empty };
-
-        List<TrackInfo> Mix(RadioSession plan, RadioWork work)
-        {
-            var page = ranked.ToList();
-            plan.VaryDiscoveryPage(page, seed.Id, work);
-            Dictionary<string, List<TrackInfo>> pages = new() { [seed.Id] = page };
-            var round = new RadioFetchedRound(plan.SeedGroups().ToArray(), pages, new HashSet<string> { seed.Id }, []);
-            var mixed = round.Mix(plan, new HashSet<string>());
-            TestAssert.True(round.Mix(plan, new HashSet<string>()).SequenceEqual(mixed));
-            return mixed;
-        }
-
-        var first = Mix(station, RadioWork.Starting);
-        TestAssert.True(first.SequenceEqual(Mix(station, RadioWork.Starting)));
-        TestAssert.True(first.ToHashSet().SetEquals(ranked));
-        HashSet<TrackInfo> lead = [];
-        for (int i = 0; i < 6; i++)
-        {
-            var next = Mix(station with { Round = i }, RadioWork.Refreshing);
-            TestAssert.True(lead.Add(next[0]));
-            for (int j = 0; j < next.Count; j++)
-                TestAssert.Equal(j / 6, Array.IndexOf(ranked, next[j]) / 6);
-        }
-
-        // Six-wide rank bands straddle the real twenty-slot cutoff, not just rearrange the same top twenty.
-        var autos = new HashSet<TrackInfo>(ReferenceEqualityComparer.Instance);
-        var initial = PlaybackEngine.ComposeRadio([], -1, QueueSource.EmptyManual, autos, [seed, .. first], 1);
-        TestAssert.True(ReferenceEquals(seed, initial[0]));
-        var initialIds = initial.Skip(1).ToHashSet();
-        bool differentSelection = false;
-        for (int i = 1; i <= 8; i++)
-        {
-            var other = station with { StationId = new Guid(i, 0, 0, new byte[8]) };
-            var otherQueue = PlaybackEngine.ComposeRadio([], -1, QueueSource.EmptyManual, autos, [seed, .. Mix(other, RadioWork.Starting)], 1);
-            TestAssert.Equal(PlaybackEngine.RadioPageSize + 1, otherQueue.Count);
-            TestAssert.True(ReferenceEquals(seed, otherQueue[0]));
-            differentSelection |= !initialIds.SetEquals(otherQueue.Skip(1));
-        }
-        TestAssert.True(differentSelection);
-        foreach (var work in new[] { RadioWork.Adding, RadioWork.Background, RadioWork.Editing })
-            TestAssert.True(Mix(station, work).SequenceEqual(ranked));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: repeated identical pages reach new cohorts without cycling or shrinking a small pool", Group = TestGroups.Playlists)]
-    public static Task TestRadioDiscoveryHistoryAsync()
-    {
-        var seed = Seed(141);
-        var station = new RadioSession([RadioSource.Single(seed)]) { StationId = Guid.Empty };
-        var pool = Enumerable.Range(0, 80).Select(i => Track($"candidate-{i}")).ToArray();
-        var past = Track("past");
-        var manual = Track("manual");
-        var blocked = Track("station-rejected");
-        var source = QueueSource.EmptyManual;
-        HashSet<TrackInfo> automatic = new(pool.Take(20), ReferenceEqualityComparer.Instance);
-        List<TrackInfo> queue = [past, seed, pool[0], manual, .. pool.Skip(1).Take(19)];
-        HashSet<string> rejected = [blocked.Id];
-        var history = new RadioDiscoveryHistory();
-        var seen = automatic.ToHashSet();
-        for (int i = 1; i <= 3; i++)
-        {
-            var plan = station with { Round = i };
-            List<TrackInfo> page = [seed, manual, blocked, .. pool, pool[22]];
-            plan.VaryDiscoveryPage(page, seed.Id, RadioWork.Refreshing);
-            var round = new RadioFetchedRound(plan.SeedGroups().ToArray(),
-                new Dictionary<string, List<TrackInfo>> { [seed.Id] = page }, new HashSet<string> { seed.Id }, []);
-            var mixed = round.Mix(plan, rejected);
-            TestAssert.True(PlaybackEngine.ApplyRadioTail(queue, 1, source, automatic, rejected, mixed,
-                append: false, reset: false, requireNovel: true, discovery: history));
-            TestAssert.True(automatic.All(seen.Add));
-            TestAssert.True(queue[0] == past && queue[1] == seed && queue[3] == manual);
-            TestAssert.Equal(23, queue.Count);
-            TestAssert.True(!queue.Contains(blocked));
-        }
-
-        TestAssert.Equal(80, seen.Count);
-        Dictionary<string, int> ranks = new(StringComparer.Ordinal);
-        history.CopyRanksTo(ranks);
-        TestAssert.Equal(60, ranks.Count);
-        TestAssert.True(automatic.All(track => history.Rank(track.Id) == 0));
-        TestAssert.True(!ranks.ContainsKey(manual.Id) && !ranks.ContainsKey(seed.Id) && !ranks.ContainsKey(past.Id));
-        var retained = queue.ToArray();
-        TestAssert.True(!PlaybackEngine.ApplyRadioTail(queue, 1, source, automatic, rejected, retained,
-            append: false, reset: false, requireNovel: true, discovery: history));
-        TestAssert.True(queue.SequenceEqual(retained));
-        // A recently offered recording is still eligible if it is the only one available outside the live queue.
-        var returning = pool.First(track => history.Rank(track.Id) > 0);
-        TestAssert.True(PlaybackEngine.ApplyRadioTail(queue, 1, source, automatic, rejected, [blocked, returning],
-            append: false, reset: false, requireNovel: true, discovery: history));
-        TestAssert.Equal(retained.Length, queue.Count);
-        TestAssert.True(automatic.Contains(returning) && !queue.Contains(blocked) && queue[3] == manual);
-        // Only the three latest successful replacement batches survive, even after the pool is exhausted.
-        ranks.Clear();
-        history.CopyRanksTo(ranks);
-        TestAssert.True(ranks.Count is > 0 and <= 60);
-        history.Clear();
-        TestAssert.True(pool.All(track => history.Rank(track.Id) == 0));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: discovery interleaves artist, track and playlist, retaining unique eligible metadata", Group = TestGroups.Playlists)]
-    public static Task TestRadioDiscoverySourceMixAsync()
-    {
-        var artist = RadioSource.Artist(ArtistTrack("aaaaaaaaaaa"))!;
-        var track = RadioSource.Single(Seed(142));
-        var playlist = new RadioSource("playlist:p", "playlist", [Seed(143)], RadioSourceKind.Playlist);
-        var station = new RadioSession([artist, track, playlist]) { StationId = Guid.Empty };
-        var seeds = station.SeedGroups().ToArray();
-        var blocked = Track("blocked");
-        var common = Track("shared");
-        var eligible = Enumerable.Range(0, 3)
-            .Select(g => Enumerable.Range(0, 12).Select(i => Track($"group-{g}-{i}")).ToArray()).ToArray();
-        var pages = new Dictionary<string, List<TrackInfo>>(StringComparer.Ordinal);
-        foreach (var seed in seeds)
-        {
-            List<TrackInfo> page = [.. eligible[seed.SourceIndex], common, blocked, common, seed.Track];
-            station.VaryDiscoveryPage(page, seed.Track.Id, RadioWork.Starting);
-            pages.Add(seed.Track.Id, page);
-        }
-        TestAssert.Equal(3, pages.Count);
-        var round = new RadioFetchedRound(seeds, pages, seeds.Select(s => s.Track.Id).ToHashSet(StringComparer.Ordinal), []);
-        var mixed = round.Mix(station, new HashSet<string> { blocked.Id });
-        for (int i = 0; i < 18; i++) TestAssert.True(eligible[i % 3].Contains(mixed[i]));
-        TestAssert.Equal(37, mixed.Count);
-        TestAssert.Equal(1, mixed.Count(candidate => candidate == common));
-        TestAssert.True(!mixed.Contains(blocked) && seeds.All(seed => !mixed.Contains(seed.Track)));
         return Task.CompletedTask;
     }
 
@@ -947,8 +599,8 @@ public static class RadioQueueTests
     {
         var owner = new RadioOwnerContext("profile", true);
         var current = Seed(144);
-        var station = new RadioSession([RadioSource.Single(current)]) { Owner = owner };
-        var refreshed = station with { Round = 1 };
+        var station = new RadioSession(RadioAnchor.ForTrack(current)) { Owner = owner };
+        var refreshed = station with { ContinuationToken = "changed" };
         var old = Track("old-radio");
         var manual = Track("manual");
         var second = Track("second-old");
@@ -977,10 +629,7 @@ public static class RadioQueueTests
         TestAssert.True(Reserve(refreshed, append: false, reset: false, requireNovel: true, [freshSpare, spare])
             .SequenceEqual([freshSpare, spare]));
 
-        var edited = station.Edit([RadioSource.Single(Seed(145))], remove: false)!;
-        TestAssert.Equal(0, Reserve(edited, append: false, reset: false, requireNovel: false, page).Count);
-        TestAssert.Equal(0, Reserve(edited, append: false, reset: false, requireNovel: true, page).Count);
-        TestAssert.Equal(0, Reserve(new RadioSession(station.Sources) { Owner = owner },
+        TestAssert.Equal(0, Reserve(new RadioSession(station.Anchor) { Owner = owner },
             append: false, reset: true, requireNovel: true, page).Count);
         TestAssert.Equal(0, Reserve(refreshed with { Owner = new("other", true) },
             append: false, reset: false, requireNovel: true, page).Count);
@@ -1052,26 +701,6 @@ public static class RadioQueueTests
         return Task.CompletedTask;
     }
 
-    [TestMethod(TestCategory.Unit, "Radio: failed or empty round advances the next attempt without altering the committed station", Group = TestGroups.Playlists)]
-    public static Task TestRadioAttemptProgressAsync()
-    {
-        var owner = new RadioOwnerContext("fixture", true);
-        var station = new RadioSession([RadioSource.Single(Track("a")), RadioSource.Single(Track("b"))], Round: 2)
-            { Owner = owner };
-        TestAssert.Equal(3, PlaybackController.NextRadioRound(station, Guid.Empty, 99));
-        TestAssert.Equal(6, PlaybackController.NextRadioRound(station, station.StationId, 5));
-        TestAssert.Equal(2, station.Round);
-        var anchor = RadioSource.Single(Track("positive"));
-        var tuned = station.Edit([anchor], remove: false)!;
-        TestAssert.True(tuned.StationId == station.StationId && tuned.Owner == owner &&
-            tuned.Sources[0] == anchor && tuned.Sources.Count == 3 && tuned.Round == 0);
-        var captured = new PlaybackController.RadioIntent(7, station, station, owner);
-        TestAssert.True(PlaybackController.MatchesRadioPreparation(captured, 7, station with { Round = 3 }));
-        TestAssert.True(!PlaybackController.MatchesRadioPreparation(captured, 8, station));
-        TestAssert.True(!PlaybackController.MatchesRadioPreparation(captured, 7, new(station.Sources)));
-        return Task.CompletedTask;
-    }
-
     [TestMethod(TestCategory.Unit, "Radio: repeated losses restore a full page rather than targeting the already shrunken list", Group = TestGroups.Playlists)]
     public static Task TestRadioFeedbackRefillFloorAsync()
     {
@@ -1081,98 +710,6 @@ public static class RadioQueueTests
         TestAssert.Equal(40, PlaybackEngine.GetFeedbackRefillTarget(40, 39));
         TestAssert.Equal(0, PlaybackEngine.GetFeedbackRefillTarget(20, 20));
         TestAssert.Equal(0, PlaybackEngine.GetFeedbackRefillTarget(40, 40));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: hidden fallback prefers station evidence, avoids repeats, blocked/local/manual rows, then exhausts", Group = TestGroups.Playlists)]
-    public static Task TestRadioFallbackSeedSelectionAsync()
-    {
-        var played = ArtistTrack("yt_aaaaaaaaaaa");
-        var current = ArtistTrack("yt_bbbbbbbbbbb");
-        var ordinary = ArtistTrack("yt_ccccccccccc");
-        var favorite = ArtistTrack("yt_ddddddddddd");
-        var manual = ArtistTrack("yt_eeeeeeeeeee");
-        var local = Track("local");
-        List<TrackInfo> queue = [played, current, local, ordinary, manual, favorite];
-        HashSet<TrackInfo> automatic = new(ReferenceEqualityComparer.Instance) { played, ordinary, local, favorite };
-        HashSet<string> blocked = new(StringComparer.Ordinal) { played.Id };
-        HashSet<string> preferred = new(StringComparer.Ordinal) { favorite.Id, manual.Id };
-        TestAssert.True(ReferenceEquals(favorite,
-            PlaybackEngine.SelectRadioFallbackSeed(queue, 1, automatic, blocked, preferred)));
-        blocked.Add(favorite.Id);
-        TestAssert.True(ReferenceEquals(ordinary,
-            PlaybackEngine.SelectRadioFallbackSeed(queue, 1, automatic, blocked, preferred)));
-        blocked.Add(ordinary.Id);
-        TestAssert.True(PlaybackEngine.SelectRadioFallbackSeed(queue, 1, automatic, blocked, preferred) == null);
-        blocked.Clear();
-        blocked.Add(favorite.Id);
-        blocked.Add(ordinary.Id);
-        TestAssert.True(ReferenceEquals(played,
-            PlaybackEngine.SelectRadioFallbackSeed(queue, 1, automatic, blocked, preferred)));
-        TestAssert.True(PlaybackEngine.SelectRadioFallbackSeed(queue, -1, automatic, blocked, preferred) == null);
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: fallback append restores repeated exclusions without duplicate, manual or current mutation", Group = TestGroups.Playlists)]
-    public static Task TestRadioFallbackRestorationAsync()
-    {
-        var current = Track("current");
-        var manual = Track("manual");
-        var future = Enumerable.Range(0, 20).Select(i => Track($"auto-{i}")).ToArray();
-        List<TrackInfo> queue = [current, .. future.Take(5), manual, .. future.Skip(5)];
-        HashSet<TrackInfo> automatic = new(future, ReferenceEqualityComparer.Instance);
-        var rejected = future.Take(9).Select(track => track.Id).ToHashSet(StringComparer.Ordinal);
-        List<TrackInfo> reserve = [];
-        foreach (var id in rejected)
-            TestAssert.Equal(1, PlaybackEngine.ReplaceExcludedFutureAutomatic(queue, 0, automatic, id, reserve, [], rejected));
-        TestAssert.Equal(11, automatic.Count);
-        TestAssert.Equal(20, PlaybackEngine.GetFeedbackRefillTarget(12, 11));
-        var fresh = Enumerable.Range(0, 25).Select(i => Track($"new-{i}")).ToArray();
-        List<TrackInfo> repeatedPrimary = [.. future, current, manual];
-        TestAssert.True(!PlaybackEngine.ApplyRadioTail(queue, 0, QueueSource.EmptyManual, automatic, [], repeatedPrimary,
-            append: true, reset: false, rejected, limit: 9));
-        List<TrackInfo> fallbackPage = [.. repeatedPrimary, .. fresh, fresh[0]];
-        TestAssert.True(PlaybackEngine.ApplyRadioTail(queue, 0, QueueSource.EmptyManual, automatic, [], fallbackPage,
-            append: true, reset: false, rejected, limit: 9));
-        TestAssert.Equal(20, automatic.Count);
-        TestAssert.True(ReferenceEquals(queue[0], current) && ReferenceEquals(queue[1], manual));
-        TestAssert.True(queue.Skip(2).Take(11).SequenceEqual(future.Skip(9)));
-        TestAssert.True(queue.Skip(13).SequenceEqual(fresh.Take(9)));
-        TestAssert.True(!queue.Any(track => rejected.Contains(track.Id)));
-        TestAssert.Equal(queue.Count, queue.Select(track => track.Id).Distinct().Count());
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: multiple history restores remain admissible in one same-owner draft without duplicate or stale actions", Group = TestGroups.Playlists)]
-    public static Task TestRadioMultipleMemoryRestoresAsync()
-    {
-        var owner = new RadioOwnerContext("fixture", true);
-        var anchor = RadioSource.Single(Track("anchor"));
-        var first = RadioSource.Single(Track("first"));
-        var second = RadioSource.Single(Track("second"));
-        var original = new RadioSession([anchor, first, second]) { Owner = owner };
-        var committed = original.Edit([first, second], remove: true)!;
-        var memory = new RadioMemoryState();
-        memory.Synchronize(original, owner);
-        memory.CommitEdit(original, committed, owner);
-        var snapshot = memory.Snapshot(committed, committed, owner, true);
-        var firstItem = snapshot.RemovedSources.Single(item => item.Source.Key == first.Key);
-        var secondItem = snapshot.RemovedSources.Single(item => item.Source.Key == second.Key);
-        TestAssert.True(memory.CanRestore(firstItem, committed, committed, owner, true));
-        var pending = committed.Edit([firstItem.Source], remove: false)!;
-        bool canRestore = PlaybackController.CanRestoreRadioMemoryDuringEdit(RadioWork.Editing, committed, pending, owner);
-        TestAssert.True(canRestore);
-        TestAssert.True(!memory.CanRestore(firstItem, committed, pending, owner, canRestore));
-        TestAssert.True(memory.CanRestore(secondItem, committed, pending, owner, canRestore));
-        var combined = pending.Edit([secondItem.Source], remove: false)!;
-        TestAssert.Equal(3, combined.Sources.Count);
-        TestAssert.Equal(committed.StationId, combined.StationId);
-        TestAssert.True(!PlaybackController.CanRestoreRadioMemoryDuringEdit(RadioWork.Failed, committed, pending, owner));
-        TestAssert.True(!PlaybackController.CanRestoreRadioMemoryDuringEdit(RadioWork.Starting, committed, pending, owner));
-        TestAssert.True(!PlaybackController.CanRestoreRadioMemoryDuringEdit(RadioWork.Editing, committed,
-            new RadioSession([anchor]) { Owner = owner }, owner));
-        TestAssert.True(!PlaybackController.CanRestoreRadioMemoryDuringEdit(RadioWork.Editing, committed, pending,
-            new RadioOwnerContext("other", true)));
         return Task.CompletedTask;
     }
 
@@ -1211,10 +748,10 @@ public static class RadioQueueTests
     public static Task TestRadioGuardedEndAdmissionAsync()
     {
         var owner = new RadioOwnerContext("fixture", true);
-        var original = new RadioSession([RadioSource.Single(Track("source"))]) { Owner = owner };
-        var replacement = new RadioSession(original.Sources) { Owner = owner };
+        var original = new RadioSession(RadioAnchor.ForTrack(Track("source"))) { Owner = owner };
+        var replacement = new RadioSession(original.Anchor) { Owner = owner };
         TestAssert.True(PlaybackEngine.CanEndRadioStation(original, original.StationId, owner));
-        TestAssert.True(PlaybackEngine.CanEndRadioStation(original with { Round = 4 }, original.StationId, owner));
+        TestAssert.True(PlaybackEngine.CanEndRadioStation(original with { ContinuationToken = "changed" }, original.StationId, owner));
         TestAssert.True(!PlaybackEngine.CanEndRadioStation(replacement, original.StationId, owner));
         TestAssert.True(!PlaybackEngine.CanEndRadioStation(original, original.StationId,
             new RadioOwnerContext("other", true)));
@@ -1226,16 +763,14 @@ public static class RadioQueueTests
     public static Task TestRadioFeedbackDemandRebaseAsync()
     {
         var owner = new RadioOwnerContext("fixture", true);
-        var original = new RadioSession([RadioSource.Single(Track("source"))]) { Owner = owner };
-        var edited = original.Edit([RadioSource.Single(Track("another"))], remove: false)!;
-        TestAssert.True(!original.HasSameSources(edited));
-        // A successful source edit reuses only the numeric target; a canceled draft goes back
-        // to the original committed sources, also retaining that target.
+        var original = new RadioSession(RadioAnchor.ForTrack(Track("source"))) { Owner = owner };
+        var edited = original with { ActivePlaylistId = "different" };
+        // A filter change retains only the numeric target for the same station and owner.
         TestAssert.True(PlaybackController.CanRebaseFeedbackDemand(original, edited, 7, 7, owner));
         TestAssert.True(PlaybackController.CanRebaseFeedbackDemand(edited, original, 7, 7, owner));
         TestAssert.True(!PlaybackController.CanRebaseFeedbackDemand(original, edited, 7, 8, owner));
         TestAssert.True(!PlaybackController.CanRebaseFeedbackDemand(original, null, 7, 7, owner));
-        TestAssert.True(!PlaybackController.CanRebaseFeedbackDemand(original, new(edited.Sources) { Owner = owner }, 7, 7, owner));
+        TestAssert.True(!PlaybackController.CanRebaseFeedbackDemand(original, new(edited.Anchor) { Owner = owner }, 7, 7, owner));
         var otherOwner = new RadioOwnerContext("other", true);
         TestAssert.True(!PlaybackController.CanRebaseFeedbackDemand(original, edited with { Owner = otherOwner }, 7, 7, owner));
         TestAssert.True(!PlaybackController.CanRebaseFeedbackDemand(original, edited, 7, 7, otherOwner));
@@ -1245,28 +780,26 @@ public static class RadioQueueTests
     [TestMethod(TestCategory.Unit, "Radio: automatic maintenance cannot erase a failed manual request or a draft even on explicit feedback", Group = TestGroups.Playlists)]
     public static Task TestRadioDeferredRetryOwnershipAsync()
     {
-        TestAssert.True(PlaybackController.CanResumeDeferredRefill(RadioWork.Idle, false, null, false));
+        TestAssert.True(PlaybackController.CanResumeDeferredRefill(RadioWork.Idle, null, false));
         foreach (var status in new[] { RadioWork.Empty, RadioWork.Failed, RadioWork.Interrupted })
         {
             foreach (var action in new[] { RadioWork.Adding, RadioWork.Refreshing })
             {
-                TestAssert.True(!PlaybackController.CanResumeDeferredRefill(status, false, action, false));
-                TestAssert.True(PlaybackController.CanResumeDeferredRefill(status, false, action, true));
+                TestAssert.True(!PlaybackController.CanResumeDeferredRefill(status, action, false));
+                TestAssert.True(PlaybackController.CanResumeDeferredRefill(status, action, true));
             }
-            TestAssert.True(!PlaybackController.CanResumeDeferredRefill(status, true, RadioWork.Editing, false));
-            TestAssert.True(!PlaybackController.CanResumeDeferredRefill(status, true, RadioWork.Editing, true));
-            TestAssert.True(!PlaybackController.CanResumeDeferredRefill(status, false, RadioWork.Starting, true));
+            TestAssert.True(!PlaybackController.CanResumeDeferredRefill(status, RadioWork.Starting, true));
         }
-        TestAssert.True(!PlaybackController.CanResumeDeferredRefill(RadioWork.Editing, true, null, true));
-        TestAssert.True(!PlaybackController.CanResumeDeferredRefill(RadioWork.Background, false, null, true));
+        TestAssert.True(!PlaybackController.CanResumeDeferredRefill(RadioWork.Editing, null, true));
+        TestAssert.True(!PlaybackController.CanResumeDeferredRefill(RadioWork.Background, null, true));
         // Exclusion -> newer Refresh -> failure: retain the debt but preserve Refresh's retry.
         bool explicitPrivilege = PlaybackController.KeepFeedbackPrivilegeForRequest(RadioWork.Refreshing, true);
         TestAssert.True(!explicitPrivilege);
-        TestAssert.True(!PlaybackController.CanResumeDeferredRefill(RadioWork.Failed, false, RadioWork.Refreshing, explicitPrivilege));
+        TestAssert.True(!PlaybackController.CanResumeDeferredRefill(RadioWork.Failed, RadioWork.Refreshing, explicitPrivilege));
         TestAssert.True(PlaybackController.KeepFeedbackPrivilegeForRequest(RadioWork.Background, true));
         // Only a new explicit feedback action after Refresh's admission can supersede its retry.
         explicitPrivilege |= true;
-        TestAssert.True(PlaybackController.CanResumeDeferredRefill(RadioWork.Failed, false, RadioWork.Refreshing, explicitPrivilege));
+        TestAssert.True(PlaybackController.CanResumeDeferredRefill(RadioWork.Failed, RadioWork.Refreshing, explicitPrivilege));
         return Task.CompletedTask;
     }
 
@@ -1278,7 +811,7 @@ public static class RadioQueueTests
         var future = Track("future");
         var manual = Track("manual");
         var owner = new RadioOwnerContext("fixture", true);
-        var station = new RadioSession([RadioSource.Single(seed)]) { Owner = owner };
+        var station = new RadioSession(RadioAnchor.ForTrack(seed)) { Owner = owner };
         List<TrackInfo> queue = [seed, current, future, manual];
         HashSet<TrackInfo> automatic = new(ReferenceEqualityComparer.Instance) { current, future };
         Dictionary<string, RadioExcludedTrack> rejected = new(StringComparer.Ordinal);
@@ -1353,35 +886,6 @@ public static class RadioQueueTests
         return Task.CompletedTask;
     }
 
-    [TestMethod(TestCategory.Unit, "Radio: background request planning stops at actual novel gap, deduplicates recent primary success and retries failures", Group = TestGroups.Playlists)]
-    public static Task TestRadioBackgroundRequestPlanningAsync()
-    {
-        const long now = 10_000;
-        var current = Track("current");
-        var existing = Track("existing");
-        var excluded = Track("excluded");
-        var novelA = Track("novel-a");
-        var novelB = Track("novel-b");
-        List<TrackInfo> queue = [current, existing];
-        int requests = 0;
-        // Reserve filled the target, so background source lookup is not needed.
-        if (PlaybackController.ShouldFetchBackgroundPrimary(0, 0, now, null)) requests++;
-        TestAssert.Equal(0, requests);
-        var primary = new[] { novelA, novelB };
-        if (PlaybackController.ShouldFetchBackgroundPrimary(2, 0, now, null)) requests++;
-        int eligible = PlaybackEngine.CollectRadioReserve(primary, queue, [], [excluded.Id]).Count;
-        if (PlaybackController.ShouldFetchBackgroundPrimary(2, eligible, now, null)) requests++;
-        TestAssert.Equal(1, requests);
-        var duplicates = new[] { current, existing, excluded, Track("excluded") };
-        TestAssert.Equal(0, PlaybackEngine.CollectRadioReserve(duplicates, queue, [], [excluded.Id]).Count);
-        TestAssert.True(PlaybackController.ShouldFetchBackgroundPrimary(2, 0, now, null)); // No successful cache admits another source.
-        TestAssert.True(!PlaybackController.ShouldFetchBackgroundPrimary(2, 0, now, now - 1_000)); // Same recent successful seed.
-        TestAssert.True(PlaybackController.ShouldFetchBackgroundPrimary(2, 0, now, now - 5_000));
-        TestAssert.True(PlaybackController.ShouldFetchBackgroundPrimary(2, 1, now, null)); // Failed lookup never enters recent history.
-        TestAssert.Equal(1, PlaybackEngine.CollectRadioReserve([novelA, novelA, existing, excluded], queue, [], [excluded.Id]).Count);
-        return Task.CompletedTask;
-    }
-
     [TestMethod(TestCategory.Unit, "Radio: committed advance blocks rapid transport only for its exact successor, session and queue", Group = TestGroups.Playlists)]
     public static Task TestRadioPendingAdvanceIdentityAsync()
     {
@@ -1439,10 +943,10 @@ public static class RadioQueueTests
         TestAssert.True(queue.SequenceEqual([selectedCanonical, past, manual]));
         TestAssert.True(automatic.SetEquals([selectedCanonical]));
         var owner = new RadioOwnerContext("fixture", true);
-        var station = new RadioSession([RadioSource.Single(past)]) { Owner = owner };
+        var station = new RadioSession(RadioAnchor.ForTrack(past)) { Owner = owner };
         TestAssert.True(PlaybackEngine.CanApplyRadioFilteredSelection(station, station.StationId, owner, 7, 7, queue, selectedCanonical.Id));
         TestAssert.True(!PlaybackEngine.CanApplyRadioFilteredSelection(null, station.StationId, owner, 7, 7, queue, selectedCanonical.Id));
-        TestAssert.True(!PlaybackEngine.CanApplyRadioFilteredSelection(new RadioSession(station.Sources) { Owner = owner },
+        TestAssert.True(!PlaybackEngine.CanApplyRadioFilteredSelection(new RadioSession(station.Anchor) { Owner = owner },
             station.StationId, owner, 7, 7, queue, selectedCanonical.Id));
         TestAssert.True(!PlaybackEngine.CanApplyRadioFilteredSelection(station, station.StationId,
             new RadioOwnerContext("other", true), 7, 7, queue, selectedCanonical.Id));
@@ -1455,7 +959,7 @@ public static class RadioQueueTests
     public static async Task TestRadioDroppedCommandCompletionAsync()
     {
         var owner = new RadioOwnerContext("fixture", true);
-        var station = new RadioSession([RadioSource.Single(Track("source"))]) { Owner = owner };
+        var station = new RadioSession(RadioAnchor.ForTrack(Track("source"))) { Owner = owner };
         var firstTrack = Track("first");
         var secondTrack = Track("second");
         var first = new RadioExclusionTicket(station, firstTrack, firstTrack.Id, 7, owner, true, 1);
@@ -1475,128 +979,6 @@ public static class RadioQueueTests
         TestAssert.True(!PlaybackEngine.ClearDroppedRadioIntent(ref pending, first));
         TestAssert.True(PlaybackEngine.ClearDroppedRadioIntent(ref pending, second) && pending == null);
         queue.Writer.TryComplete();
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: reordering moves exact source objects and schedules next round from the new first source", Group = TestGroups.Playlists)]
-    public static Task TestRadioSourceReorderPlanAsync()
-    {
-        var owner = new RadioOwnerContext("fixture", true);
-        var first = RadioSource.Single(Seed(1));
-        var second = new RadioSource("playlist:p", "Playlist", [Seed(2), Seed(3)], RadioSourceKind.Playlist);
-        var third = RadioSource.Single(Seed(4));
-        var fourth = RadioSource.Single(Seed(5));
-        var station = new RadioSession([first, second, third, fourth], Round: 7) { Owner = owner };
-        var reordered = station.MoveSource(fourth.Key, 0)!;
-        TestAssert.True(reordered.Sources.SequenceEqual([fourth, first, second, third]));
-        TestAssert.True(ReferenceEquals(reordered.Sources[2], second));
-        TestAssert.True(ReferenceEquals(reordered.Sources[2].Tracks, second.Tracks));
-        TestAssert.True(station.Sources.SequenceEqual([first, second, third, fourth]));
-        TestAssert.Equal(station.StationId, reordered.StationId);
-        TestAssert.Equal(owner, reordered.Owner!.Value);
-        TestAssert.Equal(7, station.Round);
-        TestAssert.Equal(0, reordered.Round);
-        TestAssert.True(reordered.Title.StartsWith(fourth.Title, StringComparison.Ordinal));
-        var last = reordered.MoveSource(fourth.Key, 3)!;
-        TestAssert.True(last.Sources.SequenceEqual([first, second, third, fourth]));
-        TestAssert.True(station.MoveSource(first.Key, 0) == null);
-        TestAssert.True(station.MoveSource("missing", 0) == null);
-        TestAssert.True(station.MoveSource(first.Key, -1) == null);
-        TestAssert.True(station.MoveSource(first.Key, 4) == null);
-        TestAssert.Equal(0, PlaybackController.NextRadioRoundAfterReorder(reordered, reordered, station.StationId, 7));
-        TestAssert.True(reordered.Seeds().Select(track => track.Id).SequenceEqual(
-            new[] { fourth.Tracks[0].Id, first.Tracks[0].Id, second.Tracks[0].Id }));
-        TestAssert.Equal(1, PlaybackController.NextRadioRoundAfterReorder(reordered, null, reordered.StationId, 0));
-        TestAssert.Equal(8, PlaybackController.NextRadioRoundAfterReorder(station, reordered, station.StationId, 7));
-        TestAssert.True(PlaybackController.CanRebaseFeedbackDemand(station, reordered, 12, 12, owner));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: source reorder is local and admissible only for exact idle station owner/version/queue", Group = TestGroups.Playlists)]
-    public static Task TestRadioSourceReorderAdmissionAsync()
-    {
-        var owner = new RadioOwnerContext("fixture", true);
-        var other = new RadioOwnerContext("other", true);
-        var source = RadioSource.Single(Track("source"));
-        var second = RadioSource.Single(Track("second"));
-        var station = new RadioSession([source, second]) { Owner = owner };
-        TestAssert.True(PlaybackController.CanReorderRadioSourcesCore(station, owner, RadioWork.Idle, false, false, false));
-        foreach (RadioWork work in Enum.GetValues<RadioWork>())
-            if (work != RadioWork.Idle)
-                TestAssert.True(!PlaybackController.CanReorderRadioSourcesCore(station, owner, work, false, false, false));
-        TestAssert.True(!PlaybackController.CanReorderRadioSourcesCore(station, owner, RadioWork.Idle, true, false, false));
-        TestAssert.True(!PlaybackController.CanReorderRadioSourcesCore(station, owner, RadioWork.Idle, false, true, false));
-        TestAssert.True(!PlaybackController.CanReorderRadioSourcesCore(station, owner, RadioWork.Idle, false, false, true));
-        TestAssert.True(!PlaybackController.CanReorderRadioSourcesCore(station, other, RadioWork.Idle, false, false, false));
-        TestAssert.True(!PlaybackController.CanReorderRadioSourcesCore(new([source]) { Owner = owner },
-            owner, RadioWork.Idle, false, false, false));
-        TestAssert.True(PlaybackEngine.CanReorderRadioSourcePlan(station, station, 7, 7, owner));
-        TestAssert.True(!PlaybackEngine.CanReorderRadioSourcePlan(station, station, 7, 8, owner));
-        TestAssert.True(!PlaybackEngine.CanReorderRadioSourcePlan(station, station, 7, 7, other));
-        TestAssert.True(!PlaybackEngine.CanReorderRadioSourcePlan(station, station with { Round = 1 }, 7, 7, owner));
-        TestAssert.True(!PlaybackEngine.CanReorderRadioSourcePlan(station, null, 7, 7, owner));
-        var reordered = station.MoveSource(second.Key, 0)!;
-        TestAssert.True(!PlaybackEngine.CanReorderRadioSourcePlan(station, reordered, 7, 7, owner));
-        TestAssert.True(PlaybackEngine.CanReorderRadioSourcePlan(reordered, reordered, 7, 7, owner));
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: unusable and exhausted sources do not consume seed turns", Group = TestGroups.Playlists)]
-    public static Task TestRadioEligibleSourceSchedulingAsync()
-    {
-        var excluded = Seed(10);
-        var a = Seed(11);
-        var b = Seed(12);
-        var c = Seed(13);
-        var d = Seed(14);
-        var mixed = new RadioSource("playlist:mixed", "mixed",
-            [Track("local-first"), a, new TrackInfo { Id = "yt_x", Title = "invalid" }, b, Track("local-last"), c],
-            RadioSourceKind.Playlist);
-        var station = new RadioSession([RadioSource.Single(Track("local-only")),
-            new RadioSource("playlist:exhausted", "exhausted", [excluded], RadioSourceKind.Playlist),
-            mixed, RadioSource.Single(d)]);
-        HashSet<string> rejected = [excluded.Id];
-        var seeds = station.SeedGroups(rejected).ToArray();
-        TestAssert.True(seeds.Select(seed => seed.SourceIndex).SequenceEqual([2, 3, 2]));
-        TestAssert.True(seeds.Select(seed => seed.Track).SequenceEqual([a, d, b]));
-        TestAssert.True((station with { Round = 1 }).SeedGroups(rejected).Select(seed => seed.SourceIndex)
-            .SequenceEqual([3, 2, 2]));
-        var seen = Enumerable.Range(0, 6).SelectMany(round => (station with { Round = round }).SeedGroups(rejected))
-            .Select(seed => seed.Track.Id).ToHashSet(StringComparer.Ordinal);
-        TestAssert.True(seen.SetEquals([a.Id, b.Id, c.Id, d.Id]));
-        var anchored = new RadioSession([RadioSource.Single(excluded), mixed]);
-        TestAssert.True(anchored.SeedGroups(rejected).Any(seed => seed.Track == excluded));
-        TestAssert.True(!new RadioSession([RadioSource.Single(Track("local"))]).SeedGroups().Any());
-        return Task.CompletedTask;
-    }
-
-    [TestMethod(TestCategory.Unit, "Radio: late exclusion discards its representative page before deduplication", Group = TestGroups.Playlists)]
-    public static Task TestRadioLateRepresentativeExclusionAsync()
-    {
-        var rejectedSeed = Seed(20);
-        var liveSeed = Seed(21);
-        var common = Track("common");
-        var rejectedOnly = Track("rejected-only");
-        var liveOnly = Track("live-only");
-        var fallbackOnly = Track("fallback");
-        var fallbackSeed = Seed(22);
-        var plan = new RadioSession([
-            new RadioSource("playlist:p", "playlist", [rejectedSeed], RadioSourceKind.Playlist),
-            RadioSource.Single(liveSeed)]);
-        var pages = new Dictionary<string, List<TrackInfo>>
-        {
-            [rejectedSeed.Id] = [rejectedOnly, common],
-            [liveSeed.Id] = [common, liveOnly],
-        };
-        var round = new RadioFetchedRound(plan.SeedGroups().ToArray(), pages,
-            new HashSet<string>(StringComparer.Ordinal), [(fallbackSeed, [fallbackOnly])]);
-        HashSet<string> rejected = [rejectedSeed.Id];
-        TestAssert.True(round.Mix(plan, rejected, _ => false).SequenceEqual([common, liveOnly]));
-        TestAssert.True(round.Mix(plan, rejected, seed => seed == fallbackSeed).SequenceEqual([common, liveOnly, fallbackOnly]));
-        // A newly selected direct track explicitly overrides its own feedback; a playlist membership does not.
-        var anchored = plan.Edit([RadioSource.Single(rejectedSeed)], remove: false)!;
-        TestAssert.True(round.Mix(anchored, rejected).Contains(rejectedOnly));
-        TestAssert.Equal(0, round.Excluded.Count);
-        return Task.CompletedTask;
     }
 
     [TestMethod(TestCategory.Unit, "Playback: stale queue objects cannot replace a live canonical owner decision or device settings", Group = TestGroups.Playlists)]
@@ -1656,7 +1038,7 @@ public static class RadioQueueTests
     public static Task TestRadioExhaustedAnchorAsync()
     {
         var last = Seed(30);
-        var station = new RadioSession([RadioSource.Single(last)]) { Owner = new("fixture", true) };
+        var station = new RadioSession(RadioAnchor.ForTrack(last)) { Owner = new("fixture", true) };
         TestAssert.True(PlaybackEngine.ShouldKeepExhaustedRadioAnchor(true, station, [last], 0, last));
         TestAssert.True(!PlaybackEngine.ShouldKeepExhaustedRadioAnchor(false, station, [last], 0, last));
         TestAssert.True(!PlaybackEngine.ShouldKeepExhaustedRadioAnchor(true, null, [last], 0, last));
@@ -1675,6 +1057,98 @@ public static class RadioQueueTests
         TestAssert.Equal(7, pauseEpoch);
         TestAssert.Equal(admittedSequence + 1, replaceSequence);
         TestAssert.True(!PlaybackEngine.CanApplyRadioTail(admittedSequence, replaceSequence, station, station, last, last));
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Radio: starting on active track replaces the entire queue around it", Group = TestGroups.Playlists)]
+    public static Task TestRadioStartReplacesEntireQueueAsync()
+    {
+        var before = Track("before");
+        var current = Track("current");
+        var manual = Track("manual");
+        var oldAuto = Track("old-auto");
+        var next = Track("next");
+        var recycled = Track("before");
+        var blank = new TrackInfo { Id = "blank", Title = "   " };
+        List<TrackInfo> queue = [before, current, manual, oldAuto];
+        HashSet<TrackInfo> automatic = new(ReferenceEqualityComparer.Instance) { oldAuto };
+        HashSet<string> rejected = ["before", "old-auto"];
+
+        // Empty or blank-only suggestions must not wipe the existing queue.
+        TestAssert.True(!PlaybackEngine.ApplyRadioTail(queue, 1, QueueSource.EmptyManual, automatic, rejected,
+            [Track("current"), blank], append: false, reset: true, replaceQueue: true));
+        TestAssert.True(queue.SequenceEqual([before, current, manual, oldAuto]));
+        TestAssert.Equal(2, rejected.Count);
+
+        // Starting radio creates a fresh [current, ..suggestions] queue without keeping old prefix or manual rows.
+        TestAssert.True(PlaybackEngine.ApplyRadioTail(queue, 1, QueueSource.EmptyManual, automatic, rejected,
+            [Track("current"), blank, next, Track("next"), recycled], append: false, reset: true, replaceQueue: true));
+        TestAssert.True(queue.SequenceEqual([current, next, recycled]));
+        TestAssert.True(ReferenceEquals(queue[0], current));
+        TestAssert.True(automatic.SetEquals([next, recycled]));
+        TestAssert.Equal(0, rejected.Count);
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Radio: auto re-seed prioritizes liked and early tracks while respecting exclusions and limits", Group = TestGroups.Playlists)]
+    public static Task TestRadioAutoReseedSelectionAsync()
+    {
+        static TrackInfo YtSeed(int id) => new() { Id = $"yt_{id:D11}", Title = $"seed-{id}" };
+        var anchor = YtSeed(1);
+        var unlikedEarly = YtSeed(2);
+        var dislikedLiked = YtSeed(3);
+        dislikedLiked.IsLiked = true;
+        dislikedLiked.IsDisliked = true;
+        var likedPlayed = YtSeed(4);
+        likedPlayed.IsLiked = true;
+        var excludedEarly = YtSeed(5);
+        var likedUpcoming = YtSeed(6);
+        likedUpcoming.IsLiked = true;
+        var tail = YtSeed(7);
+        var station = new RadioSession(RadioAnchor.ForTrack(anchor))
+        {
+            ActiveFilters = [YtmRadioFilterCatalog.TryGetKnown("eY", out var highEnergy) ? highEnergy : default]
+        };
+        TrackInfo[] queue = [anchor, unlikedEarly, dislikedLiked, likedPlayed, excludedEarly, likedUpcoming, tail];
+        HashSet<string> excluded = [excludedEarly.Id];
+
+        // Liked played track wins over unliked early track and upcoming tracks, preserving active filters.
+        var first = PlaybackController.SelectAutoReseedPlan(station, queue, currentIndex: 4, excluded);
+        TestAssert.True(first != null);
+        TestAssert.Equal(likedPlayed.GetRawId(), first!.Value.SeedVideoId);
+        TestAssert.True(first.Value.Plan.ActivePlaylistId.StartsWith(YtmRadioPlaylistIdBuilder.FilteredMixPrefix, StringComparison.Ordinal));
+        TestAssert.True(first.Value.Plan.UsedReseedVideoIds.SequenceEqual([likedPlayed.GetRawId()]));
+
+        // After using liked played, liked upcoming wins next.
+        var second = PlaybackController.SelectAutoReseedPlan(first.Value.Plan, queue, currentIndex: 4, excluded);
+        TestAssert.True(second != null);
+        TestAssert.Equal(likedUpcoming.GetRawId(), second!.Value.SeedVideoId);
+
+        // Once likes are exhausted, earliest valid played track wins (not the last track).
+        var third = PlaybackController.SelectAutoReseedPlan(second.Value.Plan, queue, currentIndex: 4, excluded);
+        TestAssert.True(third != null);
+        TestAssert.Equal(unlikedEarly.GetRawId(), third!.Value.SeedVideoId);
+
+        // Respects the per-station auto re-seed cap.
+        var capped = station with { UsedReseedVideoIds = Enumerable.Range(0, PlaybackController.MaxAutoReseedsPerStation).Select(i => $"vid{i:D8}").ToArray() };
+        TestAssert.True(PlaybackController.SelectAutoReseedPlan(capped, queue, currentIndex: 4, excluded) == null);
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Radio: novel candidate detection rejects duplicate, excluded, and blank pages", Group = TestGroups.Playlists)]
+    public static Task TestHasNovelRadioCandidateAsync()
+    {
+        var anchor = Track("anchor");
+        var queued = Track("queued");
+        var excluded = Track("excluded");
+        var blank = new TrackInfo { Id = "local_blank", Title = "   " };
+        var novel = Track("novel");
+        TrackInfo[] queue = [anchor, queued];
+        HashSet<string> excludedIds = [excluded.Id];
+
+        TestAssert.True(!PlaybackController.HasNovelRadioCandidate([], queue, excludedIds, null, anchor.Id, anchor.Id));
+        TestAssert.True(!PlaybackController.HasNovelRadioCandidate([anchor, queued, excluded, blank], queue, excludedIds, null, anchor.Id, anchor.Id));
+        TestAssert.True(PlaybackController.HasNovelRadioCandidate([anchor, queued, excluded, blank, novel], queue, excludedIds, null, anchor.Id, anchor.Id));
         return Task.CompletedTask;
     }
 

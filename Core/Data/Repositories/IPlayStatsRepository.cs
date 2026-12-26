@@ -62,6 +62,9 @@ public interface IPlayStatsRepository
         bool includeExcluded = false,
         CancellationToken ct = default);
 
+    /// <summary>Returns the ranked, eligible radio seed projection for one listening period.</summary>
+    Task<List<PeriodTrackAggregate>> GetTopRadioSeedsAsync(
+        string ownerId, long fromUtcMs, long toUtcMs, int limit, CancellationToken ct = default);
     Task<List<HourlyListeningBucket>> GetHourlyDistributionAsync(
         string ownerId,
         long fromUtcMs,

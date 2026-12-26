@@ -11,6 +11,8 @@ namespace LMP.UI.Controls;
 
 public partial class TrackListControl
 {
+    internal long ScrollIntentRevision => _snapScroll?.IntentRevision ?? 0;
+
     /// <summary>
     /// Provides ultra-smooth interpolation for ScrollViewer scrolling.
     /// Supports both mouse wheel scrolling (with accumulation) and smooth "catch-up"
@@ -32,9 +34,11 @@ public partial class TrackListControl
         #region Fields
 
         private readonly ScrollViewer _sv;
-        private readonly Action<TimeSpan> _frameCallback;
+        private readonly PageAnimationFrames _frames;
         private ScrollBar? _verticalScrollBar;
-        private TopLevel? _topLevel;
+        private long _intentRevision;
+        private bool _programmaticAnimation;
+        internal long IntentRevision => _intentRevision;
 
         private double _targetY;
         private double _currentY;
@@ -43,6 +47,9 @@ public partial class TrackListControl
         private bool _isDraggingScrollbar;
         private bool _disposed;
         private long _lastTickTimestamp;
+#if DEBUG
+        private long _lastJumpToZeroLogTick;
+#endif
 
         #endregion
 
@@ -53,10 +60,10 @@ public partial class TrackListControl
         public SnapScrollHelper(ScrollViewer sv)
         {
             _sv = sv;
-            _frameCallback = OnAnimationFrame;
+            _frames = new PageAnimationFrames(sv, OnAvailabilityChanged, OnAnimationFrame);
             _currentY = sv.Offset.Y;
             _targetY = _currentY;
-            _topLevel = TopLevel.GetTopLevel(sv);
+            _frames.Attach();
 
             sv.AddHandler(
                 PointerWheelChangedEvent,
@@ -77,15 +84,17 @@ public partial class TrackListControl
             double maxScroll = GetMaxScrollY();
             double clamped = Math.Clamp(targetY, 0, maxScroll);
 
+            _intentRevision++;
             if (!CanAnimate())
             {
-                JumpTo(clamped);
+                CancelAnimation();
                 return;
             }
 
             if (!_isAnimating)
                 _currentY = _sv.Offset.Y;
 
+            _programmaticAnimation = true;
             _targetY = clamped;
             StartAnimation();
         }
@@ -107,6 +116,7 @@ public partial class TrackListControl
         /// <param name="targetY">Target scroll Y coordinate.</param>
         public void JumpTo(double targetY)
         {
+            _intentRevision++;
             StopAnimation();
             double maxScroll = GetMaxScrollY();
             double clamped = Math.Clamp(targetY, 0, maxScroll);
@@ -120,6 +130,7 @@ public partial class TrackListControl
         private void InitializeScrollBar()
         {
             if (_disposed) return;
+            _frames.Attach();
 
             _verticalScrollBar = _sv.GetTemplateDescendants().OfType<ScrollBar>()
                 .FirstOrDefault(x => x.Name == "PART_VerticalScrollBar");
@@ -134,13 +145,21 @@ public partial class TrackListControl
                     OnScrollBarPointerReleased,
                     RoutingStrategies.Bubble,
                     handledEventsToo: true);
+
+                _verticalScrollBar.AddHandler(
+                    PointerCaptureLostEvent,
+                    OnScrollBarPointerCaptureLost,
+                    RoutingStrategies.Bubble,
+                    handledEventsToo: true);
             }
         }
 
         private void OnScrollBarScroll(object? sender, ScrollEventArgs e)
         {
+            _intentRevision++;
             if (e.ScrollEventType == ScrollEventType.ThumbTrack)
             {
+                StopAnimation();
                 _isDraggingScrollbar = true;
                 _currentY = e.NewValue;
                 _targetY = e.NewValue;
@@ -156,10 +175,18 @@ public partial class TrackListControl
             _isDraggingScrollbar = false;
         }
 
+        private void OnScrollBarPointerCaptureLost(object? sender, PointerCaptureLostEventArgs e)
+        {
+            _isDraggingScrollbar = false;
+        }
+
         private void OnWheel(object? sender, PointerWheelEventArgs e)
         {
-            if (e.Delta.Y == 0 || _isDraggingScrollbar) return;
+            if (e.Delta.Y == 0 || _isDraggingScrollbar || !CanAnimate()) return;
 
+            _intentRevision++;
+            if (_programmaticAnimation)
+                CancelAnimation();
             e.Handled = true;
 
             double maxScroll = GetMaxScrollY();
@@ -186,6 +213,21 @@ public partial class TrackListControl
             if (_isUpdatingOffset || _disposed) return;
 
             double nativeY = _sv.Offset.Y;
+
+#if DEBUG
+            if (nativeY == 0 && _currentY > 200)
+            {
+                long nowTick = Environment.TickCount64;
+                if (nowTick - _lastJumpToZeroLogTick >= 500)
+                {
+                    _lastJumpToZeroLogTick = nowTick;
+                    var tl = TopLevel.GetTopLevel(_sv);
+                    var win = tl as Window;
+                    string parentPage = _sv.FindAncestorOfType<UserControl>()?.GetType().Name ?? "?";
+                    Log.Debug($"[SnapScroll] Jump to 0 detected: page={parentPage}, prevY={_currentY:F1}, extentDelta={e.ExtentDelta.Y:F1}, viewportDelta={e.ViewportDelta.Y:F1}, extent={_sv.Extent.Height:F1}, viewport={_sv.Viewport.Height:F1}, animating={_isAnimating}, svVisible={_sv.IsVisible}, svEffVisible={_sv.IsEffectivelyVisible}, winState={win?.WindowState.ToString() ?? "?"}, winVisible={win?.IsVisible.ToString() ?? "?"}");
+                }
+            }
+#endif
 
             if (_isDraggingScrollbar)
             {
@@ -224,6 +266,8 @@ public partial class TrackListControl
 
             if (Math.Abs(nativeY - _currentY) > Epsilon)
             {
+                _intentRevision++;
+                _programmaticAnimation = false;
                 double maxScroll = GetMaxScrollY();
                 double clampedTarget = Math.Clamp(nativeY, 0, maxScroll);
 
@@ -263,11 +307,7 @@ public partial class TrackListControl
             if (dt > 0.05) dt = 0.05;
             if (dt <= 0.0)
             {
-                var tl = _topLevel ??= TopLevel.GetTopLevel(_sv);
-                if (tl != null)
-                    tl.RequestAnimationFrame(_frameCallback);
-                else
-                    StopAnimation();
+                _frames.RequestFrame();
                 return;
             }
 
@@ -287,19 +327,17 @@ public partial class TrackListControl
 
             ApplyOffset(_currentY);
 
-            (_topLevel ??= TopLevel.GetTopLevel(_sv))?.RequestAnimationFrame(_frameCallback);
+            _frames.RequestFrame();
         }
 
-        private bool CanAnimate()
+        private bool CanAnimate() => !_disposed && _frames.CanAnimateNow;
+
+        private void OnAvailabilityChanged(bool available)
         {
-            if (!_sv.IsEffectivelyVisible)
-                return false;
-
-            var tl = _topLevel ??= TopLevel.GetTopLevel(_sv);
-            if (tl is Window w && (!w.IsVisible || w.WindowState == WindowState.Minimized))
-                return false;
-
-            return tl != null;
+            if (available || _disposed) return;
+            // Do not let a queued frame resume an obsolete target when the window returns.
+            _intentRevision++;
+            CancelAnimation();
         }
 
         private void StartAnimation()
@@ -308,19 +346,20 @@ public partial class TrackListControl
 
             if (!CanAnimate())
             {
-                JumpTo(_targetY);
+                CancelAnimation();
                 return;
             }
 
             _isAnimating = true;
             _lastTickTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
 
-            (_topLevel ??= TopLevel.GetTopLevel(_sv))?.RequestAnimationFrame(_frameCallback);
+            _frames.RequestFrame();
         }
 
         private void StopAnimation()
         {
             _isAnimating = false;
+            _programmaticAnimation = false;
         }
 
         private double GetMaxScrollY()
@@ -342,7 +381,7 @@ public partial class TrackListControl
 
             _isAnimating = false;
             _isDraggingScrollbar = false;
-            _topLevel = null;
+            _frames.Detach();
 
             _sv.RemoveHandler(PointerWheelChangedEvent, OnWheel);
             _sv.ScrollChanged -= OnScrollChanged;
@@ -351,6 +390,7 @@ public partial class TrackListControl
             {
                 _verticalScrollBar.Scroll -= OnScrollBarScroll;
                 _verticalScrollBar.RemoveHandler(PointerReleasedEvent, OnScrollBarPointerReleased);
+                _verticalScrollBar.RemoveHandler(PointerCaptureLostEvent, OnScrollBarPointerCaptureLost);
                 _verticalScrollBar = null;
             }
         }

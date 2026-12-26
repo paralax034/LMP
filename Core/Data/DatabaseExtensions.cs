@@ -13,7 +13,7 @@ public static class DatabaseExtensions
     /// <summary>
     /// Current version of the database schema.
     /// </summary>
-    public const int CurrentDbVersion = 8;
+    public const int CurrentDbVersion = 10;
 
     private const int SqliteBusy = 5;
     private const int SqliteLocked = 6;
@@ -156,6 +156,25 @@ public static class DatabaseExtensions
         """;
 
     private const string PlayStatsDdl = """
+        CREATE TABLE IF NOT EXISTS "RadioStyleUsage" (
+            "OwnerId" TEXT NOT NULL,
+            "Codes" TEXT NOT NULL,
+            "Label" TEXT NULL,
+            "Uses" INTEGER NOT NULL,
+            "LastUsed" INTEGER NOT NULL,
+            PRIMARY KEY ("OwnerId", "Codes")
+        ) WITHOUT ROWID;
+
+        -- v9 applied-click aggregates above cannot be reclassified as listening evidence.
+        CREATE TABLE IF NOT EXISTS "RadioStyleListening" (
+            "OwnerId" TEXT NOT NULL,
+            "Codes" TEXT NOT NULL,
+            "Label" TEXT NULL,
+            "Stations" INTEGER NOT NULL,
+            "LastUsed" INTEGER NOT NULL,
+            PRIMARY KEY ("OwnerId", "Codes")
+        ) WITHOUT ROWID;
+
         CREATE TABLE IF NOT EXISTS "PlaySessions" (
             "Id" INTEGER NOT NULL CONSTRAINT "PK_PlaySessions" PRIMARY KEY AUTOINCREMENT,
             "OwnerId" TEXT NOT NULL,

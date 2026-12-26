@@ -268,6 +268,30 @@ internal static class InnerTubeTokens
     public static ReadOnlySpan<byte> ConfirmDialogEndpoint => "confirmDialogEndpoint"u8;
     public static ReadOnlySpan<byte> ConfirmDialogRenderer => "confirmDialogRenderer"u8;
     public static ReadOnlySpan<byte> DialogMessages => "dialogMessages"u8;
+    public static ReadOnlySpan<byte> IsAudioOnly => "isAudioOnly"u8;
+    public static ReadOnlySpan<byte> TunerSettingValue => "tunerSettingValue"u8;
+    public static ReadOnlySpan<byte> AutomixSettingNormal => "AUTOMIX_SETTING_NORMAL"u8;
+    public static ReadOnlySpan<byte> EnablePersistentPlaylistPanel => "enablePersistentPlaylistPanel"u8;
+    public static ReadOnlySpan<byte> LockedSafetyMode => "lockedSafetyMode"u8;
+    public static ReadOnlySpan<byte> SingleColumnMusicWatchNextResultsRenderer => "singleColumnMusicWatchNextResultsRenderer"u8;
+    public static ReadOnlySpan<byte> TabbedRenderer => "tabbedRenderer"u8;
+    public static ReadOnlySpan<byte> WatchNextTabbedResultsRenderer => "watchNextTabbedResultsRenderer"u8;
+    public static ReadOnlySpan<byte> MusicQueueRenderer => "musicQueueRenderer"u8;
+    public static ReadOnlySpan<byte> PlaylistPanelRenderer => "playlistPanelRenderer"u8;
+    public static ReadOnlySpan<byte> PlaylistPanelContinuation => "playlistPanelContinuation"u8;
+    public static ReadOnlySpan<byte> PlaylistPanelVideoWrapperRenderer => "playlistPanelVideoWrapperRenderer"u8;
+    public static ReadOnlySpan<byte> PrimaryRenderer => "primaryRenderer"u8;
+    public static ReadOnlySpan<byte> AutomixPreviewVideoRenderer => "automixPreviewVideoRenderer"u8;
+    public static ReadOnlySpan<byte> NextRadioContinuationData => "nextRadioContinuationData"u8;
+    public static ReadOnlySpan<byte> ReloadContinuationData => "reloadContinuationData"u8;
+    public static ReadOnlySpan<byte> SubHeaderChipCloud => "subHeaderChipCloud"u8;
+    public static ReadOnlySpan<byte> ChipCloudRenderer => "chipCloudRenderer"u8;
+    public static ReadOnlySpan<byte> Chips => "chips"u8;
+    public static ReadOnlySpan<byte> ChipCloudChipRenderer => "chipCloudChipRenderer"u8;
+    public static ReadOnlySpan<byte> QueueUpdateCommand => "queueUpdateCommand"u8;
+    public static ReadOnlySpan<byte> FetchContentsCommand => "fetchContentsCommand"u8;
+    public static ReadOnlySpan<byte> IsInfinite => "isInfinite"u8;
+    public static ReadOnlySpan<byte> WatchEndpointMusicConfig => "watchEndpointMusicConfig"u8;
 }
 
 /// <summary>

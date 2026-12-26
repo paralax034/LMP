@@ -32,6 +32,9 @@ public sealed record AudioStreamInfo
     /// <summary>Stream duration in milliseconds.</summary>
     public long DurationMs { get; init; }
 
+    /// <summary>YouTube stream itag (0 = unknown/cache-only path).</summary>
+    public int Itag { get; init; }
+
     /// <summary><c>true</c> if the stream is played from local cache.</summary>
     public bool IsFromCache { get; init; }
 
@@ -75,6 +78,7 @@ public sealed record AudioStreamInfo
             SampleRate = sampleRate,
             Channels = channels,
             DurationMs = durationMs,
+            Itag = descriptor.Itag,
             IsFromCache = isFromCache
         };
     }

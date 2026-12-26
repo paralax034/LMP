@@ -584,7 +584,9 @@ public partial class YoutubeProvider : IDisposable
         bool forceRefresh = false,
         CancellationToken ct = default,
         StreamSelectionHint? variantOverride = null,
-        IReadOnlyList<string>? excludedClients = null)
+        IReadOnlyList<string>? excludedClients = null,
+        long expectedContentLength = 0,
+        int expectedItag = 0)
     {
         EnsureInitializedOnDemand();
 
@@ -605,7 +607,7 @@ public partial class YoutubeProvider : IDisposable
             PerformForceRefreshReset(rawVideoId, track.Id);
         }
 
-        if (!forceRefresh && requested.HasFormat && requested.HasBitrate)
+        if (!forceRefresh && variantOverride is null && requested.HasFormat && requested.HasBitrate)
         {
             string cacheKey = AudioSourceFactory.BuildCacheKey(track.Id, requested.Format!.Value, requested.BitrateKbps);
             if (AudioSourceFactory.GlobalCache.IsFullyCached(cacheKey))
@@ -620,7 +622,7 @@ public partial class YoutubeProvider : IDisposable
             }
         }
 
-        if (!forceRefresh && !requested.HasFormat)
+        if (!forceRefresh && variantOverride is null && !requested.HasFormat)
         {
             var anyCache = AudioSourceFactory.FindAnyCachedTrack(rawVideoId);
             if (anyCache != null && PlaybackEngine.IsCacheSizePlausible(anyCache.Value.Entry, track.Duration))
@@ -636,16 +638,8 @@ public partial class YoutubeProvider : IDisposable
         // RAM/disk manifests may contain URLs for a client already rejected with HTTP 403 by CDN: bypass caches and call API if exclusions exist.
         if (!forceRefresh && !hasExcludedClients && _manifestRamCache.TryGetValue(track.Id, out var ramManifest))
         {
-            var d = TrySelectFromManifest(
-                ramManifest, track.Id, requested.Format, requested.BitrateKbps,
-                StreamSource.ProviderMemoryCache, requireExactFormat, "RAM");
-
-            if (d != null && !StreamUrlEgressGuard.Shared.IsBoundToCurrentEgress(d.Value.Url))
-            {
-                Log.Info($"[YouTube] RAM manifest for {track.Id} is bound to another egress IP, dropping");
-                _manifestRamCache.TryRemove(track.Id, out _);
-                d = null;
-            }
+            var d = SelectFromManifest(ramManifest, track.Id, requested, StreamSource.ProviderMemoryCache,
+                requireExactFormat, expectedContentLength, expectedItag);
 
             if (d != null)
             {
@@ -663,9 +657,8 @@ public partial class YoutubeProvider : IDisposable
             if (diskEntry is { Variants.Count: > 0 })
             {
                 var diskManifest = ReconstructManifest(diskEntry);
-                var d = TrySelectFromManifest(
-                    diskManifest, track.Id, requested.Format, requested.BitrateKbps,
-                    StreamSource.SessionCache, requireExactFormat, "Disk");
+                var d = SelectFromManifest(diskManifest, track.Id, requested, StreamSource.SessionCache,
+                    requireExactFormat, expectedContentLength, expectedItag);
 
                 if (d != null)
                 {
@@ -685,16 +678,20 @@ public partial class YoutubeProvider : IDisposable
                 .GetManifestAsync(vId, ct, forceRefresh, excludedClients)
                 .ConfigureAwait(false);
 
-            var audioStreams = manifest.GetAudioOnlyStreams()
-                .OrderByDescending(s => s.Bitrate)
-                .ToList();
-
+            var audioStreams = manifest.GetAudioOnlyStreams();
             if (audioStreams.Count == 0)
                 throw new StreamUnavailableException($"No audio streams for {rawVideoId}", rawVideoId, StreamUnavailableReason.AllClientsFailed);
 
+            ct.ThrowIfCancellationRequested();
+            StreamUrlEgressGuard.Shared.ObserveFreshUrl(audioStreams[0].Url);
             TryCacheManifest(track.Id, manifest, audioStreams);
 
-            var descriptor = SelectFromManifest(manifest, track.Id, requested.Format, requested.BitrateKbps) ?? throw new StreamUnavailableException($"No matching stream for {rawVideoId}", rawVideoId, StreamUnavailableReason.AllClientsFailed);
+            // Prefer identical bytes for continuation. If absent, return a playable descriptor so
+            // the engine can reopen the source rather than splicing it into the old container.
+            var descriptor = SelectFromManifest(manifest, track.Id, requested, StreamSource.YouTubeApi,
+                requireExactFormat, expectedContentLength, expectedItag)
+                ?? SelectFromManifest(manifest, track.Id,
+                    StreamSelectionHint.FromTrack(track, _libraryService?.Settings.RememberTrackFormat == true), StreamSource.YouTubeApi);
             Log.Info($"[YouTube] RefreshStreamAsync YOUTUBE API ({audioStreams.Count} variants) -> {descriptor}");
             return descriptor;
         }
@@ -727,115 +724,114 @@ public partial class YoutubeProvider : IDisposable
         bool forceRefresh = false)
     {
         if (string.IsNullOrWhiteSpace(videoId)) return [];
-        EnsureInitializedOnDemand();
-
         string trackId = YoutubeIdHelper.ToTrackId(videoId);
         string rawId = YoutubeIdHelper.ExtractRawId(videoId);
-
-        var track = _trackRegistry.TryGet(trackId);
-        bool isExplicitDownload = track != null && track.IsDownloaded && !string.IsNullOrEmpty(track.LocalPath) && File.Exists(track.LocalPath);
-
-        StreamManifest? manifest = null;
-
-        if (!forceRefresh)
+        var cachedManifest = GetCachedOptionsManifest(trackId);
+        List<StreamOption> options = cachedManifest is null ? [] : MapManifestToOptions(cachedManifest);
+        if (VideoId.TryParse(rawId) is { } id &&
+            (forceRefresh || cachedManifest is null || options.Count == 0 || HasStaleStreamOptions(cachedManifest)))
         {
-            // 1. FIRST check RAM Cache (0 ms, 0 network calls). If manifest was already fetched via "Refresh" button — use it!
-            if (_manifestRamCache.TryGetValue(trackId, out var ramManifest))
+            EnsureInitializedOnDemand();
+            try
             {
-                manifest = ramManifest;
-            }
-            // 2. Next, check Disk Session Cache (0 ms, 0 network calls)
-            else
-            {
-                var diskEntry = SessionCacheStore.GetManifest(trackId);
-                if (diskEntry is { Variants.Count: > 0 })
+                var manifest = await GetClient().Videos.Streams.GetManifestAsync(id, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                var streams = manifest.GetAudioOnlyStreams();
+                if (streams.Count > 0)
+                    StreamUrlEgressGuard.Shared.ObserveFreshUrl(streams[0].Url);
+
+                var freshOptions = MapManifestToOptions(manifest, requireFreshUrls: true);
+                if (freshOptions.Count > 0)
                 {
-                    manifest = ReconstructManifest(diskEntry);
-                    _manifestRamCache[trackId] = manifest;
+                    TryCacheManifest(trackId, manifest, streams);
+                    options = freshOptions;
                 }
             }
-
-            // Manifest found in cache — returning ALL formats!
-            if (manifest != null)
+            catch (Exception ex) when (!forceRefresh && !ct.IsCancellationRequested && ex is not OperationCanceledException)
             {
-                var options = MapManifestToOptions(manifest);
-                Log.Debug($"[YouTube] StreamOptions CACHE hit: {trackId} ({options.Count} formats)");
+                AddLocalStreamOptions(trackId, rawId, options);
+                if (options.Count == 0)
+                    throw;
+
+                Log.Debug($"[YouTube] Showing available cached formats for {trackId}: {ex.Message}");
                 return options;
             }
-
-            // 3. If NO manifest exists, but the file is downloaded (Downloads folder) — return 1 format to avoid network requests
-            if (isExplicitDownload)
-            {
-                var format = track!.PreferredFormat ?? AudioSourceFactory.DetectFormat(track.LocalPath!);
-                if (format == AudioFormat.Unknown) format = AudioFormat.WebM;
-
-                var localOption = new StreamOption
-                {
-                    Format = format,
-                    CodecType = AudioSourceFactory.GetCodecForFormat(format),
-                    Bitrate = track.PreferredBitrate > 0 ? track.PreferredBitrate : 128,
-                    SizeMb = new FileInfo(track.LocalPath!).Length / (1024.0 * 1024.0),
-                    IsDownloaded = true,
-                    IsActive = true
-                };
-
-                Log.Debug($"[YouTube] StreamOptions EXPLICIT DOWNLOAD hit: {trackId}");
-                return [localOption];
-            }
-
-            // 4. Same for Local Audio Disk Cache (hidden cache)
-            var globalCache = AudioSourceFactory.GlobalCache;
-            if (globalCache != null)
-            {
-                var cachedTrack = globalCache.FindBestCacheByTrackId(trackId)
-                    ?? globalCache.FindBestStartupCache(trackId, 0);
-
-                if (cachedTrack != null)
-                {
-                    var localOption = new StreamOption
-                    {
-                        Format = cachedTrack.Format,
-                        CodecType = cachedTrack.Codec,
-                        Bitrate = cachedTrack.Bitrate,
-                        SizeMb = cachedTrack.TotalSize / (1024.0 * 1024.0),
-                        IsDownloaded = true,
-                        IsActive = true
-                    };
-
-                    Log.Debug($"[YouTube] StreamOptions LOCAL DISK AUDIO cache hit: {trackId}");
-                    return [localOption];
-                }
-            }
         }
 
-        // 5. YouTube API Call — invoked on forced refresh or local cache miss
-        try
+        AddLocalStreamOptions(trackId, rawId, options);
+        return options;
+    }
+
+    private StreamManifest? GetCachedOptionsManifest(string trackId)
+    {
+        if (_manifestRamCache.TryGetValue(trackId, out var manifest))
+            return manifest;
+
+        return SessionCacheStore.GetManifest(trackId) is { } entry ? ReconstructManifest(entry) : null;
+    }
+
+    internal List<StreamOption> GetCachedStreamOptions(string trackId)
+    {
+        var manifest = GetCachedOptionsManifest(trackId);
+        List<StreamOption> options = manifest is null ? [] : MapManifestToOptions(manifest);
+        AddLocalStreamOptions(trackId, YoutubeIdHelper.ExtractRawId(trackId), options);
+        return options;
+    }
+
+    private void AddLocalStreamOptions(string trackId, string rawId, List<StreamOption> options)
+    {
+        if (AudioSourceFactory.TryGetInitializedGlobalCache() is { } cache)
         {
-            var vId = VideoId.Parse(rawId);
-            manifest = await GetClient().Videos.Streams
-                .GetManifestAsync(vId, ct)
-                .ConfigureAwait(false);
-
-            var audioStreams = manifest.GetAudioOnlyStreams()
-                .OrderByDescending(s => s.Bitrate)
-                .ToList();
-
-            if (audioStreams.Count > 0)
-            {
-                TryCacheManifest(trackId, manifest, audioStreams);
-            }
-
-            return MapManifestToOptions(manifest);
+            AddCompleteCacheOptions(cache, trackId, options);
+            if (rawId != trackId)
+                AddCompleteCacheOptions(cache, rawId, options);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+
+        if ((_trackRegistry.TryGet(trackId) ?? _trackRegistry.TryGet(rawId)) is not { IsDownloaded: true, LocalPath: { Length: > 0 } path } track
+            || !File.Exists(path))
+            return;
+
+        var format = AudioSourceFactory.DetectFormat(path);
+        if (format == AudioFormat.Unknown)
+            return;
+
+        long bytes = new FileInfo(path).Length;
+        int bitrate = track.Duration.TotalSeconds > 0
+            ? Math.Max((int)(bytes * 8 / track.Duration.TotalSeconds / 1000), 32)
+            : 128;
+        AddLocalStreamOption(options, format, AudioSourceFactory.GetCodecForFormat(format), bitrate, bytes);
+    }
+
+    private static void AddCompleteCacheOptions(AudioCacheManager cache, string trackId, List<StreamOption> options)
+    {
+        foreach (var (format, bitrate) in cache.GetCachedFormats(trackId))
         {
-            throw;
+            var key = AudioSourceFactory.BuildCacheKey(trackId, format, bitrate);
+            if (cache.GetCacheInfo(key) is { IsComplete: true } entry)
+                AddLocalStreamOption(options, format, entry.Codec, bitrate, entry.TotalSize);
         }
-        catch (Exception ex)
+    }
+
+    private static void AddLocalStreamOption(List<StreamOption> options, AudioFormat format, AudioCodec codec, int bitrate, long bytes)
+    {
+        int bucket = AudioConstants.NormalizeBitrate(bitrate);
+        foreach (var option in options)
         {
-            Log.Error($"[YouTube] GetStreamOptions error: {ex.Message}");
-            throw;
+            if (option.Format != format || AudioConstants.NormalizeBitrate((int)option.Bitrate) != bucket)
+                continue;
+
+            option.IsDownloaded = true;
+            return;
         }
+
+        options.Add(new StreamOption
+        {
+            Format = format,
+            CodecType = codec,
+            Bitrate = bitrate,
+            SizeMb = bytes / (1024.0 * 1024.0),
+            IsDownloaded = true
+        });
     }
 
     /// <summary>
@@ -867,84 +863,49 @@ public partial class YoutubeProvider : IDisposable
 
     #region Support Helpers
 
-    private AudioOnlyStreamInfo? SelectBestStream(
-         IReadOnlyList<AudioOnlyStreamInfo> streams,
-         AudioFormat? preferredFormat,
-         int preferredBitrate = 0)
+    internal static AudioOnlyStreamInfo? SelectBestStream(
+        IReadOnlyList<AudioOnlyStreamInfo> streams,
+        StreamSelectionHint requested,
+        AudioQualityPreference qualityPreference,
+        bool requireExactFormat = false,
+        long expectedContentLength = 0,
+        int expectedItag = 0)
     {
-        if (streams.Count == 0) return null;
-
+        AudioOnlyStreamInfo? best = null;
+        int bestRank = int.MaxValue;
+        double bestDelta = double.MaxValue;
         var blacklist = AudioSourceFactory.CdnBlacklist;
 
-        // Fast check: determines if there are blocked hosts without allocating a new List via LINQ
-        bool hasBlocked = false;
-        for (int i = 0; i < streams.Count; i++)
-        {
-            if (blacklist.IsBlockedUrl(streams[i].Url))
-            {
-                hasBlocked = true;
-                break;
-            }
-        }
-
-        AudioOnlyStreamInfo? bestMatch = null;
-        double bestDelta = double.MaxValue;
-        AudioOnlyStreamInfo? firstInFormat = null;
-        AudioOnlyStreamInfo? firstUnblocked = null;
-        AudioOnlyStreamInfo? standardFallback = null;
-
-        var qualityPref = _libraryService?.Settings.QualityPreference ?? AudioQualityPreference.BestAvailable;
-
+        // Manifests are sorted by bitrate. Equal scores keep the higher bitrate.
         for (int i = 0; i < streams.Count; i++)
         {
             var stream = streams[i];
-            bool isBlocked = hasBlocked && blacklist.IsBlockedUrl(stream.Url);
+            var format = YoutubeIdHelper.MapContainerToFormat(stream.Container.Name);
+            bool matchesFormat = requested.HasFormat && format == requested.Format;
+            if (format is AudioFormat.Unknown or AudioFormat.Hls || stream.Itag is 325 or 328 or 338
+                || (requireExactFormat && requested.HasFormat && !matchesFormat)
+                || (expectedContentLength > 0 && stream.Size.Bytes != expectedContentLength)
+                || (expectedItag > 0 && stream.Itag != expectedItag)
+                || UrlEx.IsUrlExpiredOrExpiringSoon(stream.Url)
+                || !StreamUrlEgressGuard.Shared.IsBoundToCurrentEgress(stream.Url))
+                continue;
 
-            // If alternatives exist, skip blocked ones
-            if (isBlocked) continue;
+            int rank = matchesFormat ? 0 : qualityPreference == AudioQualityPreference.Standard && format == AudioFormat.Mp4 ? 1 : 2;
+            if (blacklist.IsBlockedUrl(stream.Url))
+                rank += 3;
 
-            firstUnblocked ??= stream;
+            double delta = matchesFormat && requested.HasBitrate
+                ? Math.Abs(stream.Bitrate.KiloBitsPerSecond - requested.BitrateKbps)
+                : 0;
+            if (rank > bestRank || (rank == bestRank && delta >= bestDelta))
+                continue;
 
-            var streamFormat = YoutubeIdHelper.MapContainerToFormat(stream.Container.Name);
-
-            if (qualityPref == AudioQualityPreference.Standard && standardFallback == null && streamFormat == AudioFormat.Mp4)
-            {
-                standardFallback = stream;
-            }
-
-            if (preferredFormat is { } requestedFormat && requestedFormat != AudioFormat.Unknown)
-            {
-                if (streamFormat == requestedFormat)
-                {
-                    firstInFormat ??= stream;
-
-                    if (preferredBitrate > 0)
-                    {
-                        var delta = Math.Abs(stream.Bitrate.KiloBitsPerSecond - preferredBitrate);
-                        if (delta < bestDelta)
-                        {
-                            bestDelta = delta;
-                            bestMatch = stream;
-                        }
-                    }
-                }
-            }
+            best = stream;
+            bestRank = rank;
+            bestDelta = delta;
         }
 
-        // If all streams turn out to be blocked, fall back to the first available stream
-        if (firstUnblocked == null && streams.Count > 0)
-            return streams[0];
-
-        if (preferredFormat is not null and not AudioFormat.Unknown)
-        {
-            if (preferredBitrate > 0 && bestMatch != null) return bestMatch;
-            if (firstInFormat != null) return firstInFormat;
-        }
-
-        if (qualityPref == AudioQualityPreference.Standard && standardFallback != null)
-            return standardFallback;
-
-        return firstUnblocked ?? streams[0];
+        return best;
     }
 
     private static AudioCodec DetermineCodec(AudioOnlyStreamInfo stream, AudioFormat format)
@@ -1741,7 +1702,7 @@ public partial class YoutubeProvider : IDisposable
     private void TryCacheManifest(
         string trackId,
         StreamManifest manifest,
-        List<AudioOnlyStreamInfo> audioStreams)
+        IReadOnlyList<AudioOnlyStreamInfo> audioStreams)
     {
         if (IsDegradedMuxedOnlyManifest(audioStreams))
         {
@@ -1753,37 +1714,29 @@ public partial class YoutubeProvider : IDisposable
         SessionCacheStore.RecordManifest(trackId, audioStreams, manifest.IntegratedLufs);
     }
 
-    private ResolvedStreamDescriptor? TrySelectFromManifest(
-        StreamManifest manifest,
-        string trackId,
-        AudioFormat? targetFormat,
-        int targetBitrate,
-        StreamSource origin,
-        bool requireExactFormat,
-        string cacheTier)
+    internal ResolvedStreamDescriptor? SelectFromSessionManifest(TrackManifestEntry entry, StreamSelectionHint requested)
     {
-        var d = SelectFromManifest(manifest, trackId, targetFormat, targetBitrate, origin);
-        if (d != null && !MatchesStrictFormat(d.Value, targetFormat, requireExactFormat))
-        {
-            Log.Debug($"[YouTube] {cacheTier} manifest for {trackId} lacks requested format {targetFormat}, bypassing cache");
-            return null;
-        }
+        var manifest = ReconstructManifest(entry);
+        var descriptor = SelectFromManifest(manifest, entry.TrackId, requested, StreamSource.SessionCache);
+        if (descriptor != null)
+            _manifestRamCache.TryAdd(entry.TrackId, manifest);
 
-        return d;
+        return descriptor;
     }
 
     private ResolvedStreamDescriptor? SelectFromManifest(
         StreamManifest manifest,
         string trackId,
-        AudioFormat? targetFormat,
-        int targetBitrate,
-        StreamSource origin = StreamSource.YouTubeApi)
+        StreamSelectionHint requested,
+        StreamSource origin,
+        bool requireExactFormat = false,
+        long expectedContentLength = 0,
+        int expectedItag = 0)
     {
-        var streams = manifest.GetAudioOnlyStreams();
-        var selected = SelectBestStream(streams, targetFormat, targetBitrate);
-        if (selected == null) return null;
-
-        return CreateDescriptorFromStream(trackId, selected, manifest.IntegratedLufs, origin);
+        var quality = _libraryService?.Settings.QualityPreference ?? AudioQualityPreference.BestAvailable;
+        var selected = SelectBestStream(manifest.GetAudioOnlyStreams(), requested, quality,
+            requireExactFormat, expectedContentLength, expectedItag);
+        return selected == null ? null : CreateDescriptorFromStream(trackId, selected, manifest.IntegratedLufs, origin);
     }
 
     private ResolvedStreamDescriptor CreateDescriptorFromStream(
@@ -1875,7 +1828,7 @@ public partial class YoutubeProvider : IDisposable
     /// Converts a manifest into a list of UI options with deduplication by normalized bucket.
     /// Prevents displaying two formats associated with the same physical cache file.
     /// </summary>
-    private static List<StreamOption> MapManifestToOptions(StreamManifest manifest)
+    internal static List<StreamOption> MapManifestToOptions(StreamManifest manifest, bool requireFreshUrls = false)
     {
         var streams = manifest.GetAudioOnlyStreams();
         var seen = new HashSet<(AudioFormat, int)>();
@@ -1885,6 +1838,10 @@ public partial class YoutubeProvider : IDisposable
         {
             var s = streams[i];
             var format = YoutubeIdHelper.MapContainerToFormat(s.Container.Name);
+            if (format is AudioFormat.Unknown or AudioFormat.Hls || s.Itag is 325 or 328 or 338
+                || (requireFreshUrls && IsStaleStreamUrl(s.Url)))
+                continue;
+
             int normalizedBitrate = AudioConstants.NormalizeBitrate((int)Math.Round(s.Bitrate.KiloBitsPerSecond));
 
             if (!seen.Add((format, normalizedBitrate)))
@@ -1901,6 +1858,20 @@ public partial class YoutubeProvider : IDisposable
 
         return result;
     }
+
+    internal static bool HasStaleStreamOptions(StreamManifest manifest)
+    {
+        foreach (var stream in manifest.GetAudioOnlyStreams())
+        {
+            if (IsStaleStreamUrl(stream.Url))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsStaleStreamUrl(string url) =>
+        UrlEx.IsUrlExpiredOrExpiringSoon(url) || !StreamUrlEgressGuard.Shared.IsBoundToCurrentEgress(url);
 
     private void PerformForceRefreshReset(string rawVideoId, string trackId)
     {
@@ -1936,13 +1907,9 @@ public partial class YoutubeProvider : IDisposable
     public ResolvedStreamDescriptor? TryGetCachedStreamDescriptor(string videoId, AudioFormat? format, int bitrate)
     {
         string trackId = YoutubeIdHelper.ToTrackId(videoId);
-        if (_manifestRamCache.TryGetValue(trackId, out var manifest))
-        {
-            // A URL issued for a different external IP will be rejected by CDN with HTTP 403: do not yield such descriptor.
-            var d = SelectFromManifest(manifest, trackId, format, bitrate, StreamSource.ProviderMemoryCache);
-            return d is { } found && !StreamUrlEgressGuard.Shared.IsBoundToCurrentEgress(found.Url) ? null : d;
-        }
-        return null;
+        return _manifestRamCache.TryGetValue(trackId, out var manifest)
+            ? SelectFromManifest(manifest, trackId, new StreamSelectionHint(format, bitrate), StreamSource.ProviderMemoryCache)
+            : null;
     }
 
     /// <summary>

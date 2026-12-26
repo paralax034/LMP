@@ -1,5 +1,6 @@
 ﻿using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Threading;
 using LMP.UI.Controls;
 
 namespace LMP.UI.Features.Playlist;
@@ -52,6 +53,17 @@ public partial class PlaylistView : UserControl
 
         if (_ambientBackdrop != null)
             _currentVm?.TopGlowAttenuation = _ambientBackdrop.EffectiveTopFactor;
+    }
+
+    private void OnRadioStyleOpened(object? sender, EventArgs e)
+    {
+        if (sender is MenuFlyout { Target.DataContext: PlaylistViewModel vm }) vm.PrepareRadioMenu();
+    }
+
+    private void OnRadioStyleClosed(object? sender, EventArgs e)
+    {
+        if (sender is MenuFlyout { Target.DataContext: PlaylistViewModel vm } menu)
+            Dispatcher.UIThread.Post(() => { if (!menu.IsOpen) vm.ReleaseRadioMenu(); }, DispatcherPriority.Background);
     }
 
     private void OnScrollToTopRequested()

@@ -138,6 +138,101 @@ internal class MusicController(HttpClient http)
 
     #endregion
 
+    #region Radio Next
+
+    private static void WriteRadioContext(Utf8JsonWriter writer)
+    {
+        writer.WritePropertyName(InnerTubeTokens.Context);
+        writer.WriteStartObject();
+
+        writer.WritePropertyName(InnerTubeTokens.Client);
+        writer.WriteStartObject();
+        writer.WriteString(InnerTubeTokens.ClientName, InnerTubeTokens.WebRemix);
+        writer.WriteString(InnerTubeTokens.ClientVersion, YoutubeHttpHandler.MusicClientVersion);
+        writer.WriteString(InnerTubeTokens.Hl, YoutubeHttpHandler.GetHl());
+        writer.WriteString(InnerTubeTokens.Gl, YoutubeHttpHandler.GetGl());
+        writer.WriteNumber(InnerTubeTokens.UtcOffsetMinutes, 0);
+
+        var visitorData = YoutubeClientUtils.VisitorData;
+        if (!string.IsNullOrEmpty(visitorData))
+            writer.WriteString(InnerTubeTokens.VisitorData, visitorData);
+        else
+            writer.WriteNull(InnerTubeTokens.VisitorData);
+
+        writer.WriteEndObject();
+
+        writer.WritePropertyName(InnerTubeTokens.User);
+        writer.WriteStartObject();
+        writer.WriteBoolean(InnerTubeTokens.LockedSafetyMode, false);
+        writer.WriteEndObject();
+
+        writer.WritePropertyName(InnerTubeTokens.Request);
+        writer.WriteStartObject();
+        writer.WriteBoolean(InnerTubeTokens.UseSsl, true);
+        writer.WriteEndObject();
+
+        writer.WriteEndObject();
+    }
+
+    private static ReadOnlyMemoryContent CreateRadioJsonContent(
+        string? videoId,
+        string? playlistId,
+        string? paramsValue,
+        string? continuation)
+    {
+        var bufferWriter = new ArrayBufferWriter<byte>(512);
+        using (var writer = new Utf8JsonWriter(bufferWriter))
+        {
+            writer.WriteStartObject();
+            WriteRadioContext(writer);
+            if (!string.IsNullOrEmpty(continuation))
+            {
+                writer.WriteString(InnerTubeTokens.Continuation, continuation);
+            }
+            else
+            {
+                if (!string.IsNullOrEmpty(videoId))
+                    writer.WriteString(InnerTubeTokens.VideoId, videoId);
+                if (!string.IsNullOrEmpty(playlistId))
+                    writer.WriteString(InnerTubeTokens.PlaylistId, playlistId);
+                if (!string.IsNullOrEmpty(paramsValue))
+                    writer.WriteString(InnerTubeTokens.Params, paramsValue);
+            }
+            writer.WriteBoolean(InnerTubeTokens.IsAudioOnly, true);
+            writer.WriteString(InnerTubeTokens.TunerSettingValue, InnerTubeTokens.AutomixSettingNormal);
+            writer.WriteBoolean(InnerTubeTokens.EnablePersistentPlaylistPanel, true);
+            writer.WriteEndObject();
+        }
+
+        var content = new ReadOnlyMemoryContent(bufferWriter.WrittenMemory);
+        content.Headers.ContentType = JsonContentType;
+        return content;
+    }
+
+    public async ValueTask<YtmRadioPage> GetRadioNextAsync(
+        string? videoId,
+        string? playlistId,
+        string? paramsValue,
+        string? continuation,
+        CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{ApiUrl}/next?prettyPrint=false");
+        AttachVisitorDataToRequest(request);
+        request.Content = CreateRadioJsonContent(videoId, playlistId, paramsValue, continuation);
+
+        using var response = await http.SendAsync(
+            request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var doc = await JsonDocument.ParseAsync(stream, default, cancellationToken).ConfigureAwait(false);
+        UpdateVisitorData(doc.RootElement);
+
+        return new Bridge.MusicRadioResponse(doc.RootElement, videoId, playlistId).ToPage();
+    }
+
+    #endregion
+
     #region Like
 
     public async Task SendLikeActionAsync(

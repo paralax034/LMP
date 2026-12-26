@@ -1,4 +1,6 @@
 using LMP.Core.Audio.Helpers;
+using LMP.Core.Audio.Interfaces;
+using LMP.Core.Audio.Sources;
 using LMP.Core.Exceptions;
 
 namespace LMP.Core.Playback;
@@ -196,7 +198,11 @@ public sealed partial class PlaybackEngine
                             candidates, cmd.PreservePrefixCount);
                         // Live manual changes can consume every candidate after the fetch.
                         // Do not replace playback with an effectively empty station.
-                        if (automatic.Count == 0) return;
+                        if (automatic.Count == 0)
+                        {
+                            radioCommit.Metrics?.AllDuplicates = true;
+                            return;
+                        }
 
                         // The timeout can fire while composing. Cancellation wins until the atomic admission.
                         if (_lifetimeCts.IsCancellationRequested || cmd.RadioCancellation.IsCancellationRequested ||
@@ -211,16 +217,21 @@ public sealed partial class PlaybackEngine
                         pauseEpoch = Volatile.Read(ref _pauseEpoch);
 
                         _radioRejected.Clear();
-                        _radioDiscovery.Clear();
                         _radioExplicitRejected.Clear();
                         _radioWaitingAfterExclusion = null;
                         _radioPendingAdvance = null;
                         _pendingWaitingRadioAdvance = null;
                         _radioTail.Clear();
                         _radioTail.UnionWith(automatic);
+                        radioCommit.Metrics?.Count = automatic.Count;
                         _station = cmd.Station;
                         CommitStartQueueLocked(cmd, incoming, ref resolvedSource, ref resolvedSourceId);
                         SetRadioReserveLocked(candidates.Skip(cmd.PreservePrefixCount), append: false, cmd.Station);
+                        if (cmd.Station != null)
+                        {
+                            _radioDirectionMemory = radioCommit.Direction;
+                            FilterDirectionReserveLocked(cmd.Station);
+                        }
                         committed = true;
                     }
                 }
@@ -240,7 +251,6 @@ public sealed partial class PlaybackEngine
                         if (_lifetimeCts.IsCancellationRequested ||
                             !CanCommitRadioStart(cmd.RadioEpoch, _radioEpoch, !_session.IsStale(cmd.Session), cmd.RadioCancellation)) return;
                         _radioRejected.Clear();
-                        _radioDiscovery.Clear();
                         _radioExplicitRejected.Clear();
                         _radioWaitingAfterExclusion = null;
                         _radioPendingAdvance = null;
@@ -248,6 +258,7 @@ public sealed partial class PlaybackEngine
                         incoming = ComposeRadio(_queue, _currentIndex, _queueSource, _radioTail,
                             cmd.Tracks as IReadOnlyList<TrackInfo> ?? cmd.Tracks.ToList(), cmd.PreservePrefixCount);
                         _radioReserve.Clear();
+                        _radioDirectionMemory = null;
                         _station = cmd.Station;
                     }
                     CommitStartQueueLocked(cmd, incoming, ref resolvedSource, ref resolvedSourceId);
@@ -276,6 +287,7 @@ public sealed partial class PlaybackEngine
     {
         _queue.Clear();
         _queue.AddRange(incoming);
+        if (cmd.Source == PlaySource.Radio) CommitRadioStylesLocked(futureFullyReissued: true);
         _currentIndex = FindTrackIndexById(_queue, cmd.StartTrack.Id);
         if (_currentIndex == -1 && _queue.Count > 0) _currentIndex = 0;
 
@@ -420,6 +432,7 @@ public sealed partial class PlaybackEngine
                     var item = new RadioExcludedTrack(ticket.Station.StationId, ticket.Track, ticket.TrackId,
                         ticket.Owner, ++_radioExclusionSequence);
                     _radioExplicitRejected.Add(ticket.TrackId, item);
+                    FilterDirectionReserveLocked(ticket.Station);
                     var blocked = ScopedRadioExclusionIds(_radioExplicitRejected.Values, _station, ticket.Owner)
                         .ToHashSet(StringComparer.Ordinal);
                     ReplaceExcludedFutureAutomatic(_queue, _currentIndex, _radioTail, ticket.TrackId, _radioReserve,
@@ -619,12 +632,14 @@ public sealed partial class PlaybackEngine
         long? expectedReplaceSequence = null)
     {
         TrackInfo? track;
+        RadioStylePlay? stylePlay;
         lock (_queueLock)
         {
             if (_currentIndex < 0 || _currentIndex >= _queue.Count) return Task.CompletedTask;
             track = _queue[_currentIndex];
             if ((expectedTrack != null && !ReferenceEquals(track, expectedTrack)) ||
                 (expectedReplaceSequence is { } sequence && sequence != ReplaceSequence)) return Task.CompletedTask;
+            stylePlay = _radioStyles.Capture(_station, _queue, _radioTail, track);
             if (source == PlaySource.Unknown && _queueSource.AnalyticsSource != PlaySource.Unknown)
                 source = _queueSource.AnalyticsSource;
         }
@@ -647,7 +662,8 @@ public sealed partial class PlaybackEngine
             startReason,
             previousEndReason,
             source,
-            sourceId);
+            sourceId,
+            stylePlay);
         Volatile.Write(ref _activePlayTask, playTask);
 
         return Task.CompletedTask;
@@ -674,20 +690,15 @@ public sealed partial class PlaybackEngine
         return wasInQueue ? (PlaySource.Queue, null) : (PlaySource.Unknown, null);
     }
 
-    private static PlaybackMedium ResolvePlaybackMedium(
-        TrackInfo track,
-        ResolvedStreamDescriptor descriptor,
-        bool bypassLocalDownload)
+    internal static PlaybackMedium ResolvePlaybackMedium(IAudioSource? source, StreamSource origin)
     {
-        if (ShouldUseLocalDownload(track, bypassLocalDownload)
-            || track.Id.StartsWith("local_", StringComparison.Ordinal))
-        {
-            return PlaybackMedium.LocalFile;
-        }
+        // Only the opened pipeline proves that a personal download or full cache was
+        // selected. Availability of a local path says nothing about a requested variant.
+        if (source is LocalFileSource local)
+            return local.IsCacheBacked ? PlaybackMedium.DiskCache : PlaybackMedium.LocalFile;
 
-        return descriptor.Origin is StreamSource.DiskCacheFull or StreamSource.DiskCachePartial
-            ? PlaybackMedium.DiskCache
-            : PlaybackMedium.Network;
+        return origin is StreamSource.DiskCacheFull or StreamSource.DiskCachePartial
+            ? PlaybackMedium.DiskCache : PlaybackMedium.Network;
     }
 
     // Queue entries can outlive an account change. A loaded canonical model owns the
@@ -717,7 +728,8 @@ public sealed partial class PlaybackEngine
        PlayStartReason startReason = PlayStartReason.ManualClick,
        PlayEndReason previousEndReason = PlayEndReason.UserSwitch,
        PlaySource source = PlaySource.Unknown,
-       string? sourceId = null)
+       string? sourceId = null,
+       RadioStylePlay? stylePlay = null)
     {
         if (_session.IsStaleOrCancelled(session, ct) || IsSealedFailedTrack(track.Id))
             return;
@@ -832,8 +844,6 @@ public sealed partial class PlaybackEngine
                     ct.ThrowIfCancellationRequested();
 
                     var descriptor = await ResolveStreamAsync(track, ct, seekPosition, bypassLocalDownload).ConfigureAwait(false);
-                    var playbackMedium = ResolvePlaybackMedium(track, descriptor, bypassLocalDownload);
-
                     var effectiveSource = source;
                     var effectiveSourceId = sourceId;
                     if (effectiveSource == PlaySource.Unknown)
@@ -861,7 +871,7 @@ public sealed partial class PlaybackEngine
                         if (!_playIntent)
                         {
                             if (isRetry)
-                                TrySyncActivePlaybackSessionLocked(track, session, updatedMedium: playbackMedium);
+                                TrySyncActivePlaybackSessionLocked(track, session);
 
                             Log.Debug($"[PlaybackEngine] PlayTrackCore paused before pipeline start: {track.Id}");
                             return;
@@ -875,8 +885,9 @@ public sealed partial class PlaybackEngine
 
                     lock (_playerDispatchLock)
                     {
-                        if (!_session.IsStaleOrCancelled(session, ct)
-                            && !(isRetry && TrySyncActivePlaybackSessionLocked(
+                        if (_session.IsStaleOrCancelled(session, ct)) return;
+                        var playbackMedium = ResolvePlaybackMedium(_player.GetActivePipeline()?.Source, descriptor.Origin);
+                        if (!(isRetry && TrySyncActivePlaybackSessionLocked(
                                 track, session, resumeClockIfPlaying: true, updatedMedium: playbackMedium))
                             && _playIntent)
                         {
@@ -888,7 +899,8 @@ public sealed partial class PlaybackEngine
                                 previousEndReason: previousEndReason,
                                 source: effectiveSource,
                                 sourceId: effectiveSourceId,
-                                medium: playbackMedium);
+                                medium: playbackMedium,
+                                stylePlay: stylePlay);
                         }
                     }
 
@@ -1148,6 +1160,7 @@ public sealed partial class PlaybackEngine
             var prevSource = _activePlaybackSource;
             var prevSourceId = _activePlaybackSourceId;
             var prevMedium = _activePlaybackMedium;
+            var stylePlay = _activeStylePlay;
 
             EndPlaybackSessionLocked(TrackEndReason.Completed, PlayEndReason.NaturalEnd);
 
@@ -1161,7 +1174,8 @@ public sealed partial class PlaybackEngine
                     previousEndReason: PlayEndReason.NaturalEnd,
                     source: prevSource,
                     sourceId: prevSourceId,
-                    medium: prevMedium);
+                    medium: prevMedium,
+                    stylePlay: stylePlay);
             }
         }
     }

@@ -97,7 +97,7 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
 
         _items = new VirtualTrackList(vmFactory, OnPlay)
         {
-            StartRadioAction = tracks => _ = RequestRadioAsync(tracks)
+            StartRadioAction = (track, intent, filter) => _ = RequestRadioAsync(track, intent, filter)
         };
         _items.FilterMembershipChanged += NotifyFilterProperties;
 
@@ -355,7 +355,8 @@ public abstract partial class TrackListBaseViewModel : ViewModelBase, IFilterabl
         NotifyCountProperties();
     }
 
-    protected Task RequestRadioAsync(IReadOnlyList<TrackInfo> tracks) => PlayerControl.StartRadioAsync(tracks);
+    protected Task RequestRadioAsync(TrackInfo track, PlaybackController.RadioIntent intent, Core.Youtube.Music.YtmFilterToken? initialFilter = null) =>
+        PlayerControl.StartRadioAsync(track, intent, initialFilter);
 
     public List<TrackInfo> GetItemsSnapshot() => _items.GetMasterTracks();
 

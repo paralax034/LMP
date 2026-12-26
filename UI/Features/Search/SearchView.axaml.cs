@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media;
+using LMP.UI.Controls;
 
 namespace LMP.UI.Features.Search;
 
@@ -183,10 +184,11 @@ public partial class SearchView : UserControl
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(SearchViewModel.SearchQuery) && _ribbonSv != null)
+            _ribbonSv.Offset = default;
         if (e.PropertyName == nameof(SearchViewModel.ShowNetworkSkeleton) && sender is SearchViewModel { ShowNetworkSkeleton: true })
         {
-            var sv = this.FindControl<ScrollViewer>("ResultsScrollViewer");
-            sv?.Offset = new Vector(0, 0);
+            this.FindControl<TrackListControl>("ResultsTrackList")?.ResetScrollPosition();
         }
     }
 
@@ -231,7 +233,7 @@ public partial class SearchView : UserControl
     }
 
     /// <summary>
-    /// Handles clicks on chips: LMB — instant search, RMB — item deletion.
+    /// Handles clicks on chips: LMB selects. ContextRequested owns deletion for both mouse and keyboard.
     /// </summary>
     private void OnSuggestionPointerPressed(object? sender, PointerPressedEventArgs e)
     {
@@ -244,11 +246,6 @@ public partial class SearchView : UserControl
         {
             e.Handled = true;
             ((ICommand)item.Owner.SuggestionClickCommand).Execute(item.Text);
-        }
-        else if (point.Properties.IsRightButtonPressed)
-        {
-            e.Handled = true;
-            ((ICommand)item.Owner.RemoveSuggestionCommand).Execute(item.Text);
         }
     }
 

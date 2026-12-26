@@ -19,6 +19,8 @@ public sealed class CopyHintService
     /// null = bottom center of the window.
     /// </summary>
     public event Action<string, CopyHintKind, Point?>? HintRequested;
+    internal event Action<CopyHintKind>? DismissRequested;
+    internal void Dismiss(CopyHintKind kind) => DismissRequested?.Invoke(kind);
 
     /// <summary>
     /// Recommended display duration for the notification in milliseconds.
@@ -46,5 +48,7 @@ public enum CopyHintKind
     /// <summary>No link / not linked to YouTube — orange triangle.</summary>
     Warning,
     /// <summary>Error — red cross.</summary>
-    Error
+    Error,
+    /// <summary>Neutral radio status without a glyph.</summary>
+    RadioStatus
 }

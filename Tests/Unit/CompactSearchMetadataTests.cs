@@ -97,6 +97,46 @@ public static class CompactSearchMetadataTests
         return Task.CompletedTask;
     }
 
+    [TestMethod(TestCategory.Unit, "Virtual track list: FilterApplied fires only on actual trimmed query changes", Group = TestGroups.Storage)]
+    public static Task TestFilterAppliedEventOnlyOnQueryChangeAsync()
+    {
+        var controller = (PlaybackController)RuntimeHelpers.GetUninitializedObject(typeof(PlaybackController));
+        var factory = new TrackViewModelFactory(null!, null!, controller, null!, null!, new TrackRegistry());
+        using var list = new VirtualTrackList(factory) { DispatchCollectionChangedSynchronously = true };
+        int filterAppliedCount = 0;
+        list.FilterApplied += () => filterAppliedCount++;
+
+        list.SetTracks([Track(0, "Alpha"), Track(1, "Beta"), Track(2, "Gamma")]);
+        TestAssert.Equal(0, filterAppliedCount);
+
+        list.AppendTracks([Track(3, "Delta")]);
+        TestAssert.True(list.RemoveTrack("local_search_fixture_3"));
+        TestAssert.Equal(0, filterAppliedCount);
+
+        list.ApplyFilter(string.Empty);
+        TestAssert.Equal(0, filterAppliedCount);
+
+        list.ApplyFilter("alpha");
+        TestAssert.Equal(1, filterAppliedCount);
+
+        // Unchanged query or trailing whitespace must not trigger a scroll reset.
+        list.ApplyFilter("alpha");
+        list.ApplyFilter("alpha ");
+        TestAssert.Equal(1, filterAppliedCount);
+
+        // Unrelated collection mutations while filtered must not trigger FilterApplied.
+        list.AppendTracks([Track(4, "Alpha two")]);
+        TestAssert.True(list.RemoveTrack("local_search_fixture_4"));
+        TestAssert.Equal(1, filterAppliedCount);
+
+        list.ApplyFilter("beta");
+        TestAssert.Equal(2, filterAppliedCount);
+
+        list.ApplyFilter(string.Empty);
+        TestAssert.Equal(3, filterAppliedCount);
+        return Task.CompletedTask;
+    }
+
     [TestMethod(TestCategory.Unit, "Virtual search: owner-projected metadata updates offscreen without replacing raw queue identity", Group = TestGroups.Storage)]
     public static Task TestOwnerSearchProjectionAsync()
     {

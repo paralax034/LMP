@@ -1,10 +1,11 @@
 using AsyncImageLoader;
-using Avalonia.Media.Imaging;
+using AsyncImageLoader.Core.Leases;
+using AsyncImageLoader.Core.Pipeline;
 
 namespace LMP.Core.Imaging;
 
 /// <summary>
-/// Adapter for AsyncImageLoader with automatic refCount management.
+/// Adapts the application image cache to AsyncImageLoader consumer leases.
 /// 
 /// <para><b>IMPORTANT:</b> Accepts HTTP/HTTPS URLs only.
 /// Local paths and invalid strings are rejected to prevent
@@ -26,26 +27,27 @@ public sealed class CachedImageLoader : IAsyncImageLoader
         _defaultQuality = defaultQuality;
     }
 
-    /// <summary>
-    /// Asynchronously provides a bitmap for the specified URL.
-    /// </summary>
-    /// <param name="url">The web URL of the image.</param>
-    /// <returns>A <see cref="Bitmap"/> instance or <see langword="null"/> in case of error or cancellation.</returns>
-    public async Task<Bitmap?> ProvideImageAsync(string url)
+    /// <inheritdoc />
+    public async Task<IImageLease?> LoadAsync(ImageLoadRequest request, CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrEmpty(url))
-            return null;
+        if (cancellationToken.IsCancellationRequested) return null;
 
-        // Strict validation: http:// and https:// only
+        var url = request.Source;
+        // Local paths and resource identifiers are handled by SmartImage, not this HTTP adapter.
         if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
             !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             return null;
 
         try
         {
-            return await _cache.GetImageAsync(url, _defaultQuality).ConfigureAwait(false);
+            var bitmap = await _cache.GetImageAsync(url, _defaultQuality, cancellationToken).ConfigureAwait(false);
+            // Every caller owns a lease, not the shared LRU bitmap. Releasing an image
+            // must not dispose a bitmap still used by other controls or retained by the cache.
+            return bitmap == null || cancellationToken.IsCancellationRequested
+                ? null
+                : ImageLease.NonOwning(bitmap);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             return null;
         }

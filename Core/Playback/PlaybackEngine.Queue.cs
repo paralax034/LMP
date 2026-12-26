@@ -1,244 +1,85 @@
-namespace LMP.Core.Playback;
+using LMP.Core.Youtube.Music;
 
-public enum RadioSourceKind { Track, Playlist, Artist }
+namespace LMP.Core.Playback;
 
 public sealed record RadioExcludedTrack(Guid StationId, TrackInfo Track, string TrackId, RadioOwnerContext Owner, long Sequence);
 
 public sealed record RadioExclusionTicket(RadioSession Station, TrackInfo Track, string TrackId, long ReplaceSequence, RadioOwnerContext Owner,
     bool WasCurrent = false, int PlaybackSession = -1);
 
-public sealed record RadioSource(string Key, string Title, IReadOnlyList<TrackInfo> Tracks,
-    RadioSourceKind Kind = RadioSourceKind.Track, bool ArtistSeedsResolved = false)
+public sealed record RadioAnchor(TrackInfo SeedTrack, string Title, string DirectionKey,
+    string? LocalPlaylistId = null, string? YoutubePlaylistId = null)
 {
-    public string? Cover => Tracks[0].ThumbnailUrl;
-    public static RadioSource Single(TrackInfo track) => new(track.Id, track.Title, [track]);
+    public string SeedVideoId => SeedTrack.GetRawId();
 
-    internal static bool IsUsableSeed(TrackInfo? track) =>
-        track != null && track.Id.StartsWith(Youtube.Utils.YoutubeIdHelper.VideoIdPrefix, StringComparison.Ordinal) &&
-        Youtube.Videos.VideoId.IsValid(track.GetRawIdSpan());
+    public string BasePlaylistId => string.IsNullOrEmpty(YoutubePlaylistId)
+        ? YtmRadioPlaylistIdBuilder.TrackMixPrefix + SeedVideoId
+        : YtmRadioPlaylistIdBuilder.PlaylistMixPrefix + YoutubePlaylistId;
 
-    public static RadioSource? Artist(TrackInfo track)
-    {
-        if (!track.IsOfficialArtist || !track.IsMusic ||
-            track.ArtistEvidence is not { } evidence || !evidence.Matches(track.Author, track.ChannelId) ||
-            string.IsNullOrWhiteSpace(evidence.Author) ||
-            Youtube.Channels.ChannelId.TryParse(evidence.ChannelId) is not { } channel ||
-            channel.Value != evidence.ChannelId || !IsUsableSeed(track)) return null;
+    internal static bool IsUsableSeed(TrackInfo? track) => track != null && IsUsableSeedId(track.Id);
 
-        return new("artist:" + channel.Value, evidence.Author, [track], RadioSourceKind.Artist);
-    }
+    internal static bool IsUsableSeedId(string id) =>
+        id.StartsWith(Youtube.Utils.YoutubeIdHelper.VideoIdPrefix, StringComparison.Ordinal) &&
+        !id.StartsWith(Youtube.Utils.YoutubeIdHelper.PlaylistIdPrefix, StringComparison.Ordinal) &&
+        Youtube.Videos.VideoId.IsValid(Youtube.Utils.YoutubeIdHelper.ExtractRawIdSpan(id));
 
-    internal RadioSource ResolveArtistSeeds(IEnumerable<TrackInfo> candidates, bool resolved = true)
-    {
-        if (Kind != RadioSourceKind.Artist) return this;
-        var tracks = Tracks.Concat(candidates.Where(track => Artist(track)?.Key == Key))
-            .DistinctBy(track => track.Id).Take(12).ToArray();
-        return this with { Tracks = tracks, ArtistSeedsResolved = resolved };
-    }
+    public static RadioAnchor ForTrack(TrackInfo track) => new(track, track.Title, track.Id);
 }
 
-internal readonly record struct RadioSeed(int SourceIndex, TrackInfo Track);
-
-public sealed record RadioSession(IReadOnlyList<RadioSource> Sources, int Round = 0)
+public sealed record RadioSession(RadioAnchor Anchor)
 {
+    internal const int MaxAutoReseedsPerStation = 24;
+
+    public IReadOnlyList<YtmRadioChip> ServerChips { get; init; } = [];
+    public IReadOnlyList<YtmFilterToken> ActiveFilters { get; init; } = [];
+    public string ActivePlaylistId { get; init; } = string.Empty;
+    public string? ContinuationToken { get; init; }
+    public IReadOnlyList<string> UsedReseedVideoIds { get; init; } = [];
+    // An unaccepted provider response is not evidence of exhaustion. Only a foreground
+    // More/Retry may revisit this already-counted seed; automatic refills stay bounded.
+    internal string? PendingFailedReseed { get; init; }
+
+    internal RadioSession? WithRadioPage(YtmRadioPage page, bool isContinuation = false)
+    {
+        if (page.IsFallbackQueue || (!isContinuation &&
+            !YtmRadioPlaylistIdBuilder.MatchesResolvedFilters(ActivePlaylistId, page.ResolvedPlaylistId))) return null;
+
+        return this with
+        {
+            ServerChips = page.Chips.Any(static chip => !chip.IsDefaultAll) ? page.Chips.ToArray() : ServerChips,
+            // A response cannot advance to the cursor it just consumed.
+            ContinuationToken = isContinuation && page.ContinuationToken == ContinuationToken ? null : page.ContinuationToken
+        };
+    }
+    // A failed reseed contributes its attempted ID, never its unvalidated playlist/cursor.
+    internal RadioSession ObserveReseedAttempt(RadioSession attempted, RadioSession? validatedResponse,
+        string? attemptedSeed = null)
+    {
+        var next = validatedResponse ?? this with { UsedReseedVideoIds = attempted.UsedReseedVideoIds };
+        return next with
+        {
+            PendingFailedReseed = validatedResponse == null && attemptedSeed != null ? attemptedSeed :
+                attemptedSeed == PendingFailedReseed ? null : PendingFailedReseed
+        };
+    }
+
     public Guid StationId { get; init; } = Guid.NewGuid();
     // Bound once when an explicit start is prepared; all edits and rounds retain this immutable owner.
     public RadioOwnerContext? Owner { get; init; }
-    public string Title => Sources[0].Title + (Sources.Count > 1 ? $" +{Sources.Count - 1}" : string.Empty);
-
-    internal IEnumerable<TrackInfo> Seeds() => SeedGroups().Select(seed => seed.Track);
-
-    // First give each selected source a slot; only use remaining slots for additional representatives.
-    // Shared seed IDs are fetched once but retain all source memberships.
-    internal IEnumerable<RadioSeed> SeedGroups(IReadOnlySet<string>? rejected = null)
-    {
-        // Eligibility is a scheduling constraint, not a post-scheduling filter: an
-        // exhausted group must not consume a slot ahead of a usable later source.
-        var eligible = new List<int>(Sources.Count);
-        for (int i = 0; i < Sources.Count; i++)
-        {
-            var source = Sources[i];
-            foreach (var track in source.Tracks)
-                if (IsEligibleSeed(source, track, rejected))
-                {
-                    eligible.Add(i);
-                    break;
-                }
-        }
-
-        int count = Math.Min(3, eligible.Count);
-        if (count == 0) yield break;
-
-        var scheduled = new List<(int Index, TrackInfo[] Tracks, long Visit)>(count);
-        for (int i = 0; i < count; i++)
-        {
-            int position = (int)(((long)i + Round) % eligible.Count);
-            int index = eligible[position];
-            var source = Sources[index];
-            TrackInfo[] group = source.Tracks
-                .Where(track => IsEligibleSeed(source, track, rejected)).ToArray();
-            // Advance this group's representative by its own number of scheduled visits, rather
-            // than by the global round (which may skip a residue forever when group counts align).
-            long visit = (long)(Round / eligible.Count) * count;
-            int partial = Round % eligible.Count;
-            for (int slot = 0; slot < count; slot++)
-                if ((position - slot + eligible.Count) % eligible.Count < partial) visit++;
-            scheduled.Add((index, group, visit));
-            yield return new(index, group[(int)(visit % group.Length)]);
-        }
-
-        int remaining = 3 - scheduled.Count;
-        for (int extra = 1; extra <= 2 && remaining > 0; extra++)
-        {
-            foreach (var (index, group, visit) in scheduled)
-            {
-                if (remaining == 0) break;
-                if (group.Length <= extra) continue;
-                int offset = extra * group.Length / Math.Min(3, group.Length);
-                yield return new(index, group[(int)((visit + offset) % group.Length)]);
-                remaining--;
-            }
-        }
-    }
-
-    private static bool IsEligibleSeed(RadioSource source, TrackInfo track, IReadOnlySet<string>? rejected) =>
-        RadioSource.IsUsableSeed(track) && (source.Kind == RadioSourceKind.Track || rejected?.Contains(track.Id) != true);
-
-    // Explicit discovery varies nearby YouTube ranks, not the chosen anchors or the source scheduler.
-    // Order each request-owned page once, before preview/commit. Quiet refills retain provider order.
-    internal void VaryDiscoveryPage(List<TrackInfo> page, string seedId, RadioWork work)
-    {
-        if (page.Count < 2 || work is not (RadioWork.Starting or RadioWork.Refreshing)) return;
-        const int bandWidth = 6;
-        uint salt = unchecked((uint)StationId.GetHashCode());
-        foreach (char c in seedId) salt = unchecked(salt * 31 + c);
-        var random = new Random(unchecked((int)(salt + (uint)Round * 0x9E3779B9u)));
-        var items = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(page);
-        for (int start = 0; start < items.Length; start += bandWidth)
-        {
-            var band = items.Slice(start, Math.Min(bandWidth, items.Length - start));
-            int first = (int)(((ulong)salt + (uint)Round + (uint)(start / bandWidth)) % (uint)band.Length);
-            (band[0], band[first]) = (band[first], band[0]);
-            random.Shuffle(band[1..]);
-        }
-    }
-
-    // Interleave pages within a source and then sources, skipping duplicates without consuming a group's turn.
-    internal static List<TrackInfo> MixSuggestions(IEnumerable<RadioSeed> seeds,
-        IReadOnlyDictionary<string, List<TrackInfo>> pages, HashSet<string> excluded, int limit = 20)
-    {
-        var groups = new List<List<TrackInfo>>(3);
-        foreach (var group in seeds.GroupBy(seed => seed.SourceIndex))
-        {
-            var sourcePages = group.Select(seed => seed.Track.Id).Distinct(StringComparer.Ordinal)
-                .Where(pages.ContainsKey).Select(id => pages[id]).ToArray();
-            var candidates = new List<TrackInfo>();
-            int longest = sourcePages.Length == 0 ? 0 : sourcePages.Max(page => page.Count);
-            for (int i = 0; i < longest; i++)
-                foreach (var page in sourcePages)
-                    if (i < page.Count) candidates.Add(page[i]);
-            groups.Add(candidates);
-        }
-
-        var suggestions = new List<TrackInfo>(Math.Min(limit, PlaybackEngine.RadioPageSize));
-        var positions = new int[groups.Count];
-        bool advanced;
-        do
-        {
-            advanced = false;
-            for (int i = 0; i < groups.Count && suggestions.Count < limit; i++)
-            {
-                var group = groups[i];
-                while (positions[i] < group.Count)
-                {
-                    var item = group[positions[i]++];
-                    if (string.IsNullOrWhiteSpace(item.Title) || !excluded.Add(item.Id)) continue;
-                    suggestions.Add(item);
-                    advanced = true;
-                    break;
-                }
-            }
-        } while (advanced && suggestions.Count < limit);
-        return suggestions;
-    }
-
-    internal bool HasSameSources(RadioSession other)
-    {
-        if (Sources.Count != other.Sources.Count) return false;
-        for (int i = 0; i < Sources.Count; i++)
-        {
-            var left = Sources[i];
-            var right = other.Sources[i];
-            if (left.Key != right.Key || left.Kind != right.Kind) return false;
-            // The artist is the source; its bounded sample of recordings may be enriched after the lookup.
-            if (left.Kind == RadioSourceKind.Artist) continue;
-            if (left.Tracks.Count != right.Tracks.Count) return false;
-            for (int j = 0; j < left.Tracks.Count; j++)
-                if (left.Tracks[j].Id != right.Tracks[j].Id) return false;
-        }
-        return true;
-    }
-
-    // Reordering preserves the exact sources and station identity. The next requested
-    // radio round can start at zero in the new order, without fetching on the drop itself.
-    internal RadioSession? MoveSource(string sourceKey, int destinationIndex)
-    {
-        if ((uint)destinationIndex >= (uint)Sources.Count || Sources.Count < 2) return null;
-        int from = -1;
-        for (int i = 0; i < Sources.Count; i++)
-            if (Sources[i].Key == sourceKey) { from = i; break; }
-        if (from < 0 || from == destinationIndex) return null;
-        var ordered = Sources.ToArray();
-        var moved = ordered[from];
-        if (from < destinationIndex)
-            Array.Copy(ordered, from + 1, ordered, from, destinationIndex - from);
-        else
-            Array.Copy(ordered, destinationIndex, ordered, destinationIndex + 1, from - destinationIndex);
-        ordered[destinationIndex] = moved;
-        return this with { Sources = ordered, Round = 0 };
-    }
-    internal RadioSession? Edit(IEnumerable<RadioSource> items, bool remove)
-    {
-        RadioSource[] next;
-        if (remove)
-        {
-            var keys = items.Select(s => s.Key).ToHashSet(StringComparer.Ordinal);
-            next = Sources.Where(s => !keys.Contains(s.Key)).ToArray();
-        }
-        else
-        {
-            next = items.Concat(Sources).DistinctBy(s => s.Key).ToArray();
-        }
-        return next.Length == 0 ? null : this with { Sources = next, Round = 0 };
-    }
+    public string Title => Anchor.Title;
 }
 
-// Request-local bounded page metadata. Mixing is repeatable because the initial set is
-// immutable for the request; an invalidated seed can never consume another page's dedup slot.
-internal sealed record RadioFetchedRound(IReadOnlyList<RadioSeed> Seeds,
-    IReadOnlyDictionary<string, List<TrackInfo>> Pages, IReadOnlySet<string> Excluded,
-    IReadOnlyList<(TrackInfo Seed, List<TrackInfo> Page)> FallbackPages)
+// Only count items admitted from this page, excluding retained automatic rows and reserve.
+internal sealed class RadioAdmission
 {
-    internal List<TrackInfo> Mix(RadioSession plan, IReadOnlySet<string> rejected,
-        Func<TrackInfo, bool>? fallbackIsCurrent = null)
-    {
-        var excluded = new HashSet<string>(Excluded, StringComparer.Ordinal);
-        excluded.UnionWith(rejected);
-        var seeds = Seeds.Where(seed => !rejected.Contains(seed.Track.Id) ||
-            PlaybackEngine.IsExplicitTrackSource(plan, seed.Track.Id));
-        var suggestions = RadioSession.MixSuggestions(seeds, Pages, excluded, int.MaxValue);
-        if (fallbackIsCurrent != null)
-            foreach (var (seed, page) in FallbackPages)
-                if (fallbackIsCurrent(seed))
-                    suggestions.AddRange(page.Where(track => !string.IsNullOrWhiteSpace(track.Title) &&
-                        excluded.Add(track.Id)));
-        return suggestions;
-    }
+    internal int Count;
+    internal bool AllDuplicates;
 }
 
 public enum RadioWork { Idle, Starting, Editing, Refreshing, Adding, Background, Empty, Failed, Interrupted }
 
-internal enum RadioTailUpdateResult { Applied, Empty, Stale }
+
+internal enum RadioTailUpdateResult { Applied, CursorAdvanced, Empty, Stale }
 
 
 /// <summary>
@@ -395,13 +236,37 @@ public sealed partial class PlaybackEngine
     // Not a second queue: bounded, unplayed candidate metadata from the last successful round.
     // Lives only with the committed station under the queue lock.
     private readonly List<TrackInfo> _radioReserve = new(RadioReserveLimit);
+    private RadioDirectionSnapshot? _radioDirectionMemory;
     private RadioSession? _station;
+    private readonly RadioStyleAttribution _radioStyles = new();
+
+    private void CommitRadioStylesLocked(bool futureFullyReissued, string? retainedCurrentId = null)
+    {
+        var state = _auth.State;
+        _radioStyles.Commit(_station, _trackRegistry.CaptureOwnerScope(), state.ActiveGaiaId,
+            state.IsAuthenticated, futureFullyReissued, retainedCurrentId);
+    }
+
+    internal bool IsStyleOwnerCurrent(RadioStyleSelection selection)
+    {
+        var state = _auth.State;
+        var ledger = selection.Ledger;
+        return ledger.Owner.IsAuthenticated == state.IsAuthenticated &&
+            RadioDirectionStore.CanUseOwner(ledger.Owner, state.ActiveGaiaId) && _trackRegistry.IsOwnerScopeCurrent(ledger.Scope);
+    }
+
+    internal bool IsStylePlayAdmitted(RadioStylePlay play)
+    {
+        lock (_queueLock)
+            return _radioStyles.StillAdmitted(play, _station, _queue, _radioTail) && IsStyleOwnerCurrent(play.Selection);
+    }
+
     private string? _radioTitle => _station?.Title;
     internal RadioSession? Station { get { lock (_queueLock) return _station; } }
 
     // Queue replacement publishes the station before PlayTrackCoreAsync updates CurrentTrack.
     // Capture a coherent identity at one queue-lock observation; a mismatched track is not station evidence.
-    internal (RadioSession? Station, TrackInfo? Current) CaptureRadioMemoryContext()
+    internal (RadioSession? Station, TrackInfo? Current) CaptureRadioRefillContext()
     {
         lock (_queueLock)
         {
@@ -417,7 +282,6 @@ public sealed partial class PlaybackEngine
         queue[currentIndex].Id == current.Id;
     private long _radioEpoch;
     private readonly HashSet<string> _radioRejected = new(StringComparer.Ordinal);
-    private readonly RadioDiscoveryHistory _radioDiscovery = new();
     // Explicit feedback is distinct from ordinary RemoveFromQueue suppression, so undo cannot undo a deletion.
     private readonly Dictionary<string, RadioExcludedTrack> _radioExplicitRejected = new(StringComparer.Ordinal);
     private long _radioExclusionSequence;
@@ -452,41 +316,18 @@ public sealed partial class PlaybackEngine
                 item.Owner == owner;
     }
 
-    internal static bool CanReorderRadioSourcePlan(RadioSession expected, RadioSession? active, long expectedSequence,
-        long actualSequence, RadioOwnerContext owner) =>
-        active != null && ReferenceEquals(expected, active) && active.Owner == owner && active.Sources.Count > 1 &&
-        expectedSequence == actualSequence;
-
-    // This is a station metadata commit, not a radio-tail update. No audio, queue, reserve,
-    // rejection set, queue generation or playback session is modified.
-    internal bool TryReorderRadioSource(RadioSession expected, long sequence, RadioOwnerContext owner,
-        string sourceKey, int destinationIndex, Func<bool> isOwnerCurrent, out RadioSession? reordered)
-    {
-        lock (_queueLock)
-        {
-            reordered = null;
-            if (!CanReorderRadioSourcePlan(expected, _station, sequence, ReplaceSequence, owner) ||
-                !isOwnerCurrent() || _pendingCurrentRadioExclusion != null ||
-                IsPendingRadioAdvanceLocked() || IsPendingWaitingRadioAdvanceLocked()) return false;
-            reordered = expected.MoveSource(sourceKey, destinationIndex);
-            if (reordered == null) return false;
-            _station = reordered;
-        }
-        // Only station metadata changed; the controller publishes RadioChanged after
-        // rebasing feedback tickets and scheduling state. QueueChanged would rescan the queue.
-        return true;
-    }
     internal static bool IsExplicitTrackSource(RadioSession? station, string trackId) =>
-        station?.Sources.Any(source => source.Kind == RadioSourceKind.Track && source.Key == trackId) == true;
+        station?.Anchor is { LocalPlaylistId: null } anchor && anchor.SeedTrack.Id == trackId;
 
     internal static bool CanExcludeRadioTrack(RadioExclusionTicket ticket, RadioSession? station, long sequence,
         IReadOnlyList<TrackInfo> queue, int currentIndex, TrackInfo? current,
         IReadOnlyDictionary<string, RadioExcludedTrack> rejected, HashSet<TrackInfo>? automatic = null,
-        int playbackSession = -1)
+        int playbackSession = -1, bool requireAutomatic = false)
     {
         if (!ReferenceEquals(ticket.Station, station) || station?.Owner != ticket.Owner || ticket.ReplaceSequence != sequence ||
             !IsRadioMemoryCurrent(station, queue, currentIndex, current) || ticket.TrackId != ticket.Track.Id ||
             IsExplicitTrackSource(station, ticket.TrackId) || rejected.ContainsKey(ticket.TrackId) ||
+            (requireAutomatic && automatic?.Contains(ticket.Track) != true) ||
             !queue.Any(track => ReferenceEquals(track, ticket.Track))) return false;
         bool targetsCurrent = ReferenceEquals(queue[currentIndex], ticket.Track);
         if (targetsCurrent != ticket.WasCurrent) return false;
@@ -500,7 +341,7 @@ public sealed partial class PlaybackEngine
     internal static RadioExclusionTicket? CreateRadioExclusionTicket(RadioSession? station, RadioSession? expectedStation,
         long sequence, RadioOwnerContext owner, IReadOnlyList<TrackInfo> queue, int currentIndex, TrackInfo? current,
         IReadOnlyDictionary<string, RadioExcludedTrack> rejected, string trackId, HashSet<TrackInfo>? automatic = null,
-        int playbackSession = -1)
+        int playbackSession = -1, bool requireAutomatic = false)
     {
         if (station == null || !ReferenceEquals(station, expectedStation) || station.Owner != owner) return null;
         // A virtual row may display the canonical registry instance rather than the raw queue object.
@@ -512,17 +353,43 @@ public sealed partial class PlaybackEngine
         var ticket = new RadioExclusionTicket(station, actual, trackId, sequence, owner, wasCurrent,
             wasCurrent ? playbackSession : -1);
         return CanExcludeRadioTrack(ticket, station, sequence, queue, currentIndex, current, rejected, automatic,
-            playbackSession) ? ticket : null;
+            playbackSession, requireAutomatic) ? ticket : null;
     }
 
-    internal RadioExclusionTicket? CaptureRadioExclusion(TrackInfo track, RadioSession expectedStation, RadioOwnerContext owner)
+    internal RadioTuneTarget? CaptureTuneTarget(PlaybackController.RadioIntent intent, TrackInfo displayed,
+        bool playingOnly, TrackRegistry.OwnerScope? scope, bool external)
+    {
+        lock (_queueLock)
+        {
+            if (!ReferenceEquals(intent.CommittedStation, _station) || _station == null ||
+                intent.Owner != _station.Owner || !RadioAnchor.IsUsableSeed(displayed) ||
+                _radioExplicitRejected.ContainsKey(displayed.Id)) return null;
+            var row = external ? displayed : RadioTuneTarget.ResolveOccurrence(displayed, _queue);
+            if (row == null) return null;
+            var target = new RadioTuneTarget(intent, row, row.Id, ReplaceSequence, playingOnly ? _session.Current : null)
+                { OwnerScope = scope, IsExternal = external };
+            return IsTuneTargetLiveLocked(target) ? target : null;
+        }
+    }
+
+    internal bool IsTuneTargetLive(RadioTuneTarget target)
+    {
+        lock (_queueLock) return IsTuneTargetLiveLocked(target);
+    }
+
+    private bool IsTuneTargetLiveLocked(RadioTuneTarget target) =>
+        !_radioExplicitRejected.ContainsKey(target.TrackId) &&
+        target.IsLive(_station, ReplaceSequence, _queue, _currentIndex, CurrentTrack?.Id, _session.Current);
+
+    internal RadioExclusionTicket? CaptureRadioExclusion(TrackInfo track, RadioSession expectedStation, RadioOwnerContext owner,
+        bool requireAutomatic = false)
     {
         lock (_queueLock)
         {
             if (_pendingCurrentRadioExclusion is { } pending && pending.TrackId == track.Id &&
                 pending.Station.StationId == expectedStation.StationId && pending.Owner == owner) return null;
             return CreateRadioExclusionTicket(_station, expectedStation, ReplaceSequence, owner, _queue, _currentIndex,
-                CurrentTrack, _radioExplicitRejected, track.Id, _radioTail, _session.Current);
+                CurrentTrack, _radioExplicitRejected, track.Id, _radioTail, _session.Current, requireAutomatic);
         }
     }
 
@@ -615,99 +482,20 @@ public sealed partial class PlaybackEngine
 
     // Hidden fallback candidates are selected only from the actual station queue, never from a
     // separate library/history lookup. The accepted automatic rows remain ordinary queue rows.
-    internal static TrackInfo? SelectRadioFallbackSeed(IReadOnlyList<TrackInfo> queue, int currentIndex,
-        HashSet<TrackInfo> automatic, IReadOnlySet<string> blocked, IReadOnlySet<string> preferred)
+    private static bool DirectionBlockedLocked(RadioSession station, string id, RadioDirectionSnapshot? memory) =>
+        memory?.Blocks(station.Anchor.DirectionKey, id) == true;
+    private void FilterDirectionReserveLocked(RadioSession station)
     {
-        if ((uint)currentIndex >= (uint)queue.Count) return null;
-        TrackInfo? first = null;
-        // Current, then upcoming suggestions, then earlier suggestions (most recent first).
-        for (int offset = 0; offset < queue.Count; offset++)
-        {
-            int position = currentIndex + offset;
-            if (position >= queue.Count) position = queue.Count - 1 - offset;
-            var track = queue[position];
-            if (!automatic.Contains(track) || !RadioSource.IsUsableSeed(track) || blocked.Contains(track.Id)) continue;
-            if (preferred.Contains(track.Id)) return track;
-            first ??= track;
-        }
-        return first;
+        if (_radioDirectionMemory is { Entries.Count: > 0 } memory)
+            _radioReserve.RemoveAll(track => DirectionBlockedLocked(station, track.Id, memory));
     }
-
-    private bool IsRadioRefillContextLocked(RadioSession station, long sequence, RadioOwnerContext owner) =>
-        ReferenceEquals(station, _station) && sequence == ReplaceSequence && station.Owner == owner &&
-        IsRadioMemoryCurrent(station, _queue, _currentIndex, CurrentTrack);
-
-    internal TrackInfo? CaptureRadioFallbackSeed(RadioSession station, long sequence, RadioOwnerContext owner,
-        IReadOnlySet<string> attempted, IReadOnlySet<string> preferred)
+    internal void UpdateDirectionMemory(RadioOwnerContext owner, RadioDirectionSnapshot memory, Func<bool> isScopeCurrent)
     {
         lock (_queueLock)
         {
-            if (!IsRadioRefillContextLocked(station, sequence, owner)) return null;
-            var blocked = new HashSet<string>(attempted, StringComparer.Ordinal);
-            blocked.UnionWith(_radioRejected);
-            blocked.UnionWith(ScopedRadioExclusionIds(_radioExplicitRejected.Values, station, owner));
-            // An explicit representative is handled by the regular source scheduler.
-            blocked.UnionWith(station.Sources.SelectMany(source => source.Tracks).Select(track => track.Id));
-            return SelectRadioFallbackSeed(_queue, _currentIndex, _radioTail, blocked, preferred);
-        }
-    }
-
-
-    private bool IsRadioFallbackSeedCurrentLocked(TrackInfo seed) =>
-        _radioTail.Contains(seed) && _queue.Contains(seed) && !_radioRejected.Contains(seed.Id) &&
-        !_radioExplicitRejected.ContainsKey(seed.Id);
-
-    // Keep source-page selection and final admission under the same queue lock.
-    // Current-track exclusion is admitted by the actor independently of the controller gate.
-    private List<TrackInfo> MixRadioRoundLocked(RadioFetchedRound round, RadioSession plan,
-        RadioSession? expectedStation, RadioOwnerContext owner, bool reset)
-    {
-        if (reset) return round.Mix(plan, new HashSet<string>(StringComparer.Ordinal));
-        var rejected = ScopedRadioExclusionIds(_radioExplicitRejected.Values, expectedStation, owner)
-            .ToHashSet(StringComparer.Ordinal);
-        return round.Mix(plan, rejected, IsRadioFallbackSeedCurrentLocked);
-    }
-
-    internal List<TrackInfo> PreviewRadioRound(RadioFetchedRound round, RadioSession plan,
-        RadioSession expectedStation, long sequence, RadioOwnerContext owner)
-    {
-        lock (_queueLock)
-            return IsRadioRefillContextLocked(expectedStation, sequence, owner)
-                ? MixRadioRoundLocked(round, plan, expectedStation, owner, reset: false)
-                : [];
-    }
-
-    // Per-page rank snapshots allow equally fresh representatives to interleave before the cutoff.
-    // The final admission still checks the live queue, current feedback and history atomically.
-    internal Dictionary<string, int> CaptureRadioDiscoveryRanks(RadioSession station, long sequence, RadioOwnerContext owner,
-        IEnumerable<List<TrackInfo>> pages)
-    {
-        var ranks = new Dictionary<string, int>(StringComparer.Ordinal);
-        IReadOnlyList<TrackInfo> snapshot;
-        lock (_queueLock)
-        {
-            if (!IsRadioRefillContextLocked(station, sequence, owner)) return ranks;
-            _radioDiscovery.CopyRanksTo(ranks);
-            snapshot = _queueSnapshot ??= [.. _queue];
-        }
-        // Scan the immutable snapshot outside the queue lock. Index candidate IDs, not the whole library queue.
-        foreach (var page in pages)
-            foreach (var track in page) ranks.TryAdd(track.Id, 0);
-        foreach (var track in snapshot)
-            if (ranks.ContainsKey(track.Id)) ranks[track.Id] = int.MaxValue;
-        return ranks;
-    }
-
-    // Use the live queue and its suppression sets, not just the snapshot from before the network
-    // request. This catches duplicates admitted or rejected while a source page was in flight.
-    internal int CountNovelRadioCandidates(RadioSession station, long sequence, RadioOwnerContext owner,
-        IEnumerable<TrackInfo> candidates)
-    {
-        lock (_queueLock)
-        {
-            if (!IsRadioRefillContextLocked(station, sequence, owner)) return 0;
-            return CollectRadioReserve(candidates, _queue, _radioRejected,
-                ScopedRadioExclusionIds(_radioExplicitRejected.Values, station, owner)).Count;
+            if (_station is not { } station || station.Owner != owner || !isScopeCurrent()) return;
+            _radioDirectionMemory = memory;
+            FilterDirectionReserveLocked(station);
         }
     }
     internal bool TryFillRadioFromReserve(RadioSession station, long sequence, RadioOwnerContext owner, int target,
@@ -718,6 +506,7 @@ public sealed partial class PlaybackEngine
             if (!ReferenceEquals(station, _station) || station.Owner != owner || sequence != ReplaceSequence ||
                 !isOwnerCurrent() || !IsRadioMemoryCurrent(station, _queue, _currentIndex, CurrentTrack) ||
                 _radioReserve.Count == 0) return false;
+            FilterDirectionReserveLocked(station);
             int limit = Math.Clamp(target - CountFutureAutomaticLocked(), 0, RadioPageSize);
             if (!ApplyRadioTail(_queue, _currentIndex, _queueSource, _radioTail, _radioRejected, _radioReserve,
                     append: true, reset: false, ScopedRadioExclusionIds(_radioExplicitRejected.Values, _station, owner), limit))
@@ -730,13 +519,13 @@ public sealed partial class PlaybackEngine
         return true;
     }
 
-    internal bool TryExcludeRadioTrack(RadioExclusionTicket ticket, Func<bool> isOwnerCurrent, out int refillTarget)
+    internal bool TryExcludeRadioTrack(RadioExclusionTicket ticket, Func<bool> isOwnerCurrent, out int refillTarget, bool requireAutomatic = false)
     {
         refillTarget = 0;
         bool changed;
         lock (_queueLock)
         {
-            if (ticket.WasCurrent || !CanExcludeRadioTrack(ticket, _station, ReplaceSequence, _queue, _currentIndex, CurrentTrack,
+            if (ticket.WasCurrent || (requireAutomatic && !_radioTail.Contains(ticket.Track)) || !CanExcludeRadioTrack(ticket, _station, ReplaceSequence, _queue, _currentIndex, CurrentTrack,
                     _radioExplicitRejected, _radioTail, _session.Current) || !isOwnerCurrent()) return false;
             _radioExplicitRejected.Add(ticket.TrackId,
                 new(ticket.Station.StationId, ticket.Track, ticket.TrackId, ticket.Owner, ++_radioExclusionSequence));
@@ -877,18 +666,22 @@ public sealed partial class PlaybackEngine
         }
     }
 
-    // An explicitly added direct track source overrides its own feedback only at successful station commit.
-    // A group containing the same recording is not an explicit override of that track.
+    internal RadioExcludedTrack? CaptureRadioUndoTrack(RadioSession expected, RadioOwnerContext owner, string trackId)
+    {
+        lock (_queueLock)
+            return _station is { } station && station.StationId == expected.StationId && station.Owner == owner &&
+                _radioExplicitRejected.TryGetValue(trackId, out var item) && CanUndoRadioExclusion(item, station, _radioExplicitRejected)
+                    ? item : null;
+    }
+
+    // A direct track anchor overrides its own temporary exclusion only on commit.
     internal static void CommitRadioExclusions(Dictionary<string, RadioExcludedTrack> rejected, RadioSession? station, bool reset)
     {
         if (reset) rejected.Clear();
-        else if (station != null)
-            foreach (var source in station.Sources)
-                if (source.Kind == RadioSourceKind.Track && rejected.TryGetValue(source.Key, out var item) &&
-                    item.StationId == station.StationId && item.Owner == station.Owner)
-                    rejected.Remove(source.Key);
+        else if (station?.Anchor is { LocalPlaylistId: null } anchor &&
+            rejected.TryGetValue(anchor.SeedTrack.Id, out var item) && item.StationId == station.StationId && item.Owner == station.Owner)
+            rejected.Remove(anchor.SeedTrack.Id);
     }
-
     internal static IEnumerable<string> ScopedRadioExclusionIds(IEnumerable<RadioExcludedTrack> rejected,
         RadioSession? station, RadioOwnerContext? owner) =>
         station != null && owner != null && station.Owner == owner
@@ -908,7 +701,6 @@ public sealed partial class PlaybackEngine
     {
         if (_radioTail.Remove(item)) _radioRejected.Add(item.Id);
     }
-    internal string? RadioTitle { get { lock (_queueLock) return _radioTitle; } }
     internal long ReplaceSequence => Volatile.Read(ref _queueReplaceSeq);
 
     internal static List<TrackInfo> ComposeRadio(IReadOnlyList<TrackInfo> queue, int current,
@@ -947,15 +739,65 @@ public sealed partial class PlaybackEngine
         expectedSequence == actualSequence && ReferenceEquals(expectedStation, activeStation) &&
         expectedCurrent != null && expectedCurrent.Id == activeCurrent?.Id;
 
+    internal static RadioSession? AdvanceEmptyRadioTransport(long expectedSequence, long actualSequence,
+        RadioSession? expectedStation, RadioSession? activeStation, TrackInfo? expectedCurrent,
+        TrackInfo? activeCurrent, RadioSession proposed, RadioOwnerContext owner, bool ownerCurrent)
+    {
+        if (!ownerCurrent || activeStation == null || activeStation.Owner != owner || proposed.Owner != owner ||
+            !CanApplyRadioTail(expectedSequence, actualSequence, expectedStation, activeStation, expectedCurrent, activeCurrent) ||
+            activeStation.StationId != proposed.StationId || !ReferenceEquals(activeStation.Anchor, proposed.Anchor) ||
+            !activeStation.ActiveFilters.SequenceEqual(proposed.ActiveFilters) ||
+            proposed.UsedReseedVideoIds.Count > RadioSession.MaxAutoReseedsPerStation ||
+            proposed.UsedReseedVideoIds.Count < activeStation.UsedReseedVideoIds.Count ||
+            (proposed.PendingFailedReseed is { } retry &&
+                (retry == proposed.Anchor.SeedVideoId || !proposed.UsedReseedVideoIds.Contains(retry, StringComparer.Ordinal))))
+            return null;
+        for (int i = 0; i < activeStation.UsedReseedVideoIds.Count; i++)
+            if (!string.Equals(activeStation.UsedReseedVideoIds[i], proposed.UsedReseedVideoIds[i], StringComparison.Ordinal))
+                return null;
+
+        if (activeStation.ActivePlaylistId == proposed.ActivePlaylistId &&
+            activeStation.ContinuationToken == proposed.ContinuationToken &&
+            activeStation.PendingFailedReseed == proposed.PendingFailedReseed &&
+            activeStation.UsedReseedVideoIds.SequenceEqual(proposed.UsedReseedVideoIds))
+            return null;
+
+        // A transport-only commit cannot replace visible suggestions, reserve, filters or chips.
+        return activeStation with
+        {
+            ActivePlaylistId = proposed.ActivePlaylistId,
+            ContinuationToken = proposed.ContinuationToken,
+            UsedReseedVideoIds = proposed.UsedReseedVideoIds,
+            PendingFailedReseed = proposed.PendingFailedReseed
+        };
+    }
+
     // Admission filters against the live authoritative queue before applying the page limit.
     // Partial replacement pages fill existing automatic slots; retain valid older suggestions in
     // unfilled slots instead of deleting the rest of the user's radio queue.
     internal static bool ApplyRadioTail(List<TrackInfo> queue, int current, QueueSource source,
         HashSet<TrackInfo> automatic, HashSet<string> rejected, IReadOnlyList<TrackInfo> page, bool append, bool reset,
         IEnumerable<string>? explicitRejected = null, int limit = RadioPageSize, bool requireNovel = false,
-        RadioDiscoveryHistory? discovery = null)
+        Func<TrackInfo, bool>? retainAutomatic = null, bool strictReplace = false, bool replaceQueue = false,
+        TrackInfo? preserveSeedOccurrence = null, RadioAdmission? admission = null)
     {
         var ids = new HashSet<string>(StringComparer.Ordinal);
+        if (replaceQueue && !append)
+        {
+            var active = queue[current];
+            ids.Add(active.Id);
+            var next = page.Where(t => !string.IsNullOrWhiteSpace(t.Title) && ids.Add(t.Id)).Take(limit).ToList();
+            if (next.Count == 0) return false;
+            admission?.Count = next.Count;
+
+            queue.Clear();
+            queue.Add(active);
+            queue.AddRange(next);
+            automatic.Clear();
+            automatic.UnionWith(next);
+            if (reset) rejected.Clear();
+            return true;
+        }
         if (!reset)
         {
             ids.UnionWith(rejected);
@@ -964,26 +806,23 @@ public sealed partial class PlaybackEngine
         for (int i = 0; i < queue.Count; i++)
         {
             var track = queue[i];
-            if (append || i <= current || (!automatic.Contains(track) && !source.ContainsTrack(track.Id)))
+            if (append || i <= current || ReferenceEquals(track, preserveSeedOccurrence) ||
+                (!automatic.Contains(track) && (strictReplace || !source.ContainsTrack(track.Id))))
                 ids.Add(track.Id);
         }
-        // Per-page ordering alone is insufficient: interleaving several pages can put twenty
-        // live old IDs ahead of the only novel one. Prefer novel IDs against the authoritative
-        // queue across the complete bounded round before the admission limit.
         var existing = requireNovel ? queue.Select(track => track.Id).ToHashSet(StringComparer.Ordinal) : null;
-        // A fresh eligible ID wins over one displaced by a recent refresh; live rows come last.
-        // On an exhausted small pool this remains a soft ranking, never another rejection.
-        IEnumerable<TrackInfo> ordered = existing == null ? page : page.OrderBy(track =>
-            existing.Contains(track.Id) ? int.MaxValue : discovery?.Rank(track.Id) ?? 0);
+        IEnumerable<TrackInfo> ordered = existing == null ? page : page.OrderBy(track => existing.Contains(track.Id));
         var additions = ordered.Where(t => !string.IsNullOrWhiteSpace(t.Title) && ids.Add(t.Id)).Take(limit).ToList();
         if (additions.Count == 0 || (existing != null && additions.All(track => existing.Contains(track.Id)))) return false;
+        admission?.Count = additions.Count;
 
         if (!append)
         {
             var replacementSlots = new List<int>();
             for (int i = current + 1; i < queue.Count; i++)
-                if (automatic.Contains(queue[i]) || source.ContainsTrack(queue[i].Id)) replacementSlots.Add(i);
-            if (!reset)
+                if (!ReferenceEquals(queue[i], preserveSeedOccurrence) &&
+                    (automatic.Contains(queue[i]) || (!strictReplace && source.ContainsTrack(queue[i].Id)))) replacementSlots.Add(i);
+            if (!reset && !strictReplace)
             {
                 // A short replacement page may have only a few genuinely new eligible IDs.
                 // Keep the remaining old slots first, then use displaced valid items only as fallback.
@@ -991,17 +830,14 @@ public sealed partial class PlaybackEngine
                 for (int i = filled; i < replacementSlots.Count; i++)
                 {
                     var item = queue[replacementSlots[i]];
-                    if (automatic.Contains(item) && ids.Add(item.Id)) additions.Add(item);
+                    if (automatic.Contains(item) && (retainAutomatic == null || retainAutomatic(item)) && ids.Add(item.Id)) additions.Add(item);
                 }
                 for (int i = 0; i < filled && additions.Count < replacementSlots.Count; i++)
                 {
                     var item = queue[replacementSlots[i]];
-                    if (automatic.Contains(item) && ids.Add(item.Id)) additions.Add(item);
+                    if (automatic.Contains(item) && (retainAutomatic == null || retainAutomatic(item)) && ids.Add(item.Id)) additions.Add(item);
                 }
             }
-            if (!reset && discovery != null)
-                discovery.Remember(replacementSlots.Select(i => queue[i])
-                    .Where(track => automatic.Contains(track) && !ids.Contains(track.Id)).Select(track => track.Id));
             int replaceCount = Math.Min(additions.Count, replacementSlots.Count);
             for (int i = 0; i < replaceCount; i++)
                 queue[replacementSlots[i]] = additions[i];
@@ -1011,8 +847,10 @@ public sealed partial class PlaybackEngine
             // to a manual row. A new station reset deliberately drops the old membership.
             var currentAutomatic = !reset && (uint)current < (uint)queue.Count &&
                 automatic.Contains(queue[current]) ? queue[current] : null;
+            bool keepSeedAutomatic = !reset && preserveSeedOccurrence != null && automatic.Contains(preserveSeedOccurrence);
             automatic.Clear();
             if (currentAutomatic != null) automatic.Add(currentAutomatic);
+            if (keepSeedAutomatic) automatic.Add(preserveSeedOccurrence!);
             if (reset) rejected.Clear();
             automatic.UnionWith(additions);
             for (int i = replaceCount; i < additions.Count; i++) queue.Add(additions[i]);
@@ -1036,13 +874,11 @@ public sealed partial class PlaybackEngine
             .Take(RadioReserveLimit).ToList();
     }
 
-    // A successful explicit refresh may return only a few candidates. Keep the existing
-    // reserve as a lower-priority source of eligible spares, but never across a source edit
-    // or a new station. This also avoids a needless fetch on the next exclusion.
+    // Retain eligible spares only within the committed style.
     internal static bool ShouldRetainRadioReserve(RadioSession? previous, RadioSession? station, bool append,
         bool reset, bool requireNovel) =>
         !reset && (append || (requireNovel && previous != null && station != null &&
-            previous.StationId == station.StationId && previous.Owner == station.Owner && previous.HasSameSources(station)));
+            previous.StationId == station.StationId && previous.Owner == station.Owner && previous.ActivePlaylistId == station.ActivePlaylistId));
 
     private void SetRadioReserveLocked(IEnumerable<TrackInfo> candidates, bool append, RadioSession? station)
     {
@@ -1055,10 +891,42 @@ public sealed partial class PlaybackEngine
     internal static bool CanEndRadioStation(RadioSession? station, Guid expectedStationId, RadioOwnerContext? owner) =>
         station != null && station.StationId == expectedStationId && owner != null && station.Owner == owner;
 
+    internal sealed record RadioFilterTail(RadioSession Station, long Sequence, TrackInfo[] Candidates, int VisibleCount)
+    {
+        internal bool MatchesStation(RadioSession plan, long sequence) => Sequence == sequence &&
+            Station.StationId == plan.StationId && Station.Owner == plan.Owner && ReferenceEquals(Station.Anchor, plan.Anchor);
+
+        internal bool Matches(RadioSession plan, long sequence) =>
+            MatchesStation(plan, sequence) && Station.ActivePlaylistId == plan.ActivePlaylistId;
+
+        internal int RestoreLimit => VisibleCount > 0 ? VisibleCount : RadioPageSize;
+
+        internal RadioSession RestoreSession(RadioSession plan, RadioSession current) => Station with
+        {
+            ActiveFilters = plan.ActiveFilters,
+            UsedReseedVideoIds = current.UsedReseedVideoIds,
+            PendingFailedReseed = plan.PendingFailedReseed,
+            ServerChips = Station.ServerChips.Count > 0 ? Station.ServerChips : current.ServerChips
+        };
+    }
+
+    internal RadioFilterTail? CaptureRadioFilterTail(RadioSession station, long sequence)
+    {
+        lock (_queueLock)
+        {
+            if (!ReferenceEquals(_station, station) || ReplaceSequence != sequence) return null;
+            var visible = _queue.Skip(_currentIndex + 1).Where(_radioTail.Contains).Take(RadioReserveLimit + 1).ToArray();
+            if (visible.Length > RadioReserveLimit || (visible.Length == 0 && _radioReserve.Count == 0)) return null;
+            return new(station, sequence, [.. visible, .. _radioReserve], visible.Length);
+        }
+    }
+
     internal RadioTailUpdateResult UpdateRadioTail(IReadOnlyList<TrackInfo>? page, TrackInfo? expected, RadioSession? station,
         bool append, bool reset = false, long? expectedSequence = null, RadioSession? expectedStation = null,
         RadioOwnerContext? owner = null, Func<bool>? isOwnerCurrent = null, int? refillTarget = null, bool requireNovel = false,
-        Guid? expectedEndStationId = null, RadioFetchedRound? fetchedRound = null)
+        Guid? expectedEndStationId = null, RadioDirectionSnapshot? direction = null,
+        bool strictReplace = false, bool advanceContinuation = false, int? replacementLimit = null,
+        bool replaceQueue = false, RadioTuneTarget? tuneTarget = null, RadioAdmission? admission = null)
     {
         lock (_queueLock)
         {
@@ -1070,17 +938,21 @@ public sealed partial class PlaybackEngine
                     (!CanEndRadioStation(_station, stationId, owner) || isOwnerCurrent?.Invoke() == false))
                     return RadioTailUpdateResult.Stale;
                 Interlocked.Increment(ref _radioEpoch);
-                if (_radioTitle == null) return RadioTailUpdateResult.Empty;
+                if (_radioTitle == null)
+                {
+                    _radioDirectionMemory = null;
+                    return RadioTailUpdateResult.Empty;
+                }
                 for (int i = _queue.Count - 1; i > _currentIndex; i--)
                     if (_radioTail.Contains(_queue[i])) _queue.RemoveAt(i);
                 _radioTail.Clear();
                 _radioReserve.Clear();
+                _radioDirectionMemory = null;
                 _station = null;
                 _radioWaitingAfterExclusion = null;
                 _radioPendingAdvance = null;
                 _pendingWaitingRadioAdvance = null;
                 _radioRejected.Clear();
-                _radioDiscovery.Clear();
                 _radioExplicitRejected.Clear();
                 _queueSource = TransitionOnClearQueue(ref _queueSourceGeneration);
             }
@@ -1089,24 +961,28 @@ public sealed partial class PlaybackEngine
                 if ((uint)_currentIndex >= (uint)_queue.Count || (append && _station == null) ||
                     expectedSequence is not { } sequence ||
                     owner == null || station?.Owner != owner || (!reset && _station?.Owner != owner) ||
-                    isOwnerCurrent?.Invoke() == false ||
+                    isOwnerCurrent?.Invoke() == false || (tuneTarget != null && !IsTuneTargetLiveLocked(tuneTarget)) ||
                     !CanApplyRadioTail(sequence, ReplaceSequence, expectedStation, _station, expected, _queue[_currentIndex]))
                     return RadioTailUpdateResult.Stale;
 
-                // Recompute after passing the authoritative identity checks. This closes the race
-                // where a rejected representative returned just before the tail commit.
-                if (fetchedRound != null)
-                    page = MixRadioRoundLocked(fetchedRound, station!, expectedStation, owner.Value, reset);
-
                 int limit = refillTarget is int target
-                    ? Math.Clamp(target - CountFutureAutomaticLocked(), 0, RadioPageSize) : RadioPageSize;
+                    ? Math.Clamp(target - CountFutureAutomaticLocked(), 0, RadioPageSize) : replacementLimit ?? RadioPageSize;
                 if (!ApplyRadioTail(_queue, _currentIndex, _queueSource, _radioTail, _radioRejected, page, append, reset,
-                        ScopedRadioExclusionIds(_radioExplicitRejected.Values, _station, owner), limit, requireNovel, _radioDiscovery))
-                    return RadioTailUpdateResult.Empty;
+                        ScopedRadioExclusionIds(_radioExplicitRejected.Values, _station, owner), limit, requireNovel,
+                        direction == null || direction.Entries.Count == 0 ? null : track => !DirectionBlockedLocked(station!, track.Id, direction),
+                        strictReplace, replaceQueue, tuneTarget?.ProtectedOccurrence, admission))
+                {
+                    if (!advanceContinuation || station == null ||
+                        AdvanceEmptyRadioTransport(sequence, ReplaceSequence, expectedStation, _station, expected,
+                            _queue[_currentIndex], station, owner.Value, isOwnerCurrent?.Invoke() != false) is not { } advanced)
+                        return RadioTailUpdateResult.Empty;
+                    _station = advanced;
+                    return RadioTailUpdateResult.CursorAdvanced;
+                }
+                if (replaceQueue && !append) _currentIndex = 0;
                 CommitRadioExclusions(_radioExplicitRejected, station, reset);
                 if (reset)
                 {
-                    _radioDiscovery.Clear();
                     _radioWaitingAfterExclusion = null;
                     _radioPendingAdvance = null;
                     _pendingWaitingRadioAdvance = null;
@@ -1117,7 +993,11 @@ public sealed partial class PlaybackEngine
                 if (!append)
                     _queueSource = QueueSource.CreateManual(++_queueSourceGeneration, PlaySource.Radio);
                 _station = station;
-                SetRadioReserveLocked(page, ShouldRetainRadioReserve(expectedStation, station, append, reset, requireNovel), station);
+                CommitRadioStylesLocked(reset || (strictReplace && !append),
+                    _radioTail.Contains(_queue[_currentIndex]) ? _queue[_currentIndex].Id : null);
+                SetRadioReserveLocked(page, !strictReplace && ShouldRetainRadioReserve(expectedStation, station, append, reset, requireNovel), station);
+                _radioDirectionMemory = direction;
+                FilterDirectionReserveLocked(station!);
             }
             RecalculateQueuePurityLocked();
             InvalidateQueueSnapshot();
@@ -1164,6 +1044,19 @@ public sealed partial class PlaybackEngine
         {
             _queueSnapshot ??= [.. _queue];
             return (_queueSnapshot, _station);
+        }
+    }
+
+    internal (IReadOnlyList<TrackInfo> Queue, int CurrentIndex, HashSet<string> ExcludedIds) CaptureRadioReseedContext(
+        RadioSession station, RadioOwnerContext owner)
+    {
+        lock (_queueLock)
+        {
+            _queueSnapshot ??= [.. _queue];
+            var excluded = new HashSet<string>(_radioRejected, StringComparer.Ordinal);
+            foreach (var id in ScopedRadioExclusionIds(_radioExplicitRejected.Values, station, owner))
+                excluded.Add(id);
+            return (_queueSnapshot, _currentIndex, excluded);
         }
     }
 
@@ -1249,6 +1142,76 @@ public sealed partial class PlaybackEngine
 
         ResetSealedFailedTrack();
         DispatchPlayCurrentIndex(startPlaying: true);
+    }
+
+    internal bool CanEnqueueNext(IReadOnlyList<TrackInfo> selection)
+    {
+        lock (_queueLock)
+            return CanPlaceNext(_queue, _currentIndex, selection);
+    }
+
+    internal static bool CanPlaceNext(IReadOnlyList<TrackInfo> queue, int currentIndex, IReadOnlyList<TrackInfo> selection)
+    {
+        if ((uint)currentIndex >= (uint)queue.Count) return false;
+        var current = queue[currentIndex];
+        var nextId = currentIndex + 1 < queue.Count ? queue[currentIndex + 1].Id : null;
+        for (int i = 0; i < selection.Count; i++)
+            if (IsNextCandidate(selection[i], current) && selection[i].Id != nextId) return true;
+        return false;
+    }
+
+    private static bool IsNextCandidate(TrackInfo track, TrackInfo? current) => track.Id != current?.Id;
+
+    // Move existing entries instead of duplicating them. Keep the playing object even
+    // when the selection contains tracks that precede it in the queue.
+    internal static int PlaceNext(List<TrackInfo> queue, ref int currentIndex,
+        HashSet<TrackInfo> radioTail, IReadOnlyList<TrackInfo> selection)
+    {
+        if (selection.Count == 0) return 0;
+        var current = (uint)currentIndex < (uint)queue.Count ? queue[currentIndex] : null;
+        var positions = new Dictionary<string, int>(selection.Count, StringComparer.Ordinal);
+        var ordered = new List<TrackInfo>(selection.Count);
+        foreach (var track in selection)
+        {
+            if (IsNextCandidate(track, current) && positions.TryAdd(track.Id, ordered.Count))
+                ordered.Add(track);
+        }
+        if (ordered.Count == 0) return 0;
+
+        int write = 0;
+        for (int i = 0; i < queue.Count; i++)
+        {
+            var item = queue[i];
+            if (positions.Remove(item.Id, out int index))
+            {
+                radioTail.Remove(item);
+                ordered[index] = item;
+                continue;
+            }
+            if (i == currentIndex) currentIndex = write;
+            queue[write++] = item;
+        }
+        queue.RemoveRange(write, queue.Count - write);
+        if (current == null) currentIndex = -1;
+        queue.InsertRange(currentIndex + 1, ordered);
+        return ordered.Count;
+    }
+
+    internal int EnqueueNext(IReadOnlyList<TrackInfo> selection)
+    {
+        TrackInfo? playbackTrack;
+        int count;
+        lock (_queueLock)
+        {
+            count = PlaceNext(_queue, ref _currentIndex, _radioTail, selection);
+            if (count == 0) return 0;
+            RecalculateQueuePurityLocked();
+            InvalidateQueueSnapshot();
+            playbackTrack = TryClaimIdleAutoplayLocked(_currentIndex + 1);
+        }
+        RaiseOnUI(_raiseQueueChangedOnUIDelegate);
+        TriggerIdleAutoplay(playbackTrack);
+        return count;
     }
 
     /// <summary>
@@ -2250,17 +2213,19 @@ public sealed partial class PlaybackEngine
     private void InvalidateQueueSnapshot()
     {
         _queueSnapshot = null;
+        if (_station == null) _radioStyles.Clear();
         if (_radioTitle != null && _queueSource.AnalyticsSource != PlaySource.Radio)
         {
             _station = null;
+            _radioStyles.Clear();
             _radioWaitingAfterExclusion = null;
             _radioPendingAdvance = null;
             _pendingWaitingRadioAdvance = null;
             _radioRejected.Clear();
-            _radioDiscovery.Clear();
             _radioExplicitRejected.Clear();
             _radioTail.Clear();
             _radioReserve.Clear();
+            _radioDirectionMemory = null;
         }
     }
 

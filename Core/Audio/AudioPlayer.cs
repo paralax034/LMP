@@ -171,7 +171,8 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
         ResolvedStreamDescriptor descriptor,
         TimeSpan? seekPosition = null,
         CancellationToken ct = default,
-        TaskCompletionSource<bool>? completion = null)
+        TaskCompletionSource<bool>? completion = null,
+        bool waitForPreviousSource = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -192,7 +193,7 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
         CancelActivePlayInit();
 
         if (!_commandChannel.Writer.TryWrite(
-            new PlayCommand(descriptor, session, seekPosition, ct, completion)))
+            new PlayCommand(descriptor, session, seekPosition, ct, completion, waitForPreviousSource)))
         {
             if (completion != null)
             {
@@ -215,13 +216,14 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
     public Task PlayAsync(
         ResolvedStreamDescriptor descriptor,
         CancellationToken ct = default,
-        TimeSpan? seekPosition = null)
+        TimeSpan? seekPosition = null,
+        bool waitForPreviousSource = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (ct.IsCancellationRequested) return Task.FromCanceled(ct);
 
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Play(descriptor, seekPosition, ct, tcs);
+        Play(descriptor, seekPosition, ct, tcs, waitForPreviousSource);
         return ct.CanBeCanceled ? AwaitPlayCompletionAsync(tcs, ct) : tcs.Task;
     }
 
@@ -848,6 +850,19 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
         try
         {
             ct.ThrowIfCancellationRequested();
+
+            // A replacement can map to the same on-disk bitrate bucket. Let the old
+            // source drain before the new source can reopen/reset that cache entry.
+            if (cmd.WaitForPreviousSource)
+            {
+                if (Volatile.Read(ref _oldPipelineDisposeTask) is { } pendingDispose)
+                    await pendingDispose.WaitAsync(ct).ConfigureAwait(false);
+
+                ct.ThrowIfCancellationRequested();
+                var d = cmd.Descriptor;
+                AudioSourceFactory.GlobalCache.RemoveMismatchedStream(
+                    AudioSourceFactory.BuildCacheKey(d.TrackId, d.Format, d.BitrateKbps), d.Url, d.ContentLengthBytes);
+            }
 
             var pipeline = await AudioPipeline.CreateAsync(
                 cmd.Descriptor,

@@ -3,6 +3,7 @@ using LMP.Core.Audio.Interfaces;
 using LMP.Core.Audio.Sources;
 using LMP.Core.Data;
 using LMP.Core.Data.Repositories;
+using LMP.Core.Youtube.Music;
 using LMP.Tests.Framework;
 using Microsoft.Data.Sqlite;
 
@@ -10,6 +11,170 @@ namespace LMP.Tests.Unit;
 
 public static class LibraryRegressionTests
 {
+    [TestMethod(TestCategory.Unit, "Radio styles: actual occurrence, playback qualification and stale generations", Group = TestGroups.Storage)]
+    public static Task RadioStyleAttributionAsync()
+    {
+        TestAssert.True(YtmRadioFilterCatalog.TryGetKnown("pY", out var hits));
+        TestAssert.True(YtmRadioFilterCatalog.TryGetKnown("mX", out var chill));
+        var owner = new RadioOwnerContext("123", true);
+        var scope = new TrackRegistry.OwnerScope("123");
+        var seed = new TrackInfo { Id = "seed" };
+        var current = new TrackInfo { Id = "old" };
+        var row = new TrackInfo { Id = "auto" };
+        var manual = new TrackInfo { Id = "manual" };
+        TrackInfo[] queue = [seed, current, row, manual];
+        HashSet<TrackInfo> automatic = new(ReferenceEqualityComparer.Instance) { current, row };
+        var original = new RadioSession(RadioAnchor.ForTrack(seed)) { Owner = owner };
+        var station = original with { ActiveFilters = [hits] };
+        var a = new RadioStyleAttribution();
+        a.Commit(original, scope, "123", true, true, null);
+        TestAssert.True(a.Capture(original, queue, automatic, row) == null);
+        a.Commit(station, scope, "123", true, true, current.Id);
+        TestAssert.True(a.Capture(station, queue, automatic, seed) == null);
+        TestAssert.True(a.Capture(station, queue, automatic, current) == null);
+        TestAssert.True(a.Capture(station, queue, automatic, manual) == null);
+        TestAssert.True(a.Capture(station, [.. queue, new TrackInfo { Id = row.Id }], automatic, row) == null);
+        var play = a.Capture(station, queue, automatic, row)!;
+        TestAssert.True(play != null);
+        var info = new PlaybackEngine.PlaybackSessionCompletedInfo(
+            14, "123", new TrackInfo { Id = "auto" }, 100, 100_100, 0, 100_000, 180_000, 170_000, 0,
+            PlayStartReason.AutoNext, PlayEndReason.UserNext, PlaySource.Radio, null, PlaybackMedium.DiskCache, false)
+            { StylePlay = play };
+        static bool Qualified(PlaybackEngine.PlaybackSessionCompletedInfo session, bool matched = true, bool incognito = false) =>
+            PlaySessionClassifier.ShouldPersist(session.StartedAtUnixMs, session.PlayedMs, incognito) &&
+            PlaybackSessionTracker.QualifiedStylePlay(session, PlaySessionClassifier.Classify(session.PlayedMs,
+                session.DurationMs, session.EndReason, PlaySessionFlags.None), matched, incognito) != null;
+        TestAssert.True(Qualified(info));
+        // Normal auto-next advances the index before event dispatch; it does not remove the finished row.
+        var next = new TrackInfo { Id = "next" };
+        automatic.Add(next);
+        TestAssert.True(a.Capture(station, [.. queue, next], automatic, next) != null);
+        TestAssert.True(a.StillAdmitted(play!, station, [.. queue, next], automatic));
+        // Same-occurrence continuations may qualify after an initial short play. An unrelated restore may not.
+        TestAssert.True(!Qualified(info with { PlayedMs = 4_000, EndReason = PlayEndReason.NaturalEnd }));
+        TestAssert.True(Qualified(info with { SessionToken = 15, StartReason = PlayStartReason.Repeat }));
+        TestAssert.True(Qualified(info with { SessionToken = 16, StartReason = PlayStartReason.Restored }));
+        TestAssert.True(!Qualified(info with { StylePlay = null }));
+        TestAssert.True(!Qualified(info with { Track = manual }));
+        // A search or library action can select the same ID while the station remains attached.
+        TestAssert.True(!Qualified(info with { Source = PlaySource.Search }));
+        TestAssert.True(!Qualified(info with { Source = PlaySource.Playlist }));
+        TestAssert.True(!Qualified(info with { OwnerId = "456" }));
+        TestAssert.True(!Qualified(info, matched: false));
+        TestAssert.True(!Qualified(info, incognito: true));
+        TestAssert.True(!Qualified(info with { PlayedMs = 1_000 }));
+        TestAssert.True(!Qualified(info with { PlayedMs = 4_000, MaxPositionMs = 180_000 }));
+        TestAssert.True(!Qualified(info with { PlayedMs = 4_000, EndReason = PlayEndReason.LongPause }));
+        TestAssert.True(!Qualified(info with { EndReason = PlayEndReason.Error }));
+        automatic.Remove(row);
+        TestAssert.True(!a.StillAdmitted(play!, station, queue, automatic));
+        automatic.Add(row);
+        // A failed/empty candidate page never commits a prospective selection.
+        TestAssert.True(!PlaybackEngine.ApplyRadioTail([.. queue], 1, QueueSource.EmptyManual, automatic,
+            [], [], append: false, reset: false, strictReplace: true));
+        TestAssert.True(a.StillAdmitted(play!, station, queue, automatic));
+        var changed = station with { ActiveFilters = [hits, chill] };
+        a.Commit(changed, scope, "123", true, true, row.Id);
+        TestAssert.True(!a.StillAdmitted(play!, changed, queue, automatic));
+        TestAssert.True(a.Capture(changed, queue, automatic, row) == null);
+        a.Commit(original, scope, "123", true, true, row.Id);
+        a.Commit(station, scope, "123", true, true, row.Id);
+        TestAssert.True(!a.StillAdmitted(play!, station, queue, automatic));
+        TestAssert.True(a.Capture(station, queue, automatic, row) == null);
+        a.Commit(changed, scope, "123", true, false, null);
+        TestAssert.True(a.Capture(changed, queue, automatic, row) == null);
+        a.Commit(station, scope, "", true, true, null);
+        TestAssert.True(a.Capture(station, queue, automatic, row) == null);
+        a.Commit(station, new TrackRegistry.OwnerScope("123"), "123", true, true, null);
+        TestAssert.True(a.Capture(station, queue, automatic, row) == null);
+        a.Clear();
+        TestAssert.True(!a.StillAdmitted(play!, station, queue, automatic));
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Radio styles: v9 click isolation, station participation and atomic retries", Group = TestGroups.Storage)]
+    public static Task RadioStyleHistoryAsync() => WithDatabaseAsync(async factory =>
+    {
+        await using var db = await factory.OpenConnectionAsync();
+        using var ddl = db.CreateCommand();
+        ddl.CommandText = """
+            DROP TABLE RadioStyleListening;
+            INSERT INTO RadioStyleUsage VALUES ('guest','pY',NULL,99,999999);
+            PRAGMA user_version=9;
+            """;
+        await ddl.ExecuteNonQueryAsync();
+        bool backupCreated = false;
+        DatabaseExtensions.MigrateExistingDatabase(factory, db.DataSource, fastMode: true, ref backupCreated);
+        TestAssert.Equal(DatabaseExtensions.CurrentDbVersion, await db.GetDatabaseVersionAsync());
+        var history = new RadioStyleHistory(factory);
+        var guest = new RadioOwnerContext("guest", false);
+        var scope = new TrackRegistry.OwnerScope("guest");
+        var anchor = RadioAnchor.ForTrack(new TrackInfo { Id = "seed" });
+        var row = new TrackInfo { Id = "auto" };
+        HashSet<TrackInfo> automatic = new(ReferenceEqualityComparer.Instance) { row };
+        var station = new RadioSession(anchor) { Owner = guest };
+        var admission = new RadioStyleAttribution();
+        var notifications = 0;
+        history.Changed += _ => Interlocked.Increment(ref notifications);
+        TestAssert.True(YtmRadioFilterCatalog.TryGetKnown("pY", out var hits));
+        TestAssert.True(YtmRadioFilterCatalog.TryGetKnown("mX", out var chill));
+        RadioStyleSelection? Apply(params YtmFilterToken[] filters)
+        {
+            var next = station with { ActiveFilters = filters };
+            admission.Commit(next, scope, null, false, true, null);
+            return admission.Capture(next, [row], automatic, row)?.Selection;
+        }
+        var a = Apply(hits)!;
+        _ = Apply();
+        a = Apply(hits)!;
+        TestAssert.True((await history.ReadAsync(guest)).Length == 0);
+        TestAssert.Equal(0, notifications);
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+            history.RecordListeningAsync(a, 200, static () => true))));
+        TestAssert.Equal(1, notifications);
+        var both = Apply(hits, chill)!;
+        ddl.CommandText = """
+            CREATE TRIGGER FailCombo BEFORE INSERT ON RadioStyleListening WHEN NEW.Codes='mX,pY'
+            BEGIN SELECT RAISE(ABORT,'synthetic injected failure'); END;
+            """;
+        await ddl.ExecuteNonQueryAsync();
+        try { await history.RecordListeningAsync(both, 300, static () => true); }
+        catch (SqliteException) { }
+        TestAssert.Equal(1, (await history.ReadAsync(guest)).Length);
+        TestAssert.Equal(1, notifications);
+        ddl.CommandText = "DROP TRIGGER FailCombo";
+        await ddl.ExecuteNonQueryAsync();
+        int guards = 0;
+        await history.RecordListeningAsync(both, 301, () => ++guards == 1);
+        TestAssert.Equal(1, (await history.ReadAsync(guest)).Length);
+        await history.RecordListeningAsync(both, 400, static () => true);
+        await history.RecordListeningAsync(Apply(chill, hits)!, 500, static () => true);
+        _ = Apply();
+        await history.RecordListeningAsync(Apply(hits)!, 600, static () => true);
+        TestAssert.Equal(2, notifications);
+        var firstStation = await history.ReadAsync(guest);
+        TestAssert.True(firstStation.All(r => r.Stations == 1));
+        TestAssert.Equal(200L, firstStation.Single(r => r.Codes == "pY").LastUsed);
+        TestAssert.Equal(400L, firstStation.Single(r => r.Codes == "mX,pY").LastUsed);
+        station = new RadioSession(anchor) { Owner = guest };
+        await history.RecordListeningAsync(Apply(chill, hits)!, 700, static () => true);
+        TestAssert.Equal(3, notifications);
+        var other = new RadioOwnerContext("123", true);
+        var accountStation = new RadioSession(anchor) { Owner = other, ActiveFilters = [hits] };
+        admission.Commit(accountStation, new TrackRegistry.OwnerScope("123"), "123", true, true, null);
+        var account = admission.Capture(accountStation, [row], automatic, row)!;
+        await history.RecordListeningAsync(account.Selection, 800, static () => true);
+        await db.ApplySchemaMigrationAsync(DatabaseExtensions.CurrentDbVersion);
+        var reopened = new RadioStyleHistory(factory);
+        var rows = await reopened.ReadAsync(guest);
+        TestAssert.Equal(3, rows.Length);
+        TestAssert.True(rows.All(r => r.Stations == 2 && r.LastUsed == 700));
+        TestAssert.True(rows.Select(r => r.Codes).ToHashSet().SetEquals(["pY", "mX", "mX,pY"]));
+        TestAssert.Equal(1L, (await reopened.ReadAsync(other)).Single().Stations);
+        ddl.CommandText = "SELECT Uses FROM RadioStyleUsage WHERE OwnerId='guest' AND Codes='pY' AND LastUsed=999999";
+        TestAssert.Equal(99L, (long)(await ddl.ExecuteScalarAsync())!);
+    });
+
     [TestMethod(TestCategory.Unit, "Import: local copy, profile isolation, merge and retry", Group = TestGroups.Storage)]
     public static Task ImportIdentityAsync() => WithDatabaseAsync(async factory =>
     {

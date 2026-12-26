@@ -3,6 +3,7 @@ using System.Collections.Specialized;
 using System.Diagnostics;
 using Avalonia.Threading;
 using LMP.Core.Youtube.Search;
+using LMP.Core.Youtube.Music;
 using LMP.UI.Dialogs;
 using LMP.UI.Features.Shell;
 
@@ -948,41 +949,19 @@ public sealed partial class LibraryViewModel : ViewModelBase
             onEdit: EditPlaylistFromCardAsync);
     }
 
-    internal static bool IsPlaylistRadioActionValid(PlaylistRadioAction action, RadioSession? basis, string key)
-    {
-        bool contains = basis?.Sources.Any(source => source.Key == key) == true;
-        return action switch
-        {
-            PlaylistRadioAction.Start => true,
-            PlaylistRadioAction.Add => basis != null && !contains,
-            PlaylistRadioAction.Remove => basis?.Sources.Count > 1 && contains,
-            _ => false
-        };
-    }
-
-    private async Task StartPlaylistRadioAsync(Core.Models.Playlist playlist, PlaylistRadioAction action)
+    private async Task StartPlaylistRadioAsync(Core.Models.Playlist playlist, PlaybackController.RadioIntent intent, YtmFilterToken? filter)
     {
         if (_loadedOwnerScope is not { } scope || !CanUsePlaylistCard(playlist, scope)) return;
 
-        var intent = _playerControl.CaptureRadioIntent();
-        var key = "playlist:" + playlist.Id;
-        if (!IsPlaylistRadioActionValid(action, intent.Basis, key)) return;
+        if (intent != _playerControl.CaptureRadioIntent()) return;
         long lookup = Interlocked.Increment(ref _playlistRadioLookupVersion);
-
-        if (action == PlaylistRadioAction.Remove)
-        {
-            var source = intent.Basis!.Sources.First(s => s.Key == key);
-            await _playerControl.EditRadioAsync([source], true, intent);
-            return;
-        }
 
         // Reading an empty or obsolete playlist must not cancel an in-flight radio request.
         var tracks = await _playlistService.GetPlaylistTracksAsync(playlist.Id, scope, CancellationToken.None);
         if (tracks.Count == 0 || lookup != Volatile.Read(ref _playlistRadioLookupVersion) ||
             !CanUsePlaylistCard(playlist, scope)) return;
 
-        await _playerControl.StartRadioAsync(tracks, playlist.Name, true, playlist.Id,
-            add: action == PlaylistRadioAction.Add, intent: intent);
+        await _playerControl.StartPlaylistRadioAsync(playlist.Id, playlist.YoutubeId, playlist.Name, tracks, intent, filter);
     }
 
     private bool CanUsePlaylistCard(Core.Models.Playlist playlist, TrackRegistry.OwnerScope scope) =>

@@ -99,6 +99,37 @@ public sealed class MusicClient(HttpClient http)
         }
     }
 
+    #region Radio
+
+    /// <summary>
+    /// Fetches a YouTube Music radio queue page (<c>RDAMVM</c>, <c>RDAMPL</c>, or filtered <c>RDAT</c>)
+    /// via <c>POST /youtubei/v1/next</c>.
+    /// </summary>
+    public async Task<YtmRadioPage> GetRadioPageAsync(
+        YtmRadioRequest request,
+        CancellationToken cancellationToken = default) =>
+        await _controller.GetRadioNextAsync(
+            request.SeedVideoId,
+            request.PlaylistId,
+            request.Params,
+            continuation: null,
+            cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Fetches the next page of an active YouTube Music radio queue using its continuation token.
+    /// </summary>
+    public async Task<YtmRadioPage> GetRadioContinuationAsync(
+        string continuationToken,
+        CancellationToken cancellationToken = default) =>
+        await _controller.GetRadioNextAsync(
+            videoId: null,
+            playlistId: null,
+            paramsValue: null,
+            continuation: continuationToken,
+            cancellationToken).ConfigureAwait(false);
+
+    #endregion
+
     #region Track Actions
 
     public async Task LikeTrackAsync(

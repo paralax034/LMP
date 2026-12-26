@@ -14,7 +14,8 @@ public sealed class PlaybackSessionTracker : IAsyncDisposable, IDisposable
     private const int BurstQuickSwitchThreshold = 3;
     private static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(4);
 
-    private readonly record struct PendingPlaySessionWrite(TrackInfo TrackSnapshot, PlaySessionRecord Record);
+    private readonly record struct PendingPlaySessionWrite(TrackInfo TrackSnapshot, PlaySessionRecord Record,
+        RadioStyleSelection? StyleSelection);
 
     private readonly PlaybackEngine _audio;
     private readonly IPlayStatsRepository _repository;
@@ -142,6 +143,7 @@ public sealed class PlaybackSessionTracker : IAsyncDisposable, IDisposable
         bool hadPositiveAction;
         bool wasBurstNavigation;
         bool isIncognito;
+        bool matchedSession;
 
         lock (_stateLock)
         {
@@ -162,6 +164,7 @@ public sealed class PlaybackSessionTracker : IAsyncDisposable, IDisposable
 
             bool burstActive = _quickSwitchCount > BurstQuickSwitchThreshold;
 
+            matchedSession = _activeSessionToken == info.SessionToken && _activeSessionTrackId == info.Track.Id;
             if (_activeSessionToken == info.SessionToken)
             {
                 hadPositiveAction = _activeSessionHadPositiveAction;
@@ -216,8 +219,19 @@ public sealed class PlaybackSessionTracker : IAsyncDisposable, IDisposable
             Flags = flags
         };
 
-        _writeChannel.Writer.TryWrite(new PendingPlaySessionWrite(info.Track, record));
+        var play = QualifiedStylePlay(info, outcome, matchedSession, isIncognito);
+        // The next track may already be active. Revalidate the captured occurrence, not the current index
+        // or UI filters. A removed row or revoked generation is deliberately an undercount, never a guess.
+        var selection = play != null && _audio.IsStylePlayAdmitted(play) ? play.Selection : null;
+        _writeChannel.Writer.TryWrite(new PendingPlaySessionWrite(info.Track, record, selection));
     }
+
+    internal static RadioStylePlay? QualifiedStylePlay(PlaybackEngine.PlaybackSessionCompletedInfo info,
+        PlayOutcome outcome, bool matchedSession, bool isIncognito) =>
+        matchedSession && !isIncognito && info.Source == PlaySource.Radio && info.EndReason != PlayEndReason.Error &&
+        PlaySessionClassifier.IsValidPlay(outcome) &&
+        info.StylePlay is { } play && play.Occurrence.Id == info.Track.Id && play.Selection.Ledger.Scope.OwnerId == info.OwnerId
+            ? play : null;
 
     private void HandleAuthStateChanged()
     {
@@ -292,6 +306,18 @@ public sealed class PlaybackSessionTracker : IAsyncDisposable, IDisposable
                         .RecordSessionAsync(item.TrackSnapshot, item.Record, _disposeCts.Token)
                         .ConfigureAwait(false);
 
+                    if (item.StyleSelection is { } style && _library != null)
+                    {
+                        try
+                        {
+                            await _library.RadioStyles.RecordListeningAsync(style, item.Record.EndedAtUnixMs,
+                                () => _audio.IsStyleOwnerCurrent(style), _disposeCts.Token).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            Log.Warn($"[Radio] Cannot save listening statistics: {ex.Message}");
+                        }
+                    }
                     OnSessionPersisted?.Invoke(item.Record);
                 }
                 catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)

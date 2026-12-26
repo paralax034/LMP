@@ -1,13 +1,11 @@
 using System.ComponentModel;
 using Avalonia;
-using Avalonia.Animation;
-using Avalonia.Animation.Easings;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
-using Avalonia.Media;
 using Avalonia.Markup.Xaml;
+using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using LMP.UI.Controls;
@@ -16,12 +14,20 @@ namespace LMP.UI.Features.Queue;
 
 public partial class QueueView : UserControl
 {
+    private static readonly IBrush LeftChipFade = CreateChipFade(true, false);
+    private static readonly IBrush RightChipFade = CreateChipFade(false, true);
+    private static readonly IBrush BothChipFades = CreateChipFade(true, true);
+
+    private long? _shownRadioFailureVersion;
     private TrackListControl? _trackList;
     private ScrollViewer? _scrollViewer;
+    private long _scrollRequestRevision;
     private AmbientBackdrop? _ambientBackdrop;
     private QueueViewModel? _currentVm;
     private MenuFlyout? _openRadioFlyout;
     private Button? _openRadioMenuOwner;
+    private Flyout? _stylePanel;
+    private Button? _stylePanelOwner;
     private Flyout? _openQueueFilter;
     private Button? _openQueueFilterOwner;
     private Flyout? _openRadioMemory;
@@ -30,48 +36,16 @@ public partial class QueueView : UserControl
     private object? _radioMemoryFocusToken;
     private int _radioMemoryFocusIndex = -1;
 
-    private const double SourceAvatarWidth = 32;
-    private const double SourceSlotWidth = 38;
-    private const double SourceDragThreshold = 6;
-    private const double SourceScrollMargin = 50;
-    private const double SourceScrollStep = 12;
-
-    private readonly Dictionary<Button, SourcePreview> _sourcePreviews = new();
-    private Grid? _sourceReorderHost;
-    private ScrollViewer? _sourceStrip;
-    private ItemsRepeater? _sourceRepeater;
-    private Border? _sourceDropIndicator;
-    private Panel? _sourceDragGhost;
-    private Image? _sourceDragGhostImage;
-    private DispatcherTimer? _sourceScrollTimer;
-    private SourceDragState? _sourceDrag;
-    private SourceDragState? _sourcePreviewRefreshFor;
-
-    private sealed class SourceDragState(RadioSourceReorderGesture gesture, IPointer pointer, Button origin,
-        Point pressPoint, double pressContentX)
-    {
-        public RadioSourceReorderGesture Gesture { get; } = gesture;
-        public IPointer Pointer { get; } = pointer;
-        public Button Origin { get; } = origin;
-        public Point PressPoint { get; } = pressPoint;
-        public double PressContentX { get; } = pressContentX;
-        public Point Position { get; set; } = pressPoint;
-        public int Destination { get; set; } = gesture.SourceIndex;
-        public bool Started { get; set; }
-        public bool RestoreFocus { get; set; }
-    }
-
-    private sealed class SourcePreview(TranslateTransform transform, int zIndex)
-    {
-        public TranslateTransform Transform { get; } = transform;
-        public int OriginalZIndex { get; } = zIndex;
-        public double Target { get; set; }
-    }
-
     public QueueView()
     {
         InitializeComponent();
-        InitializeSourceReorder();
+        if (this.FindControl<Grid>("RadioRow") is { } row)
+        {
+            row.AddHandler(PointerWheelChangedEvent, OnStyleInteraction, RoutingStrategies.Tunnel);
+            row.AddHandler(PointerPressedEvent, OnStyleInteraction, RoutingStrategies.Tunnel);
+            row.AddHandler(PointerMovedEvent, OnStyleInteraction, RoutingStrategies.Tunnel);
+            row.AddHandler(GotFocusEvent, OnStyleInteraction, RoutingStrategies.Tunnel);
+        }
         AttachedToVisualTree += OnAttachedToVisualTreeHandler;
         DetachedFromVisualTree += OnDetachedFromVisualTreeHandler;
     }
@@ -84,11 +58,11 @@ public partial class QueueView : UserControl
         // Page navigation is detected by the activation of IsHitTestVisible (an InputElement property).
         if (change.Property == IsHitTestVisibleProperty || change.Property == IsVisibleProperty)
         {
+            Interlocked.Increment(ref _scrollRequestRevision);
             if (change.GetNewValue<bool>())
-                Dispatcher.UIThread.Post(ScrollToPlayingTrackInstant, DispatcherPriority.Background);
+                ScheduleScrollToPlayingTrack(ensureVisible: false);
             else
             {
-                AbortSourceDrag();
                 CloseOpenRadioFlyout();
                 CloseQueueFilter();
                 CloseRadioMemory();
@@ -99,7 +73,7 @@ public partial class QueueView : UserControl
     protected override void OnDataContextChanged(EventArgs e)
     {
         base.OnDataContextChanged(e);
-        AbortSourceDrag();
+        Interlocked.Increment(ref _scrollRequestRevision);
         CloseOpenRadioFlyout();
         CloseQueueFilter();
         CloseRadioMemory();
@@ -108,6 +82,7 @@ public partial class QueueView : UserControl
 
     private void OnAttachedToVisualTreeHandler(object? sender, VisualTreeAttachmentEventArgs e)
     {
+        ViewModelBase.SuspendLevelChanged += OnScrollSuspendLevelChanged;
         _trackList = this.FindControl<TrackListControl>("QueueTrackList");
 
         _ambientBackdrop?.TopGlowFactorChanged -= OnBackdropTopGlowFactorChanged;
@@ -127,9 +102,7 @@ public partial class QueueView : UserControl
             _currentVm.TopGlowAttenuation = _ambientBackdrop.EffectiveTopFactor;
 
         if (IsHitTestVisible)
-        {
-            Dispatcher.UIThread.Post(ScrollToPlayingTrackInstant, DispatcherPriority.Background);
-        }
+            ScheduleScrollToPlayingTrack(ensureVisible: false);
     }
 
     private void OnRadioFlyoutOpened(object? sender, EventArgs e)
@@ -140,19 +113,16 @@ public partial class QueueView : UserControl
         if (!ReferenceEquals(_openRadioFlyout, flyout)) CloseOpenRadioFlyout();
         _openRadioFlyout = flyout;
         _openRadioMenuOwner = owner;
-        if (owner.DataContext is RadioSourceDisplay display)
-        {
-            // Freeze the exact target until the next opening, even if the repeater recycles its owner.
-            foreach (var item in flyout.Items)
-                if (item is MenuItem { Name: "SourceRemoveMenuItem" } removeItem)
-                    removeItem.CommandParameter = display;
-        }
-        else if (owner.Name == "RadioOptionsButton" && _currentVm is { } vm)
+        if (owner.Name == "RadioOptionsButton" && _currentVm is { } vm)
         {
             foreach (var item in flyout.Items)
             {
                 if (item is MenuItem { Name: "RadioTuneMenuItem" } tuneItem)
-                    tuneItem.CommandParameter = vm.CaptureRadioTuneTarget();
+                {
+                    var target = vm.CaptureRadioTuneTarget();
+                    tuneItem.CommandParameter = target;
+                    ToolTip.SetTip(tuneItem, vm.GetTuneHint(target));
+                }
                 else if (item is MenuItem { Name: "RadioEndMenuItem" } endItem)
                     endItem.CommandParameter = vm.CaptureRadioEndTarget();
             }
@@ -170,8 +140,90 @@ public partial class QueueView : UserControl
         if (sender is MenuFlyout flyout) ReleaseClosedRadioMenu(flyout);
     }
 
+    private void OnStyleInteraction(object? sender, RoutedEventArgs e)
+    {
+        _currentVm?.StyleStripTouched = true;
+    }
+
+    private void OnStyleCounterClicked(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button owner)
+            ShowStylePanel(owner, _currentVm?.HasSelectedStyles == true ? StylePanelMode.Selection : StylePanelMode.Catalog);
+    }
+
+    private void OnStyleMenuClicked(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem item || _currentVm is not { } vm || _openRadioMenuOwner is not { } owner) return;
+        var mode = item.Name == "RadioStatsItem" ? StylePanelMode.Statistics : StylePanelMode.Catalog;
+        var identity = vm.RadioIdentity;
+        CloseOpenRadioFlyout();
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_currentVm == vm && identity == vm.RadioIdentity && IsHitTestVisible && IsEffectivelyVisible)
+                ShowStylePanel(owner, mode);
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void ShowStylePanel(Button owner, StylePanelMode mode)
+    {
+        bool selection = mode == StylePanelMode.Selection;
+        if (_currentVm is not { CanChooseRadioStyle: true } vm ||
+            Resources[selection ? "SelectedStylesFlyout" : "StylePanelFlyout"] is not Flyout { Content: Control content } panel) return;
+        CloseOpenRadioFlyout();
+        CloseRadioMemory();
+        CloseQueueFilter();
+        vm.OpenStylePanel(mode);
+        content.DataContext = vm;
+        _stylePanel = panel;
+        _stylePanelOwner = owner;
+        owner.Classes.Add("active");
+        panel.Placement = owner.Name == "StyleCounter" ? PlacementMode.Bottom : PlacementMode.BottomEdgeAlignedRight;
+        panel.ShowAt(owner);
+        if (!panel.IsOpen) { OnStylePanelClosed(panel, EventArgs.Empty); return; }
+        if (selection) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!panel.IsOpen || _stylePanel != panel) return;
+            content.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault(s => s.Content is ItemsRepeater)?.ScrollToHome();
+            if (mode == StylePanelMode.Catalog)
+                content.GetVisualDescendants().OfType<TextBox>().FirstOrDefault()?.Focus();
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void OnStylePanelClosed(object? sender, EventArgs e)
+    {
+        if (sender is not Flyout { Content: Control content } panel || _stylePanel != panel) return;
+        _stylePanel = null;
+        _stylePanelOwner?.Classes.Remove("active");
+        _stylePanelOwner = null;
+        if (content.DataContext is QueueViewModel vm) vm.CloseStylePanel();
+        content.DataContext = null;
+    }
+
+    private void OnStylePanelKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Escape || _stylePanel == null) return;
+        var owner = _stylePanelOwner;
+        e.Handled = true;
+        _stylePanel.Hide();
+        owner?.Focus();
+    }
+
+    private void OnStyleRowClicked(object? sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: RadioStyleRow row } || _currentVm == null) return;
+        _ = _currentVm.ApplyStyleRowAsync(row);
+    }
+
+    private void OnResetStyles(object? sender, RoutedEventArgs e)
+    {
+        if (_currentVm != null) _ = _currentVm.ResetStylesAsync();
+        _stylePanel?.Hide();
+    }
+
     private void CloseOpenRadioFlyout()
     {
+        _stylePanel?.Hide();
         var flyout = _openRadioFlyout;
         var owner = _openRadioMenuOwner;
         _openRadioFlyout = null;
@@ -189,399 +241,97 @@ public partial class QueueView : UserControl
         {
             if (flyout.IsOpen || ReferenceEquals(_openRadioFlyout, flyout)) return;
             foreach (var item in flyout.Items)
-                if (item is MenuItem { Name: "SourceRemoveMenuItem" or "RadioTuneMenuItem" or "RadioEndMenuItem" } menuItem)
+                if (item is MenuItem { Name: "RadioTuneMenuItem" or "RadioEndMenuItem" } menuItem)
                     menuItem.CommandParameter = null;
         }, DispatcherPriority.Background);
     }
 
-    private void OnRadioSourceElementClearing(object? sender, ItemsRepeaterElementClearingEventArgs e)
+    private static LinearGradientBrush CreateChipFade(bool left, bool right) => new()
     {
-        ResetSourcePreview(e.Element);
-        CloseRadioSourceFlyout(e.Element);
-        ScheduleSourcePreviewRefresh();
+        StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+        EndPoint = new RelativePoint(1, 0, RelativeUnit.Relative),
+        GradientStops =
+        [
+            new GradientStop(left ? Colors.Transparent : Colors.White, 0),
+            new GradientStop(Colors.White, 0.08),
+            new GradientStop(Colors.White, 0.92),
+            new GradientStop(right ? Colors.Transparent : Colors.White, 1)
+        ]
+    };
+
+    private void OnSeedShelvesSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (DataContext is not QueueViewModel vm || e.NewSize.Height <= 0 || e.NewSize.Width <= 0) return;
+
+        // Reserve the shelf header and vertical padding, then fit whole square covers.
+        double size = Math.Clamp(Math.Floor(e.NewSize.Height / 3) - 34, 40, 320);
+        double count = Math.Max(1, Math.Round(e.NewSize.Width / (size + 16)));
+        vm.SeedStride = Math.Floor(e.NewSize.Width / count);
+        vm.SeedViewportWidth = vm.SeedStride * count;
+        vm.SeedSize = Math.Min(size, Math.Max(1, vm.SeedStride - 16));
+        double pixels = vm.SeedSize * (TopLevel.GetTopLevel(this)?.RenderScaling ?? 1);
+        vm.SeedQuality = pixels <= 120 ? ImageQuality.Low : pixels <= 200 ? ImageQuality.Medium : ImageQuality.High;
     }
 
-    private void OnRadioSourceDataContextChanged(object? sender, EventArgs e)
+    private void OnShelfBrowse(object? sender, RoutedEventArgs e)
     {
-        ResetSourcePreview(sender);
-        CloseRadioSourceFlyout(sender);
+        if (sender is Button { Tag: RibbonScrollViewer shelf } button)
+            shelf.Step(button.Name == "ShelfPrevious" ? 1 : -1);
     }
 
-    private void CloseRadioSourceFlyout(object? target)
+    private void OnChipStripScrollChanged(object? sender, ScrollChangedEventArgs e)
     {
-        if (target is not Button button) return;
-        if (ReferenceEquals(button, _openRadioMenuOwner))
-            CloseOpenRadioFlyout();
-        else if (button.Flyout is MenuFlyout { IsOpen: true } flyout)
-            flyout.Hide();
-        button.Classes.Remove("active");
-    }
-
-    private void OnRadioSourcePointerPressed(object? sender, PointerPressedEventArgs e)
-    {
-        if (sender is not Button { DataContext: RadioSourceDisplay display } button ||
-            e.GetCurrentPoint(button).Properties.PointerUpdateKind != PointerUpdateKind.RightButtonPressed) return;
-
-        e.Handled = true;
-        if (!display.CanRemove || _currentVm is not { CanRemoveSource: true } vm || !vm.RemoveSourceCommand.CanExecute(display)) return;
-        // A recycled or superseded avatar must never remove a different source.
-        if (!vm.RadioSources.Any(source => ReferenceEquals(source, display.Source))) return;
-        CloseRadioSourceFlyout(button);
-        _ = vm.RemoveSourceCommand.ExecuteAsync(display);
-    }
-
-    #region Source reorder
-
-    private void InitializeSourceReorder()
-    {
-        _sourceReorderHost = this.FindControl<Grid>("SourceReorderHost");
-        _sourceStrip = this.FindControl<ScrollViewer>("SourceStrip");
-        _sourceRepeater = this.FindControl<ItemsRepeater>("SourceRepeater");
-        _sourceDropIndicator = this.FindControl<Border>("SourceDropIndicator");
-        _sourceStrip?.ScrollChanged += OnSourceStripScrollChanged;
-        _sourceRepeater?.ElementPrepared += OnRadioSourceElementPrepared;
-        _sourceDragGhost = this.FindControl<Panel>("SourceDragGhost");
-        _sourceDragGhostImage = this.FindControl<Image>("SourceDragGhostImage");
-        if (_sourceReorderHost is not { } host) return;
-
-        // Tunnel before Button handles left press/release; a normal click is never consumed.
-        host.AddHandler(PointerPressedEvent, OnSourceDragPressed, RoutingStrategies.Tunnel);
-        host.AddHandler(PointerMovedEvent, OnSourceDragMoved, RoutingStrategies.Tunnel, handledEventsToo: true);
-        host.AddHandler(PointerReleasedEvent, OnSourceDragReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
-        host.PointerCaptureLost += OnSourceDragCaptureLost;
-        host.AddHandler(KeyDownEvent, OnSourceDragKeyDown, RoutingStrategies.Tunnel);
-        _sourceScrollTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(16), DispatcherPriority.Input, OnSourceScrollTick);
-        _sourceScrollTimer.Stop();
-    }
-
-    private Button? FindSourceAvatar(object? source)
-    {
-        var visual = source as Visual;
-        while (visual != null && !ReferenceEquals(visual, _sourceRepeater) && !ReferenceEquals(visual, _sourceReorderHost))
+        if (sender is not ScrollViewer strip || !ReferenceEquals(e.Source, strip)) return;
+        bool left = strip.Offset.X > 4;
+        bool right = strip.Offset.X + strip.Viewport.Width < strip.Extent.Width - 4;
+        strip.OpacityMask = strip.Viewport.Width <= 0 ? null : (left, right) switch
         {
-            if (visual is Button { Name: "SourceAvatar", DataContext: RadioSourceDisplay } avatar) return avatar;
-            visual = visual.GetVisualParent();
+            (true, true) => BothChipFades,
+            (true, false) => LeftChipFade,
+            (false, true) => RightChipFade,
+            _ => null
+        };
+    }
+
+    private void OnRadioChipFocused(object? sender, FocusChangedEventArgs e)
+    {
+        if (sender is Button chip && e.NavigationMethod is NavigationMethod.Tab or NavigationMethod.Directional)
+            chip.BringIntoView();
+    }
+
+    private void OnRadioChipKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Handled || sender is not Button button || e.KeyModifiers is not (KeyModifiers.None or KeyModifiers.Shift)) return;
+        int direction = e.Key switch
+        {
+            Key.Left => -1,
+            Key.Right => 1,
+            Key.Tab => e.KeyModifiers == KeyModifiers.Shift ? -1 : 1,
+            _ => 0
+        };
+        if (direction == 0 || this.FindControl<ItemsRepeater>("StyleRepeater") is not { } repeater ||
+            DataContext is not QueueViewModel vm) return;
+        int current = repeater.GetElementIndex(button), next = current + direction;
+        if (current < 0 || (uint)next >= (uint)vm.RadioChipDisplay.Count) return;
+        if (this.FindControl<RibbonScrollViewer>("ChipStrip") is not { SlotWidth: > 0 } strip || strip.Viewport.Width <= 0) return;
+        // BringIntoView cannot calculate a rectangle for a not-yet-arranged virtual item.
+        // Set the slot's viewport first; layout realizes just this small neighborhood.
+        double left = next * strip.SlotWidth, right = left + strip.SlotWidth;
+        double x = Math.Max(0, Math.Clamp(strip.Offset.X, Math.Min(right - strip.Viewport.Width, left), left));
+        if (Math.Abs(x - strip.Offset.X) > 0.5)
+        {
+            strip.Offset = new Vector(x, strip.Offset.Y);
+            strip.UpdateLayout();
         }
-        return null;
+        if (repeater.GetOrCreateElement(next) is Button target)
+            e.Handled = target.Focus(e.Key == Key.Tab ? NavigationMethod.Tab : NavigationMethod.Directional);
     }
 
-    private void OnSourceDragPressed(object? sender, PointerPressedEventArgs e)
+    private void OnStyleBrowse(object? sender, RoutedEventArgs e)
     {
-        if (_sourceReorderHost is not { } host || _sourceStrip is not { } strip) return;
-        var point = e.GetCurrentPoint(host);
-        if (point.Properties.PointerUpdateKind != PointerUpdateKind.LeftButtonPressed)
-        {
-            if (_sourceDrag is { Started: true })
-            {
-                AbortSourceDrag();
-                e.Handled = true;
-            }
-            return;
-        }
-
-        // Preserve touch scrolling and right-click remove. A left click below the drag threshold remains a Button click.
-        if (e.Pointer.Type == PointerType.Touch) return;
-        AbortSourceDrag();
-        if (FindSourceAvatar(e.Source) is not { DataContext: RadioSourceDisplay display } avatar ||
-            _currentVm?.CaptureSourceReorder(display) is not { } gesture) return;
-
-        _sourceDrag = new(gesture, e.Pointer, avatar, point.Position, point.Position.X + strip.Offset.X);
+        if (sender is Button button)
+            this.FindControl<RibbonScrollViewer>("ChipStrip")?.Step(button.Name == "StylePrevious" ? 1 : -1);
     }
-
-    private void OnSourceDragMoved(object? sender, PointerEventArgs e)
-    {
-        if (_sourceDrag is not { } state || !ReferenceEquals(e.Pointer, state.Pointer) || _sourceReorderHost is not { } host) return;
-        var point = e.GetCurrentPoint(host);
-        if (!point.Properties.IsLeftButtonPressed)
-        {
-            AbortSourceDrag();
-            return;
-        }
-
-        state.Position = point.Position;
-        if (!state.Started)
-        {
-            double dx = Math.Abs(point.Position.X - state.PressPoint.X);
-            double dy = Math.Abs(point.Position.Y - state.PressPoint.Y);
-            if (dx < SourceDragThreshold && dy < SourceDragThreshold) return;
-            if (dy > dx || !ReferenceEquals(state.Origin.DataContext, state.Gesture.Displays[state.Gesture.SourceIndex]) ||
-                _currentVm?.IsSourceReorderCurrent(state.Gesture) != true)
-            {
-                AbortSourceDrag();
-                return;
-            }
-
-            state.Started = true;
-            state.RestoreFocus = state.Origin.IsFocused;
-            CloseOpenRadioFlyout();
-            CloseQueueFilter();
-            CloseRadioMemory();
-            ToolTip.SetIsOpen(state.Origin, false);
-            var display = state.Gesture.Displays[state.Gesture.SourceIndex];
-            _sourceDragGhost?.DataContext = display;
-
-            // HTTP SmartImage sources are shared cache references, not control-owned bitmaps.
-            // Reuse a loaded cover without starting a second fetch; local/owned images fall back to the glyph.
-            if (_sourceDragGhostImage != null &&
-                (display.Cover?.StartsWith("https://", StringComparison.OrdinalIgnoreCase) == true ||
-                 display.Cover?.StartsWith("http://", StringComparison.OrdinalIgnoreCase) == true))
-                _sourceDragGhostImage.Source = state.Origin.GetVisualDescendants().OfType<Image>().FirstOrDefault()?.Source;
-
-            // Transferring capture cancels the pressed Button's own click/flyout without disabling it.
-            e.Pointer.Capture(host);
-            if (!ReferenceEquals(e.Pointer.Captured, host))
-            {
-                AbortSourceDrag();
-                return;
-            }
-        }
-
-        e.Handled = true;
-        UpdateSourceDragPreview(state);
-        if (state.Position.Y >= 0 && state.Position.Y <= host.Bounds.Height && SourceAutoScrollDelta(state.Position.X) != 0)
-            _sourceScrollTimer?.Start();
-        else
-            _sourceScrollTimer?.Stop();
-    }
-
-    private double SourceAutoScrollDelta(double x)
-    {
-        if (_sourceStrip is not { } strip) return 0;
-        double width = strip.Viewport.Width;
-        if (width <= 0 || strip.Extent.Width <= width) return 0;
-        double margin = Math.Min(SourceScrollMargin, width / 3);
-        if (x < margin && strip.Offset.X > 0) return -SourceScrollStep;
-        if (x > width - margin && strip.Offset.X < strip.Extent.Width - width) return SourceScrollStep;
-        return 0;
-    }
-
-    private void OnSourceScrollTick(object? sender, EventArgs e)
-    {
-        if (_sourceDrag is not { Started: true } state || _sourceReorderHost is not { } host ||
-            _sourceStrip is not { } strip || !ReferenceEquals(state.Pointer.Captured, host))
-        {
-            AbortSourceDrag();
-            return;
-        }
-
-        double delta = state.Position.Y >= 0 && state.Position.Y <= host.Bounds.Height ? SourceAutoScrollDelta(state.Position.X) : 0;
-        if (delta == 0)
-        {
-            _sourceScrollTimer?.Stop();
-            ScheduleSourcePreviewRefresh();
-            return;
-        }
-
-        double next = Math.Clamp(strip.Offset.X + delta, 0, Math.Max(0, strip.Extent.Width - strip.Viewport.Width));
-        strip.Offset = new Vector(next, strip.Offset.Y);
-        ScheduleSourcePreviewRefresh();
-    }
-
-    private void OnSourceStripScrollChanged(object? sender, ScrollChangedEventArgs e) => ScheduleSourcePreviewRefresh();
-
-    private void OnRadioSourceElementPrepared(object? sender, ItemsRepeaterElementPreparedEventArgs e) =>
-        ScheduleSourcePreviewRefresh();
-
-    private void ScheduleSourcePreviewRefresh()
-    {
-        if (_sourceDrag is not { Started: true } state || ReferenceEquals(state, _sourcePreviewRefreshFor)) return;
-        _sourcePreviewRefreshFor = state;
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (!ReferenceEquals(state, _sourcePreviewRefreshFor)) return;
-            _sourcePreviewRefreshFor = null;
-            if (ReferenceEquals(state, _sourceDrag)) UpdateSourceDragPreview(state);
-        }, DispatcherPriority.Loaded);
-    }
-
-    private void UpdateSourceDragPreview(SourceDragState state)
-    {
-        if (_sourceStrip is not { } strip || _sourceRepeater is not { } repeater || _sourceDropIndicator is not { } indicator ||
-            _sourceReorderHost is not { } host) return;
-
-        int count = state.Gesture.Displays.Count;
-        int from = state.Gesture.SourceIndex;
-        double contentX = Math.Clamp(state.Position.X, 0, strip.Viewport.Width) + strip.Offset.X;
-        int slot = Math.Clamp((int)Math.Floor((contentX + SourceSlotWidth - SourceAvatarWidth / 2) / SourceSlotWidth), 0, count);
-        int destination = Math.Clamp(slot > from ? slot - 1 : slot, 0, count - 1);
-        state.Destination = destination;
-
-        if (indicator.RenderTransform is TranslateTransform marker)
-            marker.X = Math.Clamp(slot * SourceSlotWidth - (SourceSlotWidth - SourceAvatarWidth) / 2 - strip.Offset.X,
-                0, Math.Max(0, strip.Viewport.Width - indicator.Width));
-        indicator.IsVisible = destination != from && state.Position.Y >= 0 && state.Position.Y <= host.Bounds.Height;
-
-        // Items stay in their measured slots until commit. Only the dragged source and affected realized neighbors translate.
-        bool draggedVisual = false;
-        foreach (var child in repeater.Children)
-        {
-            if (child is not Button { DataContext: RadioSourceDisplay display, RenderTransform: TranslateTransform transform } button)
-                continue;
-            if (ItemsRepeater.TryGetVirtualizationInfo(button)?.IsHeldByLayout != true)
-            {
-                ResetSourcePreview(button);
-                continue;
-            }
-
-            int index = repeater.GetElementIndex(button);
-            if ((uint)index >= (uint)count || !ReferenceEquals(display, state.Gesture.Displays[index])) continue;
-
-            bool dragged = index == from;
-            if (dragged)
-            {
-                if (button.Bounds.Width <= 0 || button.Bounds.Height <= 0) continue;
-                draggedVisual = true;
-            }
-            double offset = dragged ? contentX - state.PressContentX :
-                index > from && index <= destination ? -SourceSlotWidth :
-                index < from && index >= destination ? SourceSlotWidth : 0;
-
-            if (!_sourcePreviews.TryGetValue(button, out var preview))
-            {
-                if (!dragged && offset == 0) continue;
-                preview = new(transform, button.ZIndex);
-                _sourcePreviews.Add(button, preview);
-                if (dragged)
-                {
-                    transform.Transitions = null;
-                    button.ZIndex = preview.OriginalZIndex + 1;
-                    button.Classes.Add("source-dragging");
-                }
-                else
-                {
-                    transform.Transitions =
-                    [
-                        new DoubleTransition
-                        {
-                            Property = TranslateTransform.XProperty,
-                            Duration = TimeSpan.FromMilliseconds(140),
-                            Easing = new CubicEaseOut()
-                        }
-                    ];
-                }
-            }
-
-            if (preview.Target != offset)
-            {
-                preview.Target = offset;
-                transform.X = offset;
-            }
-        }
-
-        if (_sourceDragGhost is { RenderTransform: TranslateTransform ghostTransform } ghost)
-        {
-            double grip = state.PressContentX - from * SourceSlotWidth;
-            ghostTransform.X = Math.Clamp(state.Position.X, 0, strip.Viewport.Width) - grip;
-            ghost.IsVisible = !draggedVisual;
-        }
-    }
-
-    private void OnSourceDragReleased(object? sender, PointerReleasedEventArgs e)
-    {
-        if (_sourceDrag is not { } state || !ReferenceEquals(e.Pointer, state.Pointer) ||
-            e.InitialPressMouseButton != MouseButton.Left) return;
-        if (!state.Started)
-        {
-            bool preserveClick = _currentVm?.IsSourceReorderCurrent(state.Gesture) == true;
-            if (!preserveClick) e.Handled = true;
-            AbortSourceDrag(preserveClick);
-            return;
-        }
-
-        e.Handled = true;
-        var vm = _currentVm;
-        state.Position = e.GetPosition(_sourceReorderHost);
-        UpdateSourceDragPreview(state);
-        bool inStrip = _sourceReorderHost is { } host && _sourceStrip is { } strip &&
-            state.Position.X >= 0 && state.Position.X <= strip.Viewport.Width &&
-            state.Position.Y >= 0 && state.Position.Y <= host.Bounds.Height;
-        int destination = state.Destination;
-        AbortSourceDrag();
-
-        if (inStrip && vm?.TryCommitSourceReorder(state.Gesture, destination) == true && state.RestoreFocus)
-            RestoreSourceFocus(vm, state.Gesture, destination);
-    }
-
-    private void OnSourceDragCaptureLost(object? sender, PointerCaptureLostEventArgs e)
-    {
-        if (_sourceDrag is { Started: true } state && ReferenceEquals(e.Pointer, state.Pointer) &&
-            ReferenceEquals(e.Source, _sourceReorderHost))
-            AbortSourceDrag();
-    }
-
-    private void OnSourceDragKeyDown(object? sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Escape && _sourceDrag != null)
-        {
-            e.Handled = true;
-            AbortSourceDrag();
-            return;
-        }
-
-        if (_sourceDrag is { Started: true } || e.Key is not (Key.Left or Key.Right) || !e.KeyModifiers.HasFlag(KeyModifiers.Alt) ||
-            FindSourceAvatar(e.Source) is not { DataContext: RadioSourceDisplay display } ||
-            _currentVm is not { } vm || vm.CaptureSourceReorder(display) is not { } gesture) return;
-        e.Handled = true;
-        int destination = Math.Clamp(gesture.SourceIndex + (e.Key == Key.Left ? -1 : 1), 0, gesture.Displays.Count - 1);
-        if (vm.TryCommitSourceReorder(gesture, destination))
-            RestoreSourceFocus(vm, gesture, destination);
-    }
-
-    private void RestoreSourceFocus(QueueViewModel vm, RadioSourceReorderGesture gesture, int destination)
-    {
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (!ReferenceEquals(vm, _currentVm) || !IsHitTestVisible || (uint)destination >= (uint)vm.RadioSourceDisplays.Count ||
-                !ReferenceEquals(vm.RadioSourceDisplays[destination].Source, gesture.Displays[gesture.SourceIndex].Source)) return;
-            if (_sourceRepeater?.TryGetElement(destination) is Button { DataContext: RadioSourceDisplay display } avatar &&
-                ReferenceEquals(display.Source, gesture.Displays[gesture.SourceIndex].Source)) avatar.Focus();
-        }, DispatcherPriority.Loaded);
-    }
-
-    private void ResetSourcePreview(object? element)
-    {
-        if (element is not Button button) return;
-        if (_sourceDrag is { Started: false } state && ReferenceEquals(state.Origin, button))
-            AbortSourceDrag();
-        if (_sourcePreviews.Remove(button, out var preview))
-        {
-            preview.Transform.Transitions = null;
-            preview.Transform.X = 0;
-            button.ZIndex = preview.OriginalZIndex;
-        }
-        button.Classes.Remove("source-dragging");
-    }
-
-    private void AbortSourceDrag(bool preserveClick = false)
-    {
-        var state = _sourceDrag;
-        _sourceDrag = null;
-        _sourcePreviewRefreshFor = null;
-        _sourceScrollTimer?.Stop();
-        _sourceDropIndicator?.IsVisible = false;
-        if (_sourceDragGhost != null)
-        {
-            _sourceDragGhost.IsVisible = false;
-            _sourceDragGhost.DataContext = null;
-        }
-        _sourceDragGhostImage?.Source = null;
-
-        foreach (var (button, preview) in _sourcePreviews)
-        {
-            preview.Transform.Transitions = null;
-            preview.Transform.X = 0;
-            button.ZIndex = preview.OriginalZIndex;
-            button.Classes.Remove("source-dragging");
-        }
-        _sourcePreviews.Clear();
-
-        if (state != null && !preserveClick &&
-            (state.Started ? ReferenceEquals(state.Pointer.Captured, _sourceReorderHost) :
-                ReferenceEquals(FindSourceAvatar(state.Pointer.Captured), state.Origin)))
-            state.Pointer.Capture(null);
-    }
-
-    #endregion
 
     internal bool TryOpenSearch()
     {
@@ -662,7 +412,7 @@ public partial class QueueView : UserControl
         if (sender is not Flyout { Target: Button owner, Content: Control content } flyout) return;
         CloseOpenRadioFlyout();
         CloseQueueFilter();
-        if (_currentVm?.CreateRadioMemoryMenu(owner.Name == "RadioExclusionsButton") is not { } menu)
+        if (_currentVm?.CreateRadioMemoryMenu() is not { } menu)
         {
             flyout.Hide();
             return;
@@ -700,42 +450,20 @@ public partial class QueueView : UserControl
         if (flyout?.IsOpen == true) flyout.Hide();
     }
 
-    private void OnRadioMemoryItemClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
-    {
-        if (sender is not Button { DataContext: RadioMemoryDisplay row } ||
-            _currentVm is not { } vm || _openRadioMemoryMenu is not { CanRestore: true } menu ||
-            menu.StationId != row.Item.StationId ||
-            (!menu.RemovedSources.Any(candidate => ReferenceEquals(candidate, row)) &&
-             !menu.TrackSuggestions.Any(candidate => ReferenceEquals(candidate, row))) ||
-            !vm.CanRestoreRadioMemoryItem(row.Item) ||
-            !vm.RestoreRadioMemoryCommand.CanExecute(row.Item)) return;
-
-        // Keep the popup open; controller validation is still bound to the exact immutable token.
-        _ = vm.RestoreRadioMemoryCommand.ExecuteAsync(row.Item);
-    }
-
     private void OnRadioExcludedItemClicked(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         if (sender is not Button { DataContext: RadioExcludedDisplay row } ||
-            _currentVm is not { } vm || _openRadioMemoryMenu is not { } menu ||
-            menu.StationId != row.Item.StationId ||
+            _currentVm is not { } vm || _openRadioMemoryMenu is not { } menu || row.UndoTicket is not { } ticket ||
             !menu.ExcludedTracks.Any(candidate => ReferenceEquals(candidate, row)) ||
-            !vm.CanUndoRadioExclusion(row.Item) || !vm.UndoRadioExclusionCommand.CanExecute(row.Item)) return;
-
-        vm.UndoRadioExclusionCommand.Execute(row.Item);
+            !vm.CanUndoRadioNegative(row) || !vm.UndoRadioNegativeCommand.CanExecute(ticket)) return;
+        _ = vm.UndoRadioNegativeCommand.ExecuteAsync(ticket);
     }
 
     private static Button[] MemoryActions(Control content) => content.GetVisualDescendants()
-        .OfType<Button>().Where(button => button.Name is "MemoryEntryButton" or "ExcludedEntryButton" &&
-            button.IsEffectivelyVisible && button.IsEffectivelyEnabled).ToArray();
+        .OfType<Button>().Where(button => button.Name == "ExcludedEntryButton" &&
+            button.IsEffectivelyVisible && button.IsEffectivelyEnabled && button.DataContext is RadioExcludedDisplay { CanUndo: true }).ToArray();
 
-    private static object? MemoryToken(Button button) => button.DataContext switch
-    {
-        RadioMemoryDisplay row => row.Item,
-        RadioExcludedDisplay row => row.Item,
-        _ => null
-    };
-
+    private static object? MemoryToken(Button button) => (button.DataContext as RadioExcludedDisplay)?.Token;
     private void RefreshOpenRadioMemory(Flyout flyout, Control content, RadioMemoryMenu next)
     {
         var scroller = content as ScrollViewer;
@@ -756,7 +484,8 @@ public partial class QueueView : UserControl
             _radioMemoryFocusIndex = -1;
             _radioMemoryFocusToken = null;
         }
-        if (!parked && focusedIndex >= 0 && !next.CanRestore && _openRadioMemoryOwner?.Name == "RadioMemoryButton")
+        bool focusedUnavailable = next.ExcludedTracks.Any(row => ReferenceEquals(row.Token, focusedToken) && !row.CanUndo);
+        if (!parked && focusedIndex >= 0 && focusedUnavailable)
         {
             parked = content.Focus();
             if (parked)
@@ -786,12 +515,28 @@ public partial class QueueView : UserControl
 
     private void OnQueueViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (_sourceDrag is { } drag &&
-            e.PropertyName is nameof(QueueViewModel.RadioSourceDisplays) or nameof(QueueViewModel.CanReorderRadioSources) or nameof(QueueViewModel.RadioIdentity) &&
-            _currentVm?.IsSourceReorderCurrent(drag.Gesture) != true)
-            AbortSourceDrag();
+        if (e.PropertyName == nameof(QueueViewModel.RadioStatusHint) && _shownRadioFailureVersion != null &&
+            _currentVm?.RadioError != true)
+        {
+            _shownRadioFailureVersion = null;
+            CopyHintService.Instance.Dismiss(CopyHintKind.RadioStatus);
+        }
+        if (e.PropertyName == nameof(QueueViewModel.RadioStatusHint) && IsHitTestVisible && IsEffectivelyVisible &&
+            _currentVm is { RadioError: true, IsEmpty: false } vm && _shownRadioFailureVersion != vm.RadioStatusVersion)
+        {
+            _shownRadioFailureVersion = vm.RadioStatusVersion;
+            CopyHintService.Instance.Show(vm.RadioStatusHint, CopyHintKind.RadioStatus);
+        }
+        if (e.PropertyName == nameof(QueueViewModel.StyleRows) && _currentVm is { HasSelectedStyles: false, StyleRows.Count: 0 } &&
+            _stylePanel != null && _stylePanel == Resources["SelectedStylesFlyout"])
+            _stylePanel.Hide();
+        if (e.PropertyName == nameof(QueueViewModel.CanChooseRadioStyle) && _currentVm?.CanChooseRadioStyle == false)
+            _stylePanel?.Hide();
+        if (e.PropertyName == nameof(QueueViewModel.StyleAnchor))
+            _stylePanel?.Hide();
         if (e.PropertyName == nameof(QueueViewModel.RadioIdentity))
         {
+            if (this.FindControl<ScrollViewer>("ChipStrip") is { } strip) strip.Offset = default;
             CloseOpenRadioFlyout();
             CloseRadioMemory();
             CloseQueueFilter();
@@ -801,13 +546,14 @@ public partial class QueueView : UserControl
             CloseOpenRadioFlyout();
             CloseRadioMemory();
         }
-        bool exclusionsOnly = _openRadioMemoryOwner?.Name == "RadioExclusionsButton";
-        if (e.PropertyName == (exclusionsOnly ? nameof(QueueViewModel.RadioExclusions) : nameof(QueueViewModel.RadioMemory)) &&
+        bool retryUnavailableUndo = e.PropertyName == nameof(QueueViewModel.RadioStatus) &&
+            _openRadioMemoryMenu?.ExcludedTracks.Any(row => !row.CanUndo) == true;
+        if ((retryUnavailableUndo || e.PropertyName == nameof(QueueViewModel.RadioExclusions)) &&
             _openRadioMemory is { } flyout &&
             _openRadioMemoryMenu is { } previous && flyout.Content is Control content)
         {
             // The snapshot is already published by the VM. Never reopen or retarget an old popup.
-            var next = _currentVm?.CreateRadioMemoryMenu(exclusionsOnly, refresh: false);
+            var next = _currentVm?.CreateRadioMemoryMenu(refresh: false);
             if (!ReferenceEquals(flyout, _openRadioMemory) || !ReferenceEquals(previous, _openRadioMemoryMenu)) return;
             if (next == null || next.StationId != previous.StationId || next.Owner != previous.Owner)
                 CloseRadioMemory();
@@ -827,13 +573,13 @@ public partial class QueueView : UserControl
 
     private void OnDetachedFromVisualTreeHandler(object? sender, VisualTreeAttachmentEventArgs e)
     {
+        ViewModelBase.SuspendLevelChanged -= OnScrollSuspendLevelChanged;
+        Interlocked.Increment(ref _scrollRequestRevision);
         if (_ambientBackdrop != null)
         {
             _ambientBackdrop.TopGlowFactorChanged -= OnBackdropTopGlowFactorChanged;
             _ambientBackdrop.DetachScrollViewer();
         }
-
-        AbortSourceDrag();
         CloseOpenRadioFlyout();
         CloseQueueFilter();
         CloseRadioMemory();
@@ -847,6 +593,7 @@ public partial class QueueView : UserControl
     {
         if (ReferenceEquals(_currentVm, vm))
             return;
+        Interlocked.Increment(ref _scrollRequestRevision);
 
         if (_currentVm != null)
         {
@@ -857,6 +604,7 @@ public partial class QueueView : UserControl
         }
 
         _currentVm = vm;
+        _shownRadioFailureVersion = null;
 
         if (_currentVm != null)
         {
@@ -867,33 +615,55 @@ public partial class QueueView : UserControl
         }
     }
 
-    private void OnScrollToCurrentRequested() => ScrollToPlayingTrack(smooth: true);
+    private void OnScrollSuspendLevelChanged(SuspendLevel _) =>
+        Interlocked.Increment(ref _scrollRequestRevision);
 
-    private void OnEnsureCurrentVisibleRequested()
+    private bool CanScrollQueue() => IsHitTestVisible && PersistentPageHost.CanAnimateVisual(this);
+
+    private void OnScrollToCurrentRequested()
     {
-        if (DataContext is not QueueViewModel vm) return;
+        Interlocked.Increment(ref _scrollRequestRevision);
+        ScrollToPlayingTrack(smooth: true);
+    }
 
-        var trackList = _trackList ?? this.FindControl<TrackListControl>("QueueTrackList");
-        if (trackList == null) return;
+    private void OnEnsureCurrentVisibleRequested() => ScheduleScrollToPlayingTrack(ensureVisible: true);
 
-        int visualIndex = vm.GetCurrentTrackVisualIndex();
-        if (visualIndex >= 0)
+    private void ScheduleScrollToPlayingTrack(bool ensureVisible)
+    {
+        if (!CanScrollQueue() || DataContext is not QueueViewModel vm) return;
+        var list = _trackList ?? this.FindControl<TrackListControl>("QueueTrackList");
+        if (list == null) return;
+
+        long revision = Interlocked.Increment(ref _scrollRequestRevision);
+        long lifecycleRevision = vm.ScrollLifecycleRevision;
+        long inputRevision = list.ScrollIntentRevision;
+        Dispatcher.UIThread.Post(() =>
         {
-            trackList.EnsureTrackVisible(visualIndex, preferContextFraming: true, smooth: true);
-        }
+            if (revision != Volatile.Read(ref _scrollRequestRevision) || !CanScrollQueue() ||
+                !ReferenceEquals(DataContext, vm) || list.ScrollIntentRevision != inputRevision ||
+                (ensureVisible && lifecycleRevision != vm.ScrollLifecycleRevision))
+                return;
+
+            int index = vm.GetCurrentTrackVisualIndex();
+            if (index < 0) return;
+            if (ensureVisible)
+                list.EnsureTrackVisible(index, preferContextFraming: true, smooth: true);
+            else
+                list.ScrollToTrackIndex(index, smooth: false);
+        }, ensureVisible ? DispatcherPriority.Loaded : DispatcherPriority.Background);
     }
 
     private void OnScrollToTopRequested()
     {
+        Interlocked.Increment(ref _scrollRequestRevision);
+        if (!CanScrollQueue()) return;
         var trackList = _trackList ?? this.FindControl<TrackListControl>("QueueTrackList");
         trackList?.ScrollToTop(smooth: true);
     }
 
-    private void ScrollToPlayingTrackInstant() => ScrollToPlayingTrack(smooth: false);
-
     private void ScrollToPlayingTrack(bool smooth)
     {
-        if (DataContext is not QueueViewModel vm) return;
+        if (!CanScrollQueue() || DataContext is not QueueViewModel vm) return;
 
         var trackList = _trackList ?? this.FindControl<TrackListControl>("QueueTrackList");
         if (trackList == null) return;

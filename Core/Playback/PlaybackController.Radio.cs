@@ -1,21 +1,26 @@
 using Avalonia.Threading;
+using LMP.Core.Youtube.Music;
 
 namespace LMP.Core.Playback;
+
+internal enum RadioIssue
+{
+    None, Unavailable, Timeout, Fallback, StyleMismatch, EmptyPage, Filtered, NoEligible, Exhausted
+}
 
 public sealed partial class PlaybackController
 {
     private CancellationTokenSource? _radioRequest;
-    private RadioSession? _draft;
     private string? _pendingRadioTitle;
+    private TrackInfo? _pendingRadioSeedTrack;
     private long _radioIntent;
     public readonly record struct RadioIntent(long Version, RadioSession? Basis, RadioSession? CommittedStation = null,
         RadioOwnerContext Owner = default);
-    private sealed record RadioRetry(RadioSession Plan, RadioWork Action, long Version, RadioOwnerContext Owner);
+    private sealed record RadioRetry(RadioSession Plan, RadioWork Action, long Version, RadioOwnerContext Owner,
+        bool IsFilterEdit, RadioTuneTarget? TuneTarget);
     private RadioRetry? _retry;
-    private readonly RadioMemoryState _radioMemory = new();
-    private Guid _attemptStationId;
-    private int _attemptRound;
-    private RadioSession? _nextRadioRoundFromZero;
+    private (RadioSession Basis, RadioSession Plan)? _pendingFilterEdit;
+    private PlaybackEngine.RadioFilterTail? _previousFilterTail;
     private RadioSession? _feedbackRefillStation;
     private int _feedbackRefillTarget;
     private long _feedbackRefillTicket;
@@ -26,16 +31,13 @@ public sealed partial class PlaybackController
     private int _deferredRefillTarget;
     private long _deferredRefillSequence;
     private bool _deferredRefillWasExplicit;
-    private RadioSession? _fallbackBasis;
-    private readonly HashSet<string> _fallbackAttempted = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, long> _recentBackgroundPrimary = new(StringComparer.Ordinal);
-    private const int BackgroundPrimaryCooldownMs = 5_000;
-    private const int BackgroundPrimaryHistoryLimit = 12;
-    private const int RadioFallbackAttemptLimit = 96;
-    private const int RadioFallbackSeedsPerRequest = 2;
-
-    // DisplayId can remain "guest" while a new login is already active and profile loading is deferred.
+    internal bool CanReadRadioStyles(RadioOwnerContext owner) => owner == RadioOwner && DirectionOwnerResolved(owner);
     private RadioOwnerContext RadioOwner => new(_auth?.State.DisplayId, _auth?.IsAuthenticated == true);
+
+    // The generation reference protects in-flight station gestures even across A -> B -> A.
+    private bool IsRadioOwnerCurrent(RadioOwnerContext owner, TrackRegistry.OwnerScope? scope) =>
+        !_disposed && owner == RadioOwner && ReferenceEquals(scope, Volatile.Read(ref _lastOwnerProjection)) &&
+        (scope == null || IsOwnerProjectionCurrent(scope));
 
     /// <summary>A non-destructive ticket for a source lookup that may finish after another radio action.</summary>
     public RadioIntent CaptureRadioIntent()
@@ -45,15 +47,14 @@ public sealed partial class PlaybackController
             var owner = RadioOwner;
             var committed = Station;
             if (committed?.Owner != owner) return new(_radioIntent, null, null, owner);
-            return new(_radioIntent, _draft ?? committed, committed, owner);
+            return new(_radioIntent, committed, committed, owner);
         }
     }
 
     internal static bool MatchesRadioPreparation(RadioIntent intent, long currentVersion, RadioSession? basis) =>
         intent.Version == currentVersion &&
         (ReferenceEquals(intent.Basis, basis) || (intent.Basis != null && basis != null &&
-            intent.Basis.StationId == basis.StationId && intent.Basis.HasSameSources(basis)));
-
+            intent.Basis.StationId == basis.StationId && intent.Basis.Anchor.DirectionKey == basis.Anchor.DirectionKey));
     internal static bool MatchesCommittedRadioPlan(RadioIntent? intent, RadioSession? station) =>
         station != null && intent is { } ticket && ReferenceEquals(ticket.CommittedStation, station);
 
@@ -62,127 +63,59 @@ public sealed partial class PlaybackController
         RadioIntent intent;
         lock (_radioGate)
         {
-            intent = new(++_radioIntent, EditingStation, Station, RadioOwner);
+            intent = new(++_radioIntent, Station, Station, RadioOwner);
             // Canceling an edit restores the last committed direction. Keep only the numeric
             // refill target for that same station; canceling playback or a refill clears it.
-            bool keepDebt = preserveFeedbackDebt && _draft != null;
+            bool keepDebt = preserveFeedbackDebt;
             CancelRadioRequest(keepDebt);
-            _draft = null;
             _retry = null;
+            _pendingFilterEdit = null;
             _pendingRadioTitle = null;
+            _pendingRadioSeedTrack = null;
             Work = RadioWork.Idle;
             if (keepDebt) ResumeDeferredRefillLocked();
         }
         PublishRadio();
         return intent;
     }
-    internal static bool CanReloadRadioWork(RadioWork work, bool hasDraft) => !hasDraft &&
+    internal static bool CanReloadRadioWork(RadioWork work) =>
         work is RadioWork.Idle or RadioWork.Background or RadioWork.Empty or RadioWork.Failed or RadioWork.Interrupted;
 
-    public bool CanReloadRadio => Station?.Owner == RadioOwner && CanReloadRadioWork(Work, _draft != null);
-    internal static bool CanRestoreRadioMemoryDuringEdit(RadioWork work, RadioSession? committed, RadioSession? draft,
-        RadioOwnerContext owner) =>
-        work == RadioWork.Editing && committed != null && draft != null && committed.Owner == owner &&
-        draft.Owner == owner && committed.StationId == draft.StationId;
-
-    private bool CanRestoreRadioMemory => CanReloadRadio ||
-        CanRestoreRadioMemoryDuringEdit(Work, Station, _draft, RadioOwner);
-    public readonly record struct RadioSourceReorderTicket(RadioSession Station, RadioOwnerContext Owner,
-        long ReplaceSequence, long IntentVersion);
-
-    internal static bool CanReorderRadioSourcesCore(RadioSession? committed, RadioOwnerContext owner,
-        RadioWork work, bool hasDraft, bool hasRetry, bool hasRequest) =>
-        committed != null && committed.Owner == owner && committed.Sources.Count > 1 && work == RadioWork.Idle &&
-        !hasDraft && !hasRetry && !hasRequest;
-
-    private bool CanReorderRadioSourcesLocked(RadioSession? committed, RadioOwnerContext owner) =>
-        !_disposed && CanReorderRadioSourcesCore(committed, owner, Work, _draft != null, _retry != null, _radioRequest != null);
-
-    public bool CanReorderRadioSources
+    public bool CanReloadRadio => Station?.Owner == RadioOwner && CanReloadRadioWork(Work);
+    public bool CanRetryRadio
     {
-        get { lock (_radioGate) return CanReorderRadioSourcesLocked(Station, RadioOwner); }
+        get { lock (_radioGate) return _retry is { } retry && IsRadioRetryCurrent(retry); }
     }
 
-    public RadioSourceReorderTicket? CaptureRadioSourceReorder()
+    private bool IsRadioRetryCurrent(RadioRetry retry) => retry.Owner == RadioOwner && retry.Version == _radioIntent &&
+        (retry.TuneTarget == null || IsTuneTargetCurrent(retry.TuneTarget));
+    private void DropExpiredTuneRetryLocked()
     {
-        lock (_radioGate)
-        {
-            var owner = RadioOwner;
-            var committed = Station;
-            return committed != null && CanReorderRadioSourcesLocked(committed, owner)
-                ? new(committed, owner, _audio.ReplaceSequence, _radioIntent) : null;
-        }
+        if (_retry is not { TuneTarget: not null } retry || IsRadioRetryCurrent(retry)) return;
+        _retry = null;
+        Work = RadioWork.Idle;
+        ResumeDeferredRefillLocked();
+        PublishRadio();
     }
 
-    public bool TryReorderRadioSource(RadioSourceReorderTicket ticket, string sourceKey, int destinationIndex)
-    {
-        lock (_radioGate)
-        {
-            var owner = RadioOwner;
-            var committed = Station;
-            if (ticket.IntentVersion != _radioIntent || ticket.Owner != owner ||
-                !ReferenceEquals(committed, ticket.Station) || !CanReorderRadioSourcesLocked(committed, owner) ||
-                !_audio.TryReorderRadioSource(ticket.Station, ticket.ReplaceSequence, owner, sourceKey, destinationIndex,
-                    () => owner == RadioOwner, out var reordered) || reordered == null) return false;
-
-            // Existing negative/positive evidence and recent fallback attempts are station-scoped;
-            // this is only an order preference, not new taste or permission to replay hidden seeds.
-            if (SameRefillStation(_fallbackBasis, ticket.Station)) _fallbackBasis = reordered;
-            _nextRadioRoundFromZero = reordered;
-            _attemptStationId = reordered.StationId;
-            _attemptRound = 0;
-            _radioIntent++;
-
-            // A scheduled (not yet running) repair must retain its exact existing debt and budget.
-            if (ReferenceEquals(_feedbackRefillStation, ticket.Station))
-            {
-                int target = _feedbackRefillTarget;
-                int rounds = _feedbackRefillRoundsRemaining;
-                bool explicitFeedback = _feedbackRefillWasExplicit;
-                ResetFeedbackRefillLocked();
-                if (_audio.CountFutureRadioSuggestions(reordered, ticket.ReplaceSequence, owner) < target)
-                    ScheduleFeedbackRefillLocked(reordered, owner, target, rounds, explicitFeedback);
-            }
-            ResumeDeferredRefillLocked();
-            PublishRadio();
-            return true;
-        }
-    }
+    internal bool IsEditingRadioFilters => Work == RadioWork.Editing && _pendingFilterEdit != null;
+    internal bool CanEditRadioFilters => Work != RadioWork.Starting && (Work != RadioWork.Editing || IsEditingRadioFilters);
     public string? PendingRadioTitle => _pendingRadioTitle ?? _retry?.Plan.Title;
+    public TrackInfo? PendingRadioSeedTrack => _pendingRadioSeedTrack ?? _retry?.Plan.Anchor.SeedTrack;
     public RadioWork Work { get; private set; }
+    private RadioIssue _radioIssue;
+    internal RadioIssue LastRadioIssue => Work is RadioWork.Empty or RadioWork.Failed ? _radioIssue : RadioIssue.None;
     public RadioSession? Station => _audio.Station;
-    public RadioSession? EditingStation => _draft ?? Station;
-    public RadioMemorySnapshot RadioMemory => CaptureRadioFeedback().Memory;
 
-    public (RadioSession? Station, RadioOwnerContext Owner, RadioMemorySnapshot Memory,
-        IReadOnlyList<RadioExcludedTrack> Exclusions) CaptureRadioFeedback()
+    public (RadioSession? Station, RadioOwnerContext Owner,
+        IReadOnlyList<RadioExcludedTrack> Exclusions, IReadOnlyList<RadioDirectionExclusion> DirectionExclusions) CaptureRadioFeedback()
     {
         lock (_radioGate)
         {
             var owner = RadioOwner;
             var (committed, exclusions) = _audio.CaptureRadioFeedback(owner);
-            bool canRestore = committed?.Owner == owner && (CanReloadRadioWork(Work, _draft != null) ||
-                CanRestoreRadioMemoryDuringEdit(Work, committed, _draft, owner));
-            var snapshot = _radioMemory.Snapshot(committed, _draft ?? committed, owner, canRestore);
-            if (exclusions.Count > 0)
-            {
-                var excluded = exclusions.Select(item => item.TrackId).ToHashSet(StringComparer.Ordinal);
-                snapshot = snapshot with
-                {
-                    RemovedSources = snapshot.RemovedSources.Where(item => item.Source.Kind != RadioSourceKind.Track ||
-                        !excluded.Contains(item.Source.Key)).ToArray(),
-                    TrackSuggestions = snapshot.TrackSuggestions.Where(item => !excluded.Contains(item.Source.Key)).ToArray()
-                };
-            }
-            return owner == RadioOwner
-                ? (committed?.Owner == owner ? committed : null, owner, snapshot, exclusions)
-                : (null, RadioOwner, RadioMemorySnapshot.Empty, []);
+            return owner == RadioOwner && committed?.Owner == owner ? (committed, owner, exclusions, CaptureDirectionRowsLocked(committed, owner)) : (null, owner, [], []);
         }
-    }
-
-    public IReadOnlyList<RadioExcludedTrack> RadioExclusions
-    {
-        get { lock (_radioGate) return _audio.RadioExclusions(RadioOwner); }
     }
 
     public (IReadOnlyList<TrackInfo> Queue, RadioSession? FeedbackStation) CaptureRadioQueueView()
@@ -192,17 +125,6 @@ public sealed partial class PlaybackController
             var owner = RadioOwner;
             var (queue, station) = _audio.CaptureRadioQueueView();
             return (queue, station?.Owner == owner && owner == RadioOwner ? station : null);
-        }
-    }
-
-    public RadioExclusionTicket? CaptureRadioExclusion(TrackInfo track, RadioSession? expectedStation)
-    {
-        lock (_radioGate)
-        {
-            var owner = RadioOwner;
-            if (_disposed || expectedStation == null || expectedStation.Owner != owner ||
-                PlaybackEngine.IsExplicitTrackSource(_draft, track.Id)) return null;
-            return _audio.CaptureRadioExclusion(track, expectedStation, owner);
         }
     }
 
@@ -218,60 +140,17 @@ public sealed partial class PlaybackController
         }
     }
 
-    public void ExcludeRadioTrack(RadioExclusionTicket ticket)
-    {
-        lock (_radioGate)
-        {
-            if (_disposed || ticket == null || ticket.Owner != RadioOwner ||
-                PlaybackEngine.IsExplicitTrackSource(_draft, ticket.TrackId)) return;
-            if (ticket.WasCurrent)
-            {
-                long intent = _radioIntent;
-                var pending = _audio.QueueCurrentRadioExclusionAsync(ticket,
-                    () => !_disposed && ticket.Owner == RadioOwner && intent == Volatile.Read(ref _radioIntent));
-                _ = ObserveCurrentRadioExclusionAsync(ticket, pending);
-                return;
-            }
-            if (_audio.TryExcludeRadioTrack(ticket, () => ticket.Owner == RadioOwner, out int refillTarget))
-                CompleteRadioExclusionLocked(ticket, refillTarget);
-        }
-    }
-
-    private async Task ObserveCurrentRadioExclusionAsync(RadioExclusionTicket ticket,
-        Task<PlaybackEngine.RadioCurrentExclusionResult> operation)
-    {
-        var result = await operation.ConfigureAwait(false);
-        lock (_radioGate)
-        {
-            if (_disposed) return;
-            if (result.Accepted) CompleteRadioExclusionLocked(ticket, result.RefillTarget);
-            else PublishRadio(); // Re-enable a stale, uncommitted pending gesture.
-        }
-    }
-
     private void CompleteRadioExclusionLocked(RadioExclusionTicket ticket, int refillTarget)
     {
         var committed = Station;
         var owner = RadioOwner;
         if (committed?.StationId == ticket.Station.StationId && owner == ticket.Owner)
         {
-            _radioMemory.SuppressTrack(committed, owner, ticket.TrackId);
             if (refillTarget > 0) ScheduleFeedbackRefillLocked(committed, owner,
                 Math.Max(refillTarget, PlaybackEngine.RadioPageSize), explicitFeedback: true);
         }
-        else
-            _radioMemory.Synchronize(committed, owner);
         PublishRadio();
     }
-    internal static int NextRadioRound(RadioSession station, Guid attemptStationId, int attemptRound) =>
-        Math.Max(station.Round, attemptStationId == station.StationId ? attemptRound : station.Round) + 1;
-
-    internal static int NextRadioRoundAfterReorder(RadioSession station, RadioSession? nextRoundFromZero,
-        Guid attemptStationId, int attemptRound) =>
-        ReferenceEquals(station, nextRoundFromZero) ? 0 : NextRadioRound(station, attemptStationId, attemptRound);
-
-    private int NextRadioRoundLocked(RadioSession station) =>
-        NextRadioRoundAfterReorder(station, _nextRadioRoundFromZero, _attemptStationId, _attemptRound);
 
     private void ResetFeedbackRefillLocked()
     {
@@ -284,17 +163,16 @@ public sealed partial class PlaybackController
 
     private static bool SameRefillStation(RadioSession? left, RadioSession? right) =>
         left != null && right != null && left.StationId == right.StationId && left.Owner == right.Owner &&
-        left.HasSameSources(right);
-
+        left.Anchor.DirectionKey == right.Anchor.DirectionKey;
     internal static bool CanRebaseFeedbackDemand(RadioSession? previous, RadioSession? committed,
         long expectedSequence, long actualSequence, RadioOwnerContext owner) =>
         previous != null && committed != null && previous.StationId == committed.StationId &&
         previous.Owner == owner && committed.Owner == owner && expectedSequence == actualSequence;
 
     // Automatic playback/queue maintenance must not erase a user's manual failure/retry.
-    internal static bool CanResumeDeferredRefill(RadioWork work, bool hasDraft, RadioWork? retryAction,
+    internal static bool CanResumeDeferredRefill(RadioWork work, RadioWork? retryAction,
         bool explicitFeedback) =>
-        !hasDraft && ((work == RadioWork.Idle && retryAction == null) ||
+        ((work == RadioWork.Idle && retryAction == null) ||
             (explicitFeedback && (work is RadioWork.Empty or RadioWork.Failed or RadioWork.Interrupted) &&
                 retryAction is RadioWork.Adding or RadioWork.Refreshing));
 
@@ -354,7 +232,7 @@ public sealed partial class PlaybackController
             DeferFeedbackRefillLocked(station, target, explicitFeedback);
             return;
         }
-        if (!CanResumeDeferredRefill(Work, _draft != null, _retry?.Action, explicitFeedback))
+        if (!CanResumeDeferredRefill(Work, _retry?.Action, explicitFeedback))
         {
             DeferFeedbackRefillLocked(station, target, explicitFeedback);
             return;
@@ -397,50 +275,9 @@ public sealed partial class PlaybackController
         // A failed edit or a manual retry remains visible and owns the next action. Do not lose
         // the numerical deficit, but never start work that would hide the still-pending draft.
         _deferredRefillStation = committed;
-        if (!CanResumeDeferredRefill(Work, _draft != null, _retry?.Action, explicitFeedback)) return;
+        if (!CanResumeDeferredRefill(Work, _retry?.Action, explicitFeedback)) return;
         ClearDeferredRefillLocked();
         ScheduleFeedbackRefillLocked(committed, owner, target, explicitFeedback: explicitFeedback);
-    }
-    private void SynchronizeFallbackLocked(RadioSession? station)
-    {
-        if (SameRefillStation(_fallbackBasis, station)) return;
-        _fallbackBasis = station;
-        _fallbackAttempted.Clear();
-        _recentBackgroundPrimary.Clear();
-    }
-
-    internal static bool ShouldFetchBackgroundPrimary(int target, int eligibleCount, long now, long? lastSuccess) =>
-        eligibleCount < target && (!lastSuccess.HasValue || now - lastSuccess.Value >= BackgroundPrimaryCooldownMs);
-
-    private int BackgroundGapLocked(RadioSession station, long sequence, RadioOwnerContext owner, long? feedbackTicket) =>
-        feedbackTicket == _feedbackRefillTicket
-            ? Math.Clamp(_feedbackRefillTarget - _audio.CountFutureRadioSuggestions(station, sequence, owner),
-                0, PlaybackEngine.RadioPageSize)
-            : PlaybackEngine.RadioPageSize;
-
-    private void RecordBackgroundPrimaryLocked(string id, long now)
-    {
-        if (_recentBackgroundPrimary.Count >= BackgroundPrimaryHistoryLimit &&
-            !_recentBackgroundPrimary.ContainsKey(id))
-        {
-            string oldest = _recentBackgroundPrimary.MinBy(item => item.Value).Key;
-            _recentBackgroundPrimary.Remove(oldest);
-        }
-        _recentBackgroundPrimary[id] = now;
-    }
-
-    private TrackInfo? TakeFallbackSeedLocked(RadioSession station, RadioOwnerContext owner, long sequence)
-    {
-        SynchronizeFallbackLocked(station);
-        if (_fallbackAttempted.Count >= RadioFallbackAttemptLimit) return null;
-        // Only positive evidence recorded within this exact station is used for preference.
-        // Other existing suggestions are neutral exploration seeds, not inferred likes.
-        var preferred = _radioMemory.Snapshot(station, station, owner, false).TrackSuggestions
-            .Where(item => (item.Reason & RadioMemoryReason.Liked) != 0)
-            .Select(item => item.Source.Key).ToHashSet(StringComparer.Ordinal);
-        var seed = _audio.CaptureRadioFallbackSeed(station, sequence, owner, _fallbackAttempted, preferred);
-        if (seed != null) _fallbackAttempted.Add(seed.Id);
-        return seed;
     }
     private async Task RefillAfterFeedbackAsync(RadioSession station, RadioOwnerContext owner, long version,
         long sequence, long ticket)
@@ -465,20 +302,11 @@ public sealed partial class PlaybackController
                 return;
             }
 
-            _ = FetchRadioAsync(station with { Round = NextRadioRoundLocked(station) }, RadioWork.Background,
-                new(version, station, station, owner), allowBackgroundReschedule: false, feedbackTicket: ticket);
+            _ = FetchRadioAsync(station, RadioWork.Background,
+                new(version, station, station, owner), feedbackTicket: ticket);
         }
     }
 
-    public void UndoRadioExclusion(RadioExcludedTrack item)
-    {
-        lock (_radioGate)
-        {
-            if (_disposed || item == null || item.Owner != RadioOwner ||
-                !_audio.TryUndoRadioExclusion(item, () => item.Owner == RadioOwner)) return;
-            PublishRadio();
-        }
-    }
     public event Action? RadioChanged;
     public event Action? RadioOpening;
 
@@ -486,7 +314,7 @@ public sealed partial class PlaybackController
 
     public void CancelRadioRequestAndReset(bool preserveFeedbackDebt = true) => _ = ReserveRadioIntent(preserveFeedbackDebt);
 
-    public string? RadioTitle => _audio.RadioTitle;
+    public string? RadioTitle => CaptureRadioIntent().CommittedStation?.Title;
     public IReadOnlyList<TrackInfo> QueueForExport() => _audio.QueueForExport();
 
     public void EndRadio()
@@ -495,7 +323,6 @@ public sealed partial class PlaybackController
         {
             CancelRadioRequestAndReset(preserveFeedbackDebt: false);
             _audio.UpdateRadioTail(null, null, null, false);
-            _radioMemory.Synchronize(null, RadioOwner);
         }
     }
 
@@ -509,24 +336,8 @@ public sealed partial class PlaybackController
                     expectedEndStationId: stationId) != RadioTailUpdateResult.Applied) return;
             // Atomic engine clear revoked the old queue start epoch; only then cancel our work.
             CancelRadioRequestAndReset(preserveFeedbackDebt: false);
-            _radioMemory.Synchronize(null, RadioOwner);
         }
     }
-    public Task RestoreRadioMemoryAsync(RadioMemoryItem item)
-    {
-        lock (_radioGate)
-        {
-            var committed = Station;
-            var basis = _draft ?? committed;
-            var owner = RadioOwner;
-            if (_disposed || item == null || (committed != null && item.Source.Kind == RadioSourceKind.Track &&
-                    _audio.IsRadioExcluded(committed.StationId, owner, item.Source.Key)) ||
-                !_radioMemory.CanRestore(item, committed, basis, owner, CanRestoreRadioMemory))
-                return Task.CompletedTask;
-            return EditRadioAsync([item.Source], false, new(_radioIntent, basis, committed, owner));
-        }
-    }
-
     private void CancelRadioRequest(bool preserveDeferred = false)
     {
         lock (_radioGate)
@@ -534,7 +345,11 @@ public sealed partial class PlaybackController
             var pending = _radioRequest;
             _radioRequest = null;
             ResetFeedbackRefillLocked();
-            if (!preserveDeferred) ClearDeferredRefillLocked();
+            if (!preserveDeferred)
+            {
+                ClearDeferredRefillLocked();
+                _previousFilterTail = null;
+            }
             if (pending != null && Work == RadioWork.Starting) _audio.InvalidatePendingRadioStart();
             pending?.Cancel();
         }
@@ -542,124 +357,384 @@ public sealed partial class PlaybackController
 
     private readonly Lock _radioGate = new();
 
-    public Task StartRadioAsync(IReadOnlyList<TrackInfo> tracks, string? name = null,
-        bool fromPlaylist = false, string? playlistId = null, bool add = false, RadioIntent? intent = null)
+    public Task StartRadioAsync(TrackInfo track, RadioIntent? intent = null) =>
+        StartRadioAsync(track, intent, initialFilter: null);
+
+    public Task StartRadioAsync(TrackInfo track, RadioIntent? intent, YtmFilterToken? initialFilter) =>
+        RadioAnchor.IsUsableSeed(track)
+            ? StartAnchoredRadioAsync(RadioAnchor.ForTrack(track), intent, initialFilter)
+            : Task.CompletedTask;
+
+    public Task StartPlaylistRadioAsync(string playlistId, string? youtubePlaylistId, string name,
+        IReadOnlyList<TrackInfo> tracks, RadioIntent? intent = null, YtmFilterToken? initialFilter = null)
     {
-        var unique = tracks.DistinctBy(t => t.Id).ToArray();
-        if (unique.Length == 0) return Task.CompletedTask;
-        RadioSource[] sources = fromPlaylist
-            ? [new("playlist:" + (playlistId ?? name), name ?? unique[0].Title, unique, RadioSourceKind.Playlist)]
-            : unique.Select(RadioSource.Single).ToArray();
-        return add ? EditRadioAsync(sources, false, intent) : FetchRadioAsync(new(sources), RadioWork.Starting, intent);
+        var ticket = intent ?? CaptureRadioIntent();
+        if (ticket.Owner != RadioOwner) return Task.CompletedTask;
+        var plan = PreparePlaylistRadio(playlistId, youtubePlaylistId, name, tracks, ticket.Owner, initialFilter);
+        return plan is null ? Task.CompletedTask : FetchRadioAsync(plan, RadioWork.Starting, ticket);
     }
 
-    public enum ArtistRadioAction { Start, Add, Remove }
-
-    internal static bool IsArtistRadioActionValid(ArtistRadioAction action, RadioSession? basis, string key)
+    internal static RadioSession? PreparePlaylistRadio(string playlistId, string? youtubePlaylistId, string name,
+        IReadOnlyList<TrackInfo> tracks, RadioOwnerContext owner, YtmFilterToken? initialFilter)
     {
-        if (action == ArtistRadioAction.Start) return true;
-        if (basis == null) return false;
-        bool exists = basis.Sources.Any(source => source.Key == key);
-        return action == ArtistRadioAction.Add ? !exists : exists && basis.Sources.Count > 1;
+        var seed = tracks.FirstOrDefault(RadioAnchor.IsUsableSeed);
+        return seed == null ? null : BuildStartingRadio(new(seed, name, "playlist:" + playlistId, playlistId, youtubePlaylistId),
+            InitialFilters(owner, initialFilter));
     }
 
-    public Task ApplyArtistRadioActionAsync(RadioSource source, ArtistRadioAction action, RadioIntent? intent = null)
+    private static YtmFilterToken[] InitialFilters(RadioOwnerContext owner, YtmFilterToken? initialFilter) =>
+        initialFilter is { } token && token.Axis != YtmFilterAxis.Hidden && (!token.RequiresAuth || owner.IsAuthenticated)
+            ? [token] : [];
+
+    private Task StartAnchoredRadioAsync(RadioAnchor anchor, RadioIntent? intent, YtmFilterToken? initialFilter = null)
     {
-        lock (_radioGate)
+        var ticket = intent ?? CaptureRadioIntent();
+        return StartFilteredRadioAsync(anchor, ticket, InitialFilters(ticket.Owner, initialFilter));
+    }
+
+    internal Task StartDiscoveryRadioAsync(TrackInfo track, RadioIntent intent, IReadOnlyList<YtmFilterToken> selected)
+    {
+        if (!RadioAnchor.IsUsableSeed(track) || intent.Owner != RadioOwner) return Task.CompletedTask;
+        List<YtmFilterToken> filters = [];
+        foreach (var filter in selected)
         {
-            var owner = RadioOwner;
-            var basis = EditingStation;
-            var committed = Station;
-            if (_disposed || source.Kind != RadioSourceKind.Artist || source.Tracks.Count == 0 ||
-                RadioSource.Artist(source.Tracks[0])?.Key != source.Key ||
-                (action != ArtistRadioAction.Start && committed?.Owner != owner) ||
-                (intent is { } reserved && (reserved.Owner != owner ||
-                    !MatchesRadioPreparation(reserved, _radioIntent, basis))) ||
-                !IsArtistRadioActionValid(action, basis, source.Key)) return Task.CompletedTask;
-
-            var admission = new RadioIntent(_radioIntent, basis, committed, owner);
-            return action == ArtistRadioAction.Start
-                ? FetchRadioAsync(new([source]), RadioWork.Starting, admission)
-                : EditRadioAsync([source], action == ArtistRadioAction.Remove, admission);
+            if (YtmRadioFilterCatalog.TryGetKnown(filter.Code, out var token) &&
+                (!token.RequiresAuth || intent.Owner.IsAuthenticated))
+                filters = YtmRadioFilterCatalog.ApplyToggle(filters, token);
         }
+        return StartFilteredRadioAsync(RadioAnchor.ForTrack(track), intent, [.. filters]);
     }
 
-    /// <summary>Steer the committed station by an explicit track anchor without restarting playback.</summary>
-    public Task TuneRadioAsync(TrackInfo track, RadioIntent? intent = null)
+    private Task StartFilteredRadioAsync(RadioAnchor anchor, RadioIntent? intent, YtmFilterToken[] filters)
+        => FetchRadioAsync(BuildStartingRadio(anchor, filters), RadioWork.Starting, intent);
+
+    private static RadioSession BuildStartingRadio(RadioAnchor anchor, YtmFilterToken[] filters) => new(anchor)
+    {
+        ActiveFilters = filters,
+        ActivePlaylistId = YtmRadioPlaylistIdBuilder.Build(anchor.SeedVideoId, anchor.BasePlaylistId, filters)
+    };
+
+    private RadioSession? PendingFilterPlanLocked(RadioSession station) =>
+        _pendingFilterEdit is { } edit && ReferenceEquals(edit.Basis, station) ? edit.Plan : null;
+
+    public IReadOnlyList<YtmFilterToken>? CapturePendingRadioFilters(RadioSession station)
     {
         lock (_radioGate)
-        {
-            var owner = RadioOwner;
-            var committed = Station;
-            var basis = _draft ?? committed;
-            if (_disposed || basis == null || committed?.Owner != owner || !RadioSource.IsUsableSeed(track) ||
-                (intent is { } reserved && (reserved.Owner != owner ||
-                    !MatchesRadioPreparation(reserved, _radioIntent, basis)))) return Task.CompletedTask;
+            return ReferenceEquals(Station, station) && station.Owner == RadioOwner
+                ? PendingFilterPlanLocked(station)?.ActiveFilters : null;
+    }
 
-            // Promote the requested track to the first group in this attempt; keep all other
-            // sources and the owner/StationId. Successful commit alone overrides its exclusion.
-            var plan = basis.Edit([RadioSource.Single(track)], remove: false)!;
-            return FetchRadioAsync(plan, RadioWork.Editing, new(_radioIntent, basis, committed, owner));
+    internal static RadioSession BuildRadioFilterEdit(RadioSession committed, RadioSession? pending,
+        YtmFilterToken? toggle, TrackInfo? current, RadioSession? previous = null,
+        YtmFilterToken[]? preset = null)
+    {
+        var basis = pending ?? committed;
+        YtmFilterToken[] filters = preset ?? (toggle is { } token
+            ? [.. YtmRadioFilterCatalog.ApplyToggle(basis.ActiveFilters, token)] : []);
+        var anchor = committed.Anchor;
+        var seed = anchor.SeedVideoId;
+        if (filters.Length != 0 && !string.IsNullOrEmpty(anchor.YoutubePlaylistId))
+        {
+            if (YtmRadioPlaylistIdBuilder.TryParseRdatTokens(basis.ActivePlaylistId, [], out var currentSeed) && currentSeed != null)
+                seed = currentSeed;
+            else if (RadioAnchor.IsUsableSeed(current))
+                seed = current!.GetRawId();
         }
+        var playlistId = YtmRadioPlaylistIdBuilder.Build(seed, anchor.BasePlaylistId, filters);
+        if (playlistId != committed.ActivePlaylistId && previous != null && ReferenceEquals(previous.Anchor, anchor) &&
+            filters.Length != 0 && YtmRadioPlaylistIdBuilder.TryParseRdatTokens(previous.ActivePlaylistId, [], out var previousSeed) &&
+            YtmRadioPlaylistIdBuilder.Build(previousSeed, anchor.BasePlaylistId, filters) == previous.ActivePlaylistId)
+            playlistId = previous.ActivePlaylistId;
+
+        return committed with
+        {
+            ActiveFilters = filters,
+            ActivePlaylistId = playlistId,
+            ContinuationToken = null,
+            PendingFailedReseed = null
+        };
     }
 
-    public Task EditRadioAsync(IEnumerable<RadioSource> items, bool remove, RadioIntent? intent = null)
+    internal Task EditRadioFiltersAsync(RadioIntent intent, YtmFilterToken? toggle, YtmFilterToken[]? preset)
     {
         lock (_radioGate)
         {
             var owner = RadioOwner;
-            var committed = Station;
-            var basis = _draft ?? committed;
-            if (_disposed || basis == null || committed?.Owner != owner ||
-                (intent is { } reserved && (reserved.Owner != owner ||
-                    !MatchesRadioPreparation(reserved, _radioIntent, basis))))
+            if (_disposed || !CanEditRadioFilters || Station is not { } station || station.Owner != owner || intent.Owner != owner ||
+                intent.Version != _radioIntent || !ReferenceEquals(intent.CommittedStation, station) ||
+                !ValidStylePreset(preset, owner) || toggle is { } token && (token.Axis == YtmFilterAxis.Hidden || token.RequiresAuth && !owner.IsAuthenticated))
                 return Task.CompletedTask;
 
-            var plan = basis.Edit(items, remove);
-            if (plan == null || plan.HasSameSources(basis)) return Task.CompletedTask;
-
-            if (_draft != null && committed != null && owner == RadioOwner && plan.HasSameSources(committed))
+            var pending = PendingFilterPlanLocked(station);
+            var previous = _previousFilterTail is { } tail && tail.MatchesStation(station, _audio.ReplaceSequence)
+                ? tail.Station : null;
+            var plan = BuildRadioFilterEdit(station, pending, toggle, CurrentTrack, previous, preset);
+            if (plan.ActivePlaylistId == station.ActivePlaylistId)
             {
-                CancelRadioRequestAndReset();
+                // All on an unfiltered station, or a second click returning to the committed mix.
+                if (pending != null || _retry is { IsFilterEdit: true }) ReserveRadioIntent(preserveFeedbackDebt: true);
                 return Task.CompletedTask;
             }
-
-            return FetchRadioAsync(plan, RadioWork.Editing, new(_radioIntent, basis, committed, owner));
+            return FetchRadioAsync(plan, RadioWork.Editing, new(_radioIntent, station, station, owner), isFilterEdit: true);
         }
     }
 
+    internal RadioTuneTarget? CaptureRadioTuneTarget(RadioIntent intent, TrackInfo? displayed, bool playingOnly = false, bool external = false)
+    {
+        lock (_radioGate)
+        {
+            var scope = Volatile.Read(ref _lastOwnerProjection);
+            return displayed != null && intent.Version == _radioIntent && IsRadioOwnerCurrent(intent.Owner, scope)
+                ? _audio.CaptureTuneTarget(intent, displayed, playingOnly, scope, external) : null;
+        }
+    }
+
+    private bool IsTuneTargetCurrent(RadioTuneTarget target) =>
+        IsRadioOwnerCurrent(target.Intent.Owner, target.OwnerScope) && _audio.IsTuneTargetLive(target);
+
+    internal static RadioTuneState TuneEligibility(RadioSession station, string trackId, RadioOwnerContext owner)
+    {
+        if (PlaybackEngine.IsExplicitTrackSource(station, trackId)) return RadioTuneState.AlreadySeed;
+        foreach (var filter in station.ActiveFilters)
+            if (!YtmRadioFilterCatalog.TryGetKnown(filter.Code, out var known) || known.Axis == YtmFilterAxis.Hidden ||
+                known.RequiresAuth && !owner.IsAuthenticated) return RadioTuneState.StationOnlyStyle;
+        return RadioTuneState.Ready;
+    }
+
+    internal RadioTuneState GetRadioTuneState(RadioTuneTarget? target)
+    {
+        lock (_radioGate)
+            return target?.Intent.CommittedStation is { } station && target.Intent.Version == _radioIntent &&
+                CanReloadRadioWork(Work) && IsTuneTargetCurrent(target)
+                ? TuneEligibility(station, target.TrackId, target.Intent.Owner) : RadioTuneState.Unavailable;
+    }
+
+    internal static RadioSession BuildRadioTunePlan(RadioSession station, TrackInfo track)
+    {
+        // Only configured portable filters are retained, never server chips, cursors or reseed history.
+        var plan = BuildStartingRadio(RadioAnchor.ForTrack(track), [.. station.ActiveFilters]);
+        return plan with { StationId = station.StationId, Owner = station.Owner };
+    }
+
+    internal Task TuneRadioAsync(RadioTuneTarget? target)
+    {
+        lock (_radioGate)
+            return target?.Intent.CommittedStation is { } station && GetRadioTuneState(target) == RadioTuneState.Ready
+                ? FetchRadioAsync(BuildRadioTunePlan(station, target.Occurrence), RadioWork.Editing, target.Intent, tuneTarget: target)
+                : Task.CompletedTask;
+    }
+
+    internal static bool ConfirmsTuneStyles(RadioSession plan, string? resolvedPlaylistId)
+    {
+        if (plan.ActiveFilters.Count == 0) return true;
+        // The general paging path tolerates missing metadata. Do not silently drop a selected
+        // style when moving a station to a different seed without a matching resolved filter set.
+        return resolvedPlaylistId != null && YtmRadioPlaylistIdBuilder.TryParseRdatTokens(resolvedPlaylistId, [], out var seed) &&
+            (seed == null || seed == plan.Anchor.SeedVideoId) &&
+            YtmRadioPlaylistIdBuilder.MatchesResolvedFilters(plan.ActivePlaylistId, resolvedPlaylistId);
+    }
     public Task ReloadRadioAsync(bool more)
     {
         lock (_radioGate)
+            return Station is { } station && CanReloadRadio
+                ? FetchRadioAsync(station, more ? RadioWork.Adding : RadioWork.Refreshing, CaptureRadioIntent())
+                : Task.CompletedTask;
+    }
+    private RadioRetry? FailedStartLocked(RadioOwnerContext owner) =>
+        Station == null && _retry is { Action: RadioWork.Starting } retry && retry.Version == _radioIntent &&
+        retry.Owner == owner && owner == RadioOwner ? retry : null;
+
+    internal IReadOnlyList<YtmFilterToken>? CaptureFailedStartFilters(RadioOwnerContext owner)
+    {
+        lock (_radioGate) return FailedStartLocked(owner)?.Plan.ActiveFilters;
+    }
+
+    private static bool ValidStylePreset(YtmFilterToken[]? preset, RadioOwnerContext owner) =>
+        preset == null || (preset.Length <= YtmRadioFilterCatalog.MaxActiveFilters &&
+            preset.All(t => t.Axis != YtmFilterAxis.Hidden && (!t.RequiresAuth || owner.IsAuthenticated)) &&
+            preset.Select(t => YtmRadioFilterCatalog.GetConflictGroup(t.Axis)).Distinct().Count() == preset.Length);
+
+    /// <summary>Edit a failed, uncommitted start locally. Retry keeps its original track or playlist.</summary>
+    internal bool TryEditFailedStart(RadioIntent intent, YtmFilterToken? toggle, YtmFilterToken[]? preset = null)
+    {
+        lock (_radioGate)
         {
-            if (Station is not { } station || !CanReloadRadio) return Task.CompletedTask;
-            var intent = new RadioIntent(_radioIntent, station, station, RadioOwner);
-            return FetchRadioAsync(station with { Round = NextRadioRoundLocked(station) },
-                more ? RadioWork.Adding : RadioWork.Refreshing, intent);
+            if (intent.Version != _radioIntent || FailedStartLocked(intent.Owner) is not { } retry) return false;
+            if (toggle is { } token && (token.Axis == YtmFilterAxis.Hidden || token.RequiresAuth && !intent.Owner.IsAuthenticated))
+                return false;
+            if (!ValidStylePreset(preset, intent.Owner)) return false;
+            var plan = BuildRadioFilterEdit(retry.Plan, null, toggle, null, preset: preset);
+            _retry = retry with { Plan = plan, Version = ++_radioIntent };
         }
+        PublishRadio();
+        return true;
     }
 
     public Task RetryRadioAsync()
     {
-        RadioRetry retry;
-        RadioIntent intent;
         lock (_radioGate)
+            return _retry is { } retry && IsRadioRetryCurrent(retry)
+                ? FetchRadioAsync(retry.Plan, retry.Action, CaptureRadioIntent(), isFilterEdit: retry.IsFilterEdit,
+                    tuneTarget: retry.TuneTarget) : Task.CompletedTask;
+    }
+    private static bool UsesRadioContinuation(RadioSession station, RadioWork action) =>
+        action is RadioWork.Adding or RadioWork.Background or RadioWork.Refreshing &&
+        !string.IsNullOrEmpty(station.ContinuationToken);
+
+    internal const int MaxAutoReseedsPerStation = RadioSession.MaxAutoReseedsPerStation;
+
+    internal static bool HasNovelRadioCandidate(
+        IReadOnlyList<TrackInfo> pageTracks,
+        IReadOnlyList<TrackInfo> queue,
+        IReadOnlySet<string>? excludedIds,
+        RadioDirectionSnapshot? direction,
+        string anchorSeedId,
+        string anchorDirectionKey)
+    {
+        if (pageTracks.Count == 0)
+            return false;
+
+        var existingIds = new HashSet<string>(queue.Count, StringComparer.Ordinal);
+        for (int i = 0; i < queue.Count; i++)
+            existingIds.Add(queue[i].Id);
+
+        for (int i = 0; i < pageTracks.Count; i++)
         {
-            if (_retry is not { } pending || pending.Owner != RadioOwner) return Task.CompletedTask;
-            retry = Work == RadioWork.Empty
-                ? pending with { Plan = pending.Plan with { Round = pending.Plan.Round + 1 } } : pending;
-            intent = new(retry.Version, EditingStation, Station, pending.Owner);
+            var track = pageTracks[i];
+            if (string.IsNullOrWhiteSpace(track.Title) || track.Id == anchorSeedId)
+                continue;
+            if (existingIds.Contains(track.Id))
+                continue;
+            if (excludedIds != null && excludedIds.Contains(track.Id))
+                continue;
+            if (direction != null && direction.Blocks(anchorDirectionKey, track.Id))
+                continue;
+            return true;
         }
-        return FetchRadioAsync(retry.Plan, retry.Action, intent);
+
+        return false;
+    }
+
+    internal static (RadioSession Plan, string SeedVideoId)? SelectAutoReseedPlan(
+        RadioSession station,
+        IReadOnlyList<TrackInfo> queue,
+        int currentIndex,
+        IReadOnlySet<string>? excludedIds = null,
+        RadioDirectionSnapshot? direction = null,
+        string? retrySeed = null)
+    {
+        if (queue.Count == 0 || (retrySeed == null && station.UsedReseedVideoIds.Count >= MaxAutoReseedsPerStation))
+            return null;
+
+        var used = new HashSet<string>(station.UsedReseedVideoIds, StringComparer.Ordinal)
+        {
+            station.Anchor.SeedVideoId
+        };
+
+        int playedEnd = Math.Clamp(currentIndex, -1, queue.Count - 1);
+
+        // A foreground retry can revisit exactly the failed seed, but only
+        // while it remains eligible in the live queue. Ordinary reseeds never repeat it.
+        if (retrySeed != null && (retrySeed == station.Anchor.SeedVideoId || !used.Contains(retrySeed)))
+            return null;
+
+        // Priority: liked played/active -> liked upcoming -> early played/active -> early upcoming.
+        string? seedVideoId =
+            FindCandidate(0, playedEnd, requireLiked: true)
+            ?? FindCandidate(playedEnd + 1, queue.Count - 1, requireLiked: true)
+            ?? FindCandidate(0, playedEnd, requireLiked: false)
+            ?? FindCandidate(playedEnd + 1, queue.Count - 1, requireLiked: false);
+
+        if (seedVideoId == null)
+            return null;
+
+        IReadOnlyList<string> nextUsed = retrySeed != null ? station.UsedReseedVideoIds :
+            [.. station.UsedReseedVideoIds, seedVideoId];
+        YtmFilterToken[] filters = [.. station.ActiveFilters];
+        string playlistId = YtmRadioPlaylistIdBuilder.Build(seedVideoId, basePlaylistId: null, filters);
+        var plan = station with
+        {
+            ActivePlaylistId = playlistId,
+            ContinuationToken = null,
+            UsedReseedVideoIds = nextUsed
+        };
+        return (plan, seedVideoId);
+
+        string? FindCandidate(int startInclusive, int endInclusive, bool requireLiked)
+        {
+            for (int i = startInclusive; i <= endInclusive; i++)
+            {
+                var track = queue[i];
+                if (!RadioAnchor.IsUsableSeed(track) || track.IsDisliked)
+                    continue;
+                if (requireLiked && !track.IsLiked)
+                    continue;
+                if (excludedIds != null && excludedIds.Contains(track.Id))
+                    continue;
+                if (direction != null && direction.Blocks(station.Anchor.DirectionKey, track.Id))
+                    continue;
+
+                string rawId = track.GetRawId();
+                if (retrySeed != null ? rawId == retrySeed : !used.Contains(rawId))
+                    return rawId;
+            }
+            return null;
+        }
+    }
+
+    internal static Task<YtmRadioPage?> ReadAnchoredRadioPageAsync(IRadioMetadataProvider provider,
+        RadioSession station, RadioWork action, CancellationToken ct)
+    {
+        if (UsesRadioContinuation(station, action))
+            return provider.GetRadioContinuationAsync(station.ContinuationToken!, ct);
+        if (action is RadioWork.Adding or RadioWork.Background)
+            return Task.FromResult<YtmRadioPage?>(null);
+        var seed = station.Anchor.SeedVideoId;
+        var playlistId = station.ActivePlaylistId;
+        if (playlistId.StartsWith(YtmRadioPlaylistIdBuilder.TrackMixPrefix, StringComparison.Ordinal) &&
+            Youtube.Videos.VideoId.IsValid(playlistId.AsSpan(YtmRadioPlaylistIdBuilder.TrackMixPrefix.Length)))
+            seed = playlistId[YtmRadioPlaylistIdBuilder.TrackMixPrefix.Length..];
+        else if (YtmRadioPlaylistIdBuilder.TryParseRdatTokens(playlistId, [], out var filteredSeed) && filteredSeed != null)
+            seed = filteredSeed;
+        return provider.GetRadioPageAsync(new(seed, station.ActivePlaylistId), ct);
+    }
+
+    internal static async Task<YtmRadioPage?> ReadAutoReseedPageAsync(IRadioMetadataProvider provider,
+        string seedVideoId, RadioSession plan, CancellationToken ct)
+    {
+        try
+        {
+            return await provider.GetRadioPageAsync(new(seedVideoId, plan.ActivePlaylistId), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            // Preserve earlier validated transport/attempts through a later ordinary provider failure.
+            Log.Warn($"[Radio] Auto-reseed unavailable: {ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    internal static RadioWork RadioNoSuggestionsResult(bool reserveAppended, bool unavailable = false) =>
+        reserveAppended ? RadioWork.Idle : unavailable ? RadioWork.Failed : RadioWork.Empty;
+
+    internal static RadioIssue ValidateRadioPage(RadioSession plan, YtmRadioPage? page, bool continuation,
+        bool tuning, out RadioSession? updated)
+    {
+        updated = null;
+        if (page == null) return RadioIssue.Unavailable;
+        if (page.IsFallbackQueue) return RadioIssue.Fallback;
+        if (tuning && !ConfirmsTuneStyles(plan, page.ResolvedPlaylistId)) return RadioIssue.StyleMismatch;
+        updated = plan.WithRadioPage(page, continuation);
+        return updated == null ? RadioIssue.StyleMismatch : RadioIssue.None;
     }
 
     private async Task FetchRadioAsync(RadioSession plan, RadioWork action, RadioIntent? intent = null,
-        bool allowBackgroundReschedule = true, long? feedbackTicket = null)
+        long? feedbackTicket = null, bool isFilterEdit = false, RadioTuneTarget? tuneTarget = null)
     {
         bool starting = action == RadioWork.Starting;
         bool background = action == RadioWork.Background;
         bool append = background || action == RadioWork.Adding;
-        long fetchStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (action == RadioWork.Editing && !isFilterEdit && tuneTarget == null) return;
         using var request = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         RadioOwnerContext owner;
         long sequence;
@@ -667,6 +742,7 @@ public sealed partial class PlaybackController
         TrackInfo? current;
         RadioSession? previous;
         long version;
+        TrackRegistry.OwnerScope? initialOwnerProjection;
         lock (_radioGate)
         {
             owner = RadioOwner;
@@ -684,7 +760,8 @@ public sealed partial class PlaybackController
             current = CurrentTrack;
             previous = Station;
             if (owner != RadioOwner || (!starting && (!MatchesCommittedRadioPlan(intent, previous) || previous?.Owner != owner)) ||
-                (action == RadioWork.Editing && intent is { } edit && !MatchesRadioPreparation(edit, _radioIntent, EditingStation)))
+                (tuneTarget != null && !IsTuneTargetCurrent(tuneTarget)) ||
+                (action == RadioWork.Editing && intent is { } edit && !MatchesRadioPreparation(edit, _radioIntent, Station)))
                 return;
 
             if (starting)
@@ -707,259 +784,307 @@ public sealed partial class PlaybackController
             // but only a subsequent negative action can earn the right to supersede its retry.
             _deferredRefillWasExplicit = KeepFeedbackPrivilegeForRequest(action, _deferredRefillWasExplicit);
 
-            // Record attempts even when the page is empty: repeating Refresh/More otherwise asks
-            // the same representative indefinitely. New source edits reset only on commit.
-            if (!starting && action != RadioWork.Editing && previous != null)
-            {
-                if (ReferenceEquals(_nextRadioRoundFromZero, previous)) _nextRadioRoundFromZero = null;
-                _attemptStationId = previous.StationId;
-                _attemptRound = plan.Round;
-            }
-
             version = background ? _radioIntent : ++_radioIntent;
             _radioRequest = request;
             prior?.Cancel();
             _retry = null;
-            _draft = action == RadioWork.Editing ? plan : null;
+            _pendingFilterEdit = isFilterEdit && previous != null ? (previous, plan) : null;
             _pendingRadioTitle = background ? null : plan.Title;
+            _pendingRadioSeedTrack = starting ? plan.Anchor.SeedTrack : null;
             Work = action;
+            initialOwnerProjection = Volatile.Read(ref _lastOwnerProjection);
         }
         var result = RadioWork.Idle;
-        bool rescheduleBackground = false;
+        RadioSession? cursorAdvanced = null;
         bool feedbackApplied = false;
+        bool reserveAppended = false;
+        RadioIssue issue = RadioIssue.None;
+        var admission = new RadioAdmission();
+        int received = 0, candidates = 0, seedRows = 0, blocked = 0, reseeds = 0;
+        bool fallback = false, cursor = false;
+        string validation = "not-checked";
+        bool usedContinuation = UsesRadioContinuation(plan, action);
+        string? retryReseed = action == RadioWork.Adding ? plan.PendingFailedReseed : null;
         try
         {
-            if (starting) RadioOpening?.Invoke();
+            if (starting || tuneTarget?.IsExternal == true) RadioOpening?.Invoke();
             PublishRadio();
-            if (action == RadioWork.Editing) await Task.Delay(400, request.Token);
-            if (_youtube == null) { result = RadioWork.Failed; return; }
-            // Only enrich artists whose group is scheduled for this round. The chosen track remains a
-            // valid representative if a bounded music search yields no additional exact-channel matches.
-            var sources = plan.Sources.ToArray();
-            var explicitExcluded = starting ? new HashSet<string>(StringComparer.Ordinal)
-                : _audio.RadioExclusions(owner).Select(item => item.TrackId).ToHashSet(StringComparer.Ordinal);
-            foreach (int index in plan.SeedGroups(explicitExcluded).Select(seed => seed.SourceIndex).Distinct())
-            {
-                var source = sources[index];
-                if (source.Kind != RadioSourceKind.Artist || source.ArtistSeedsResolved) continue;
-                request.Token.ThrowIfCancellationRequested();
-                try
-                {
-                    var candidates = await _youtube.GetClient().Search.GetMusicSongPageAsync(source.Title, request.Token);
-                    sources[index] = source.ResolveArtistSeeds(candidates);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException && !request.IsCancellationRequested)
-                {
-                    // A failed search is not an artist identity match. Use the already verified representative.
-                    Log.Warn($"[Radio] Artist sample unavailable: {ex.GetType().Name}");
-                }
-            }
-            plan = plan with { Sources = sources };
-            request.Token.ThrowIfCancellationRequested();
-            var selected = plan.Sources.Select(group => group.Tracks[0]).DistinctBy(track => track.Id).ToArray();
-            var excluded = new HashSet<string>(selected.Select(t => t.Id), StringComparer.Ordinal);
-            if (!starting) excluded.UnionWith(explicitExcluded);
-            if (append) excluded.UnionWith(Queue.Select(t => t.Id));
-            var pages = new Dictionary<string, List<TrackInfo>>(StringComparer.Ordinal);
-            // A maximum of three representatives, scheduled by source; never let the currently playing
-            // track displace an explicit source. A shared representative is fetched once.
-            var seeds = plan.SeedGroups(explicitExcluded).ToArray();
-            // The final authoritative admission owns the page limit and validates provenance.
-            // Fallback pages remain request-local and never add a visible station source.
-            var fallbackPages = new List<(TrackInfo Seed, List<TrackInfo> Page)>(RadioFallbackSeedsPerRequest);
-            var fetchedRound = new RadioFetchedRound(seeds, pages, excluded, fallbackPages);
-            bool mixFailed = false;
-            foreach (var seed in seeds.Select(item => item.Track).DistinctBy(track => track.Id))
-            {
-                request.Token.ThrowIfCancellationRequested();
+            PlaybackEngine.RadioFilterTail? cached;
+            lock (_radioGate)
+                cached = isFilterEdit && _previousFilterTail is { } tail && tail.Matches(plan, sequence) ? tail : null;
+            if (action == RadioWork.Editing && cached == null) await request.Token.DelayNoThrowAsync(400).ConfigureAwait(false);
+            if (!await LoadDirectionMemoryAsync(owner, request.Token).ConfigureAwait(false)) { result = RadioWork.Interrupted; return; }
+            var provider = _radioProvider;
+            var anchor = plan.Anchor;
+            bool IsCurrentOwner() => IsRadioOwnerCurrent(owner, initialOwnerProjection);
+            bool IsCurrentRequest() => !_disposed && _radioRequest == request && !request.IsCancellationRequested &&
+                version == _radioIntent && IsCurrentOwner() && sequence == _audio.ReplaceSequence && ReferenceEquals(Station, previous);
 
-                if (!starting && !PlaybackEngine.IsExplicitTrackSource(plan, seed.Id) &&
-                    _audio.IsRadioExcluded(plan.StationId, owner, seed.Id)) continue;
-                if (background && previous != null)
-                {
-                    lock (_radioGate)
-                    {
-                        if (_disposed || _radioRequest != request || version != _radioIntent || owner != RadioOwner ||
-                            !ReferenceEquals(Station, previous) || sequence != _audio.ReplaceSequence) return;
-                        SynchronizeFallbackLocked(previous);
-                        int gap = BackgroundGapLocked(previous, sequence, owner, feedbackTicket);
-                        int eligible = _audio.CountNovelRadioCandidates(previous, sequence, owner,
-                            _audio.PreviewRadioRound(fetchedRound, plan, previous, sequence, owner));
-                        if (eligible >= gap) break;
-                        long? last = _recentBackgroundPrimary.TryGetValue(seed.Id, out long timestamp) ? timestamp : null;
-                        if (!ShouldFetchBackgroundPrimary(gap, eligible, Environment.TickCount64, last)) continue;
-                    }
-                }
-                try
-                {
-                    var page = await _youtube.GetClient().Playlists.GetRadioPageAsync(seed.GetRawId(), request.Token);
-                    if (page.Count > 0)
-                    {
-                        plan.VaryDiscoveryPage(page, seed.Id, action);
-                        pages.Add(seed.Id, page);
-                    }
-                    if (background && previous != null)
-                    {
-                        lock (_radioGate)
-                            if (_radioRequest == request && version == _radioIntent && owner == RadioOwner &&
-                                ReferenceEquals(Station, previous) && sequence == _audio.ReplaceSequence)
-                            {
-                                SynchronizeFallbackLocked(previous);
-                                RecordBackgroundPrimaryLocked(seed.Id, Environment.TickCount64);
-                            }
-                    }
-                }
-                catch (Youtube.Exceptions.PlaylistUnavailableException)
-                {
-                    // One unavailable mix does not invalidate the other selected seeds.
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException && !request.IsCancellationRequested)
-                {
-                    mixFailed = true;
-                    Log.Warn($"[Radio] Source page unavailable: {ex.GetType().Name}");
-                }
-            }
-            if (action == RadioWork.Refreshing && previous != null && pages.Count > 0)
+            TrackInfo[] EligibleTracks(IReadOnlyList<TrackInfo> tracks, RadioDirectionSnapshot? direction)
             {
-                var ranks = _audio.CaptureRadioDiscoveryRanks(previous, sequence, owner, pages.Values);
-                foreach (string key in pages.Keys.ToArray())
-                    pages[key] = pages[key].OrderBy(track => ranks.GetValueOrDefault(track.Id)).ToList();
-            }
-            if ((append || action == RadioWork.Refreshing) && previous != null)
-            {
-                for (int attempt = 0; attempt < RadioFallbackSeedsPerRequest; attempt++)
+                received = tracks.Count;
+                seedRows = blocked = 0;
+                var eligible = tracks.Where(track =>
                 {
-                    TrackInfo? seed;
-                    TimeSpan budget;
-                    lock (_radioGate)
-                    {
-                        if (_disposed || _radioRequest != request || version != _radioIntent ||
-                            owner != RadioOwner || !ReferenceEquals(Station, previous)) return;
-                        if (sequence != _audio.ReplaceSequence)
-                        {
-                            if (!background) result = RadioWork.Interrupted;
-                            return;
-                        }
-                        if (request.IsCancellationRequested)
-                        {
-                            result = RadioWork.Failed;
-                            return;
-                        }
-                        int target = BackgroundGapLocked(previous, sequence, owner, feedbackTicket);
-                        if (action == RadioWork.Refreshing) target = 1;
-                        int count = _audio.CountNovelRadioCandidates(previous, sequence, owner,
-                            _audio.PreviewRadioRound(fetchedRound, plan, previous, sequence, owner));
-                        if (count >= target) break;
-                        // Fallback is optional. Leave time to commit a partial primary response.
-                        budget = TimeSpan.FromSeconds(14) - System.Diagnostics.Stopwatch.GetElapsedTime(fetchStarted);
-                        if (budget < TimeSpan.FromSeconds(1)) break;
-                        seed = TakeFallbackSeedLocked(previous, owner, sequence);
-                        if (seed == null) break;
-                    }
-                    using var fallbackRequest = CancellationTokenSource.CreateLinkedTokenSource(request.Token);
-                    fallbackRequest.CancelAfter(budget < TimeSpan.FromSeconds(3) ? budget : TimeSpan.FromSeconds(3));
-                    try
-                    {
-                        var page = await _youtube.GetClient().Playlists.GetRadioPageAsync(seed.GetRawId(), fallbackRequest.Token);
-                        if (page.Count > 0)
-                        {
-                            plan.VaryDiscoveryPage(page, seed.Id, action);
-                            fallbackPages.Add((seed, page));
-                        }
-                    }
-                    catch (OperationCanceledException) when (!request.IsCancellationRequested) { }
-                    catch (Youtube.Exceptions.PlaylistUnavailableException) { }
-                    catch (Exception ex) when (ex is not OperationCanceledException && !request.IsCancellationRequested)
-                    {
-                        mixFailed = true;
-                        Log.Warn($"[Radio] Fallback page unavailable: {ex.GetType().Name}");
-                    }
-                }
+                    if (track.Id == anchor.SeedTrack.Id) { seedRows++; return false; }
+                    if (direction?.Blocks(anchor.DirectionKey, track.Id) == true) { blocked++; return false; }
+                    return true;
+                }).ToArray();
+                candidates = eligible.Length;
+                return eligible;
             }
 
-            Task<bool>? queueCommit = null;
             lock (_radioGate)
             {
-                if (_disposed || _radioRequest != request || version != _radioIntent ||
-                    owner != RadioOwner || !ReferenceEquals(Station, previous) ||
-                    (!starting && previous?.Owner != owner)) return;
-
-                var liveCurrent = CurrentTrack;
-                if (sequence != _audio.ReplaceSequence || (starting && current?.Id != liveCurrent?.Id))
+                if (!IsCurrentRequest() || (tuneTarget != null && !IsTuneTargetCurrent(tuneTarget)))
                 {
-                    if (!background) result = RadioWork.Interrupted;
+                    result = RadioWork.Interrupted;
                     return;
                 }
-                request.Token.ThrowIfCancellationRequested();
-                // A new station has no inherited source exclusions. For a live station, mix under
-                // the engine queue lock after validating the exact station/queue/current identity.
-                var suggestions = starting ? fetchedRound.Mix(plan, explicitExcluded) : [];
-                if (starting && suggestions.Count == 0) { result = mixFailed ? RadioWork.Failed : RadioWork.Empty; return; }
-                var start = selected[0];
-                if (!starting || (liveCurrent?.Id == start.Id && (IsPlaying || IsPaused) && selected.Length == 1))
+                if (cached != null && previous != null)
                 {
-                    // A normal Next does not replace the station. Rebase the fetched suggestions on the
-                    // live track, then validate identity and queue generation together under the queue lock.
-                    var updated = _audio.UpdateRadioTail(suggestions, liveCurrent, plan, append, reset: starting,
-                        expectedSequence: sequence, expectedStation: previous, owner: owner, isOwnerCurrent: () => owner == RadioOwner,
-                        refillTarget: feedbackTicket == _feedbackRefillTicket ? _feedbackRefillTarget : null,
-                        requireNovel: action == RadioWork.Refreshing, fetchedRound: starting ? null : fetchedRound);
-                    if (updated != RadioTailUpdateResult.Applied)
+                    var direction = DirectionSnapshotLocked(owner);
+                    var outgoing = _audio.CaptureRadioFilterTail(previous, sequence);
+                    var restored = cached.RestoreSession(plan, previous);
+                    var update = _audio.UpdateRadioTail(EligibleTracks(cached.Candidates, direction), CurrentTrack, restored,
+                        append: false, expectedSequence: sequence, expectedStation: previous, owner: owner,
+                        isOwnerCurrent: () => IsCurrentOwner() && !request.IsCancellationRequested,
+                        direction: direction, strictReplace: true, replacementLimit: cached.RestoreLimit, admission: admission);
+                    if (update == RadioTailUpdateResult.Applied)
                     {
-                        result = updated == RadioTailUpdateResult.Empty
-                            ? mixFailed ? RadioWork.Failed : RadioWork.Empty : RadioWork.Interrupted;
-                        rescheduleBackground = background && allowBackgroundReschedule && updated == RadioTailUpdateResult.Stale &&
-                            sequence == _audio.ReplaceSequence && liveCurrent?.Id != CurrentTrack?.Id;
+                        _previousFilterTail = outgoing;
                         return;
                     }
-                    feedbackApplied = feedbackTicket != null;
-                    var committed = Station;
-                    var actualOwner = RadioOwner;
-                    if (ReferenceEquals(committed, plan) && actualOwner == owner)
-                    {
-                        _attemptStationId = plan.StationId;
-                        _attemptRound = plan.Round;
-                    }
-                    _radioMemory.Synchronize(committed, actualOwner);
-                    if (action == RadioWork.Editing && previous != null && ReferenceEquals(committed, plan) &&
-                        owner == actualOwner)
-                        _radioMemory.CommitEdit(previous, plan, owner);
-                    if (starting) CancelPendingLiveSync();
-                    return;
+                    if (update == RadioTailUpdateResult.Stale) { result = RadioWork.Interrupted; return; }
                 }
-
-                CancelPendingLiveSync();
-                queueCommit = _audio.StartRadioQueueAsync(selected.Concat(suggestions).ToList(), start, selected.Length, plan,
-                    sequence, previous, liveCurrent?.Id, request.Token, () => owner == RadioOwner, pauseEpoch);
             }
 
-            // Do not hide startup until the actor actually publishes the new queue.
-            if (queueCommit != null)
+            int? target = null;
+            if (append && previous != null)
             {
-                if (!await queueCommit.ConfigureAwait(false))
-                    result = RadioWork.Interrupted;
-                else
+                lock (_radioGate)
+                {
+                    if (!IsCurrentRequest()) { result = RadioWork.Interrupted; return; }
+                    target = (feedbackTicket == _feedbackRefillTicket ? _feedbackRefillTarget :
+                        (background ? PlaybackEngine.RadioPageSize : _audio.CountFutureRadioSuggestions(previous, sequence, owner) + PlaybackEngine.RadioPageSize));
+                    reserveAppended = _audio.TryFillRadioFromReserve(previous, sequence, owner, target.Value, IsCurrentOwner);
+                    feedbackApplied = feedbackTicket != null && reserveAppended;
+                    if (_audio.CountFutureRadioSuggestions(previous, sequence, owner) >= target) return;
+                }
+            }
+
+
+            YtmRadioPage? page = null;
+            RadioSession pagePlan = plan;
+            RadioSession transportProgress = plan;
+            if (append)
+            {
+                // Revalidate the retry's exact seed against current queue, feedback and owner.
+                // If that row became stale, fall back to the ordinary continuation/reseed policy.
+                if (retryReseed != null)
                 {
                     lock (_radioGate)
                     {
-                        if (ReferenceEquals(Station, plan) && RadioOwner == owner)
-                        {
-                            _attemptStationId = plan.StationId;
-                            _attemptRound = plan.Round;
-                        }
-                        _radioMemory.Synchronize(Station, RadioOwner);
+                        if (!IsCurrentRequest()) { result = RadioWork.Interrupted; return; }
+                        var (queue, index, excluded) = _audio.CaptureRadioReseedContext(plan, owner);
+                        if (SelectAutoReseedPlan(plan, queue, index, excluded, DirectionSnapshotLocked(owner), retryReseed) == null)
+                            retryReseed = null;
                     }
                 }
+                bool needReseed = retryReseed != null || string.IsNullOrEmpty(plan.ContinuationToken);
+                bool fetchedAnyPage = false;
+
+                if (!needReseed)
+                {
+                    fetchedAnyPage = true;
+                    page = await ReadAnchoredRadioPageAsync(provider, plan, action, request.Token).ConfigureAwait(false);
+                    lock (_radioGate)
+                    {
+                        if (!IsCurrentRequest()) { result = RadioWork.Interrupted; return; }
+                        if (page != null)
+                        {
+                            if (plan.WithRadioPage(page, true) is { } validatedContinuation)
+                            {
+                                transportProgress = validatedContinuation;
+                                var (queue, _, excluded) = _audio.CaptureRadioReseedContext(plan, owner);
+                                var direction = DirectionSnapshotLocked(owner);
+                                needReseed = !HasNovelRadioCandidate(
+                                    page.Tracks, queue, excluded, direction, anchor.SeedTrack.Id, anchor.DirectionKey);
+                            }
+                            else
+                            {
+                                needReseed = true;
+                            }
+                        }
+                    }
+                }
+
+                if (needReseed)
+                {
+                    const int maxReseedAttemptsPerRefill = 3;
+                    for (int reseedAttempt = 0; reseedAttempt < maxReseedAttemptsPerRefill; reseedAttempt++)
+                    {
+                        if (request.IsCancellationRequested) { result = RadioWork.Interrupted; return; }
+                        (RadioSession Plan, string SeedVideoId)? reseed;
+                        lock (_radioGate)
+                        {
+                            if (!IsCurrentRequest()) { result = RadioWork.Interrupted; return; }
+                            var (queue, currentIndex, excluded) = _audio.CaptureRadioReseedContext(pagePlan, owner);
+                            var direction = DirectionSnapshotLocked(owner);
+                            reseed = retryReseed == null ? null :
+                                SelectAutoReseedPlan(pagePlan, queue, currentIndex, excluded, direction, retryReseed);
+                            retryReseed = null;
+                            reseed ??= SelectAutoReseedPlan(pagePlan, queue, currentIndex, excluded, direction);
+                        }
+
+                        if (reseed is not { } chosen)
+                            break;
+
+                        // A refill may try another seed, but only the listener may clear the selected styles.
+                        reseeds++;
+                        var candidatePlan = chosen.Plan;
+                        usedContinuation = false;
+                        fetchedAnyPage = true;
+                        var candidatePage = await ReadAutoReseedPageAsync(provider, chosen.SeedVideoId, candidatePlan, request.Token)
+                            .ConfigureAwait(false);
+
+                        pagePlan = candidatePlan;
+                        page = candidatePage;
+                        bool hasNovel;
+                        lock (_radioGate)
+                        {
+                            if (!IsCurrentRequest()) { result = RadioWork.Interrupted; return; }
+                            var validated = candidatePage == null ? null : candidatePlan.WithRadioPage(candidatePage, false);
+                            transportProgress = transportProgress.ObserveReseedAttempt(candidatePlan, validated, chosen.SeedVideoId);
+                            if (validated != null && candidatePage != null)
+                            {
+                                var (queue, _, excluded) = _audio.CaptureRadioReseedContext(candidatePlan, owner);
+                                var direction = DirectionSnapshotLocked(owner);
+                                hasNovel = HasNovelRadioCandidate(
+                                    candidatePage.Tracks, queue, excluded, direction, anchor.SeedTrack.Id, anchor.DirectionKey);
+                            }
+                            else
+                            {
+                                hasNovel = false;
+                            }
+                        }
+
+                        if (hasNovel || candidatePage == null)
+                            break;
+                    }
+                }
+
+                if (!fetchedAnyPage)
+                {
+                    issue = RadioIssue.Exhausted;
+                    result = RadioNoSuggestionsResult(reserveAppended);
+                    return;
+                }
+            }
+            else
+            {
+                page = await ReadAnchoredRadioPageAsync(provider, plan, action, request.Token).ConfigureAwait(false);
+            }
+            Task<bool>? anchoredCommit = null;
+            lock (_radioGate)
+            {
+                if (!IsCurrentRequest()) { result = RadioWork.Interrupted; return; }
+                received = page?.Tracks.Count ?? 0;
+                candidates = blocked = seedRows = 0;
+                fallback = page?.IsFallbackQueue == true;
+                cursor = !string.IsNullOrEmpty(page?.ContinuationToken);
+                issue = ValidateRadioPage(pagePlan, page, usedContinuation, tuneTarget != null, out var updatedPlan);
+                validation = issue == RadioIssue.StyleMismatch ? "mismatch" :
+                    updatedPlan == null || usedContinuation ? "not-checked" : "accepted";
+                if (page == null || updatedPlan == null)
+                {
+                    // Even when the last reseed failed, earlier validated cursor progress and
+                    // bounded attempted IDs must survive. Never install an unvalidated transport.
+                    if (append && previous != null)
+                    {
+                        var update = _audio.UpdateRadioTail([], CurrentTrack, transportProgress, append: true,
+                            expectedSequence: sequence, expectedStation: previous, owner: owner,
+                            isOwnerCurrent: () => IsCurrentOwner() && !request.IsCancellationRequested,
+                            advanceContinuation: true);
+                        if (update == RadioTailUpdateResult.CursorAdvanced) cursorAdvanced = Station;
+                    }
+                    result = RadioNoSuggestionsResult(reserveAppended, unavailable: true);
+                    return;
+                }
+                if (append)
+                    updatedPlan = updatedPlan with { PendingFailedReseed = transportProgress.PendingFailedReseed };
+                var liveCurrent = CurrentTrack;
+                if ((starting && current?.Id != liveCurrent?.Id) || (tuneTarget != null && !IsTuneTargetCurrent(tuneTarget)))
+                {
+                    result = RadioWork.Interrupted;
+                    return;
+                }
+                var direction = DirectionSnapshotLocked(owner);
+                var suggestions = EligibleTracks(page.Tracks, direction);
+                if (suggestions.Length == 0)
+                {
+                    issue = blocked > 0 ? RadioIssue.Filtered : RadioIssue.EmptyPage;
+                    if (starting) { result = RadioWork.Empty; return; }
+                }
+
+                if (starting && (liveCurrent?.Id != anchor.SeedTrack.Id || !(IsPlaying || IsPaused)))
+                {
+                    CancelPendingLiveSync();
+                    anchoredCommit = _audio.StartRadioQueueAsync([anchor.SeedTrack, .. suggestions], anchor.SeedTrack, 1,
+                        updatedPlan, sequence, previous, liveCurrent?.Id, request.Token,
+                        () => IsCurrentOwner() && ReferenceEquals(direction, Volatile.Read(ref _directionSnapshot)),
+                        pauseEpoch, direction: direction, metrics: admission);
+                }
+                else
+                {
+                    bool strict = action == RadioWork.Refreshing || (action == RadioWork.Editing &&
+                        (previous?.ActivePlaylistId != plan.ActivePlaylistId || previous?.Anchor.DirectionKey != anchor.DirectionKey));
+                    var outgoing = isFilterEdit && previous != null ? _audio.CaptureRadioFilterTail(previous, sequence) : null;
+                    var update = _audio.UpdateRadioTail(suggestions, liveCurrent, updatedPlan, append, reset: starting,
+                        expectedSequence: sequence, expectedStation: previous, owner: owner,
+                        isOwnerCurrent: () => IsCurrentOwner() && !request.IsCancellationRequested,
+                        refillTarget: target, direction: direction, strictReplace: strict,
+                        requireNovel: action == RadioWork.Refreshing,
+                        advanceContinuation: action != RadioWork.Editing && !starting,
+                        replaceQueue: starting, tuneTarget: tuneTarget, admission: admission);
+                    if (update is RadioTailUpdateResult.Empty or RadioTailUpdateResult.CursorAdvanced &&
+                        suggestions.Length != 0)
+                        issue = RadioIssue.NoEligible;
+                    if (update == RadioTailUpdateResult.Applied)
+                    {
+                        feedbackApplied |= feedbackTicket != null;
+                        if (starting || action == RadioWork.Editing) _previousFilterTail = outgoing;
+                        if (starting) CancelPendingLiveSync();
+                    }
+                    else if (update == RadioTailUpdateResult.CursorAdvanced)
+                    {
+                        cursorAdvanced = Station;
+                        result = RadioNoSuggestionsResult(reserveAppended);
+                    }
+                    else
+                        result = update == RadioTailUpdateResult.Empty ? RadioNoSuggestionsResult(reserveAppended) : RadioWork.Interrupted;
+                }
+            }
+            if (anchoredCommit != null && !await anchoredCommit.ConfigureAwait(false))
+            {
+                if (admission.AllDuplicates && !request.IsCancellationRequested)
+                {
+                    issue = RadioIssue.NoEligible;
+                    result = RadioWork.Empty;
+                }
+                else result = RadioWork.Interrupted;
             }
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested)
         {
-            result = RadioWork.Failed;
+            issue = RadioIssue.Timeout;
+            result = RadioNoSuggestionsResult(reserveAppended, unavailable: true);
         }
         catch (Exception ex)
         {
+            issue = RadioIssue.Unavailable;
             Log.Warn($"[Radio] Mix unavailable: {ex.GetType().Name}");
-            result = RadioWork.Failed;
+            result = RadioNoSuggestionsResult(reserveAppended, unavailable: true);
         }
         finally
         {
@@ -986,12 +1111,35 @@ public sealed partial class PlaybackController
                         }
                         ResetFeedbackRefillLocked();
                     }
-                    bool retryable = !background && version == _radioIntent && owner == RadioOwner &&
-                        ReferenceEquals(Station, previous) && (result is RadioWork.Failed or RadioWork.Empty or RadioWork.Interrupted);
-                    _draft = retryable && action == RadioWork.Editing ? plan : null;
+                    // Explicit cancellation and supersession detach the request before cancellation.
+                    // A still-owned request whose deadline expired may also return without throwing.
+                    if (request.IsCancellationRequested && result == RadioWork.Interrupted)
+                    {
+                        issue = RadioIssue.Timeout;
+                        result = RadioNoSuggestionsResult(reserveAppended, unavailable: true);
+                    }
+                    bool showFailure = !background && version == _radioIntent && owner == RadioOwner &&
+                        (tuneTarget == null || IsTuneTargetCurrent(tuneTarget)) &&
+                        ReferenceEquals(Station, cursorAdvanced ?? previous) && (result is RadioWork.Failed or RadioWork.Empty or RadioWork.Interrupted);
+                    // Retry only from validated progress. A bounded refill can still have unused seeds.
+                    var retryPlan = cursorAdvanced ?? plan;
+                    bool retryable = showFailure;
+                    if (retryable && action == RadioWork.Adding && string.IsNullOrEmpty(retryPlan.ContinuationToken))
+                    {
+                        var (queue, index, excluded) = _audio.CaptureRadioReseedContext(retryPlan, owner);
+                        var direction = DirectionSnapshotLocked(owner);
+                        retryable = (retryPlan.PendingFailedReseed is { } failedSeed &&
+                                SelectAutoReseedPlan(retryPlan, queue, index, excluded, direction, failedSeed) != null) ||
+                            SelectAutoReseedPlan(retryPlan, queue, index, excluded, direction) != null;
+                        if (!retryable && result == RadioWork.Empty) issue = RadioIssue.Exhausted;
+                    }
+                    _retry = retryable ? new(retryPlan, action, version, owner, isFilterEdit, tuneTarget) : null;
+                    _radioIssue = showFailure ? issue : RadioIssue.None;
+                    Log.Info($"[Radio] action={action} tune={tuneTarget != null} filters={plan.ActiveFilters.Count} validation={validation} fallback={fallback} cursor={cursor} continuation={usedContinuation} reseeds={reseeds} parsed={received} seedRows={seedRows} directionBlocked={blocked} candidates={candidates} admitted={admission.Count} advanced={cursorAdvanced != null} reserve={reserveAppended} result={result} reason={issue} visible={showFailure} retry={retryable}");
                     _pendingRadioTitle = null;
-                    Work = retryable ? result : RadioWork.Idle;
-                    _retry = retryable ? new(plan, action, version, owner) : null;
+                    _pendingRadioSeedTrack = null;
+                    _pendingFilterEdit = null;
+                    Work = showFailure ? result : RadioWork.Idle;
                     // One bounded follow-up round after an actual partial append, never
                     // retry after zero progress, failure, cancellation, or station replacement.
                     if (continuationTarget > 0 && Station is { } nextStation)
@@ -999,10 +1147,11 @@ public sealed partial class PlaybackController
                     ResumeDeferredRefillLocked();
                     PublishRadio();
                 }
+                else
+                {
+                    Log.Info($"[Radio] action={action} result=Cancelled visible=false retry=false");
+                }
             }
-
-            if (rescheduleBackground && previous != null)
-                ResumeStaleBackground(previous, version, sequence, owner);
         }
     }
 
@@ -1012,19 +1161,5 @@ public sealed partial class PlaybackController
     internal static bool ShouldMaintainRadioAfterQueueEdit(bool changed, bool playing, bool paused,
         int queueCount, int currentIndex) =>
         changed && (playing || paused) && IsNearRadioEnd(queueCount, currentIndex);
-
-    private void ResumeStaleBackground(RadioSession previous, long version, long sequence, RadioOwnerContext owner)
-    {
-        lock (_radioGate)
-        {
-            if (_disposed || _radioRequest != null || _retry != null || Work != RadioWork.Idle ||
-                version != _radioIntent || sequence != _audio.ReplaceSequence ||
-                owner != RadioOwner || !ReferenceEquals(Station, previous) || !IsPlaying ||
-                !IsNearRadioEnd(QueueCount, CurrentQueueIndex)) return;
-
-            _ = FetchRadioAsync(previous with { Round = NextRadioRoundLocked(previous) }, RadioWork.Background,
-                new(version, previous, previous, owner), allowBackgroundReschedule: false);
-        }
-    }
 
 }

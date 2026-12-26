@@ -86,13 +86,14 @@ public sealed partial class TrackItemViewModel : ViewModelBase
     private ICommand? _saveToDownloadsCommand;
     private ICommand? _removeFromPlaylistCommand;
     private ICommand? _removeFromQueueCommand;
-    private RadioSource? _menuVerifiedArtist;
-    private IReadOnlyList<TrackInfo>? _menuRadioTargets;
     private TrackInfo? _menuRadioTarget;
     private PlaybackController.RadioIntent? _menuRadioIntent;
-    private RadioExclusionTicket? _menuRadioExclusion;
-    private RadioExclusionTicket? _rowRadioExclusion;
+    private RadioTuneTarget? _menuRadioTune;
+    private RadioTuneState _menuTuneState;
+    private RadioNegativeTicket? _menuRadioExclusion;
+    private RadioNegativeTicket? _rowRadioExclusion;
     private bool _canExcludeRadioRow;
+    private bool _showFamiliarRadioStyle;
     private string _radioRowHintKey = "Radio_ExcludeTrackUnavailable";
     private string _radioMenuHintKey = "Radio_ExcludeTrackUnavailable";
     internal bool RadioRowFeedbackCaptured { get; private set; }
@@ -127,6 +128,29 @@ public sealed partial class TrackItemViewModel : ViewModelBase
     [ObservableProperty] public partial string CopyMenuHeader { get; private set; } = string.Empty;
     public ObservableCollection<PlaylistMenuItemViewModel> PlaylistMenuItems => _playlistMenuItems ??= [];
 
+    private IReadOnlyList<TrackInfo>? _menuTargets;
+
+    partial void OnIsMenuOpenChanged(bool value)
+    {
+        if (value && !IsDisposed)
+        {
+            _menuTargets = GetActionTargets();
+            _playerControl.QueueChanged += RefreshPlayNext;
+            _playerControl.CurrentTrackChanged += OnMenuTrackChanged;
+            RefreshPlayNext();
+        }
+        else
+        {
+            _playerControl.QueueChanged -= RefreshPlayNext;
+            _playerControl.CurrentTrackChanged -= OnMenuTrackChanged;
+            _menuTargets = null;
+        }
+    }
+
+    private void OnMenuTrackChanged(TrackInfo? _) => RefreshPlayNext();
+    private void RefreshPlayNext() => OnPropertyChanged(nameof(ShowPlayNext));
+
+    public bool ShowPlayNext => _menuTargets != null && _playerControl.CanEnqueueNext(_menuTargets);
     public bool ShowAddToQueue => !IsQueueContext;
     public bool HasCacheIcon => !IsDownloading && (Track.IsDownloaded || Track.IsCached);
 
@@ -148,7 +172,12 @@ public sealed partial class TrackItemViewModel : ViewModelBase
         }
     }
 
-    public Action<IReadOnlyList<TrackInfo>>? StartRadioAction { get; set; }
+    public Action<TrackInfo, PlaybackController.RadioIntent, Core.Youtube.Music.YtmFilterToken?>? StartRadioAction { get; set; }
+    public bool ShowFamiliarRadioStyle
+    {
+        get => _showFamiliarRadioStyle;
+        private set => SetProperty(ref _showFamiliarRadioStyle, value);
+    }
     public Action<IReadOnlyList<TrackInfo>>? RemoveFromPlaylistAction { get; set; }
     public Func<IReadOnlyList<TrackInfo>>? SelectionProvider { get; set; }
     public string? SourceContextId { get; set; }
@@ -280,33 +309,17 @@ public sealed partial class TrackItemViewModel : ViewModelBase
         _submenuCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = _submenuCts.Token;
 
-        var targets = GetActionTargets();
+        var targets = _menuTargets ?? GetActionTargets();
         UpdateMenuHeaders(targets.Count);
         var intent = _playerControl.CaptureRadioIntent();
         _menuRadioIntent = intent;
-        _menuRadioTargets = ReferenceEquals(targets, _singleTarget) ? _singleTarget : targets.ToArray();
+        ShowFamiliarRadioStyle = intent.Owner.IsAuthenticated;
         _menuRadioTarget = targets.Count == 1 ? targets[0] : null;
-        var keys = intent.Basis?.Sources.Select(source => source.Key).ToHashSet(StringComparer.Ordinal);
-        SelectedSources = keys != null && targets.All(t => keys.Contains(t.Id));
-        CanRemoveRadioSources = SelectedSources && keys!.Count > targets.Count;
-        // RadioSource.Artist is a fail-closed verified identity factory, not an uploader/name inference.
-        _menuVerifiedArtist = _menuRadioTarget is { ArtistEvidence: { } evidence } artistTrack &&
-            artistTrack.IsOfficialArtist && artistTrack.IsMusic && evidence.Matches(artistTrack.Author, artistTrack.ChannelId)
-            ? RadioSource.Artist(artistTrack) : null;
-        VerifiedArtistIsSource = _menuVerifiedArtist != null && keys?.Contains(_menuVerifiedArtist.Key) == true;
-        CanRemoveVerifiedArtist = VerifiedArtistIsSource && keys!.Count > 1;
-
+        _menuRadioTune = intent.CommittedStation != null && (!IsQueueContext || ReferenceEquals(feedbackScope, intent.CommittedStation))
+            ? _playerControl.CaptureRadioTuneTarget(intent, _menuRadioTarget, external: !IsQueueContext) : null;
         RefreshRadioMenuFeedback(feedbackScope);
-        OnPropertyChanged(nameof(RadioActive));
-        OnPropertyChanged(nameof(SelectedSources));
-        OnPropertyChanged(nameof(CanRemoveRadioSources));
-        OnPropertyChanged(nameof(RadioRemoveSourceHint));
-        OnPropertyChanged(nameof(HasVerifiedArtist));
-        OnPropertyChanged(nameof(VerifiedArtistLabel));
-        OnPropertyChanged(nameof(VerifiedArtistIsSource));
-        OnPropertyChanged(nameof(CanAddVerifiedArtist));
-        OnPropertyChanged(nameof(CanRemoveVerifiedArtist));
-        OnPropertyChanged(nameof(VerifiedArtistRemoveHint));
+        OnPropertyChanged(nameof(StartRadioMenuLabel));
+        OnPropertyChanged(nameof(CanStartRadioMenu));
 
 
         try
@@ -474,39 +487,51 @@ public sealed partial class TrackItemViewModel : ViewModelBase
         if (IsDisposed || !_playerControl.IsOwnerProjectionCurrent(OwnerProjectionScope)) return Task.CompletedTask;
         return _playerControl.ToggleLikesAsync(GetActionTargets(), OwnerProjectionScope);
     }
+    [RelayCommand]
+    private void PlayNext()
+    {
+        if (IsDisposed || !_playerControl.IsOwnerProjectionCurrent(OwnerProjectionScope)) return;
+        var targets = _menuTargets ?? GetActionTargets();
+        if (_playerControl.CanEnqueueNext(targets))
+            _playerControl.EnqueueRangeUnique(targets, playNext: true);
+    }
+
     private void OnAddToQueue()
     {
         var targets = GetActionTargets();
         _playerControl.EnqueueRangeUnique(targets);
     }
 
-    public bool RadioActive => _menuRadioIntent?.CommittedStation != null;
-    public bool CanRemoveRadioSources { get; private set; }
-    public bool SelectedSources { get; private set; }
-    public bool HasVerifiedArtist => _menuVerifiedArtist != null;
-    public string VerifiedArtistLabel => string.Format(L["Radio_VerifiedArtistLabel"], _menuVerifiedArtist?.Title ?? string.Empty);
-    public bool VerifiedArtistIsSource { get; private set; }
-    public bool CanAddVerifiedArtist => RadioActive && HasVerifiedArtist && !VerifiedArtistIsSource;
-    public bool CanRemoveVerifiedArtist { get; private set; }
-    public string VerifiedArtistRemoveHint => L[CanRemoveVerifiedArtist ? "Radio_RemoveArtist" : "Radio_LastSourceHint"];
-    public string RadioRemoveSourceHint => L[CanRemoveRadioSources ? "Radio_RemoveSource" : "Radio_LastSourceHint"];
+    public bool ShowRadioTuneMenu => _menuRadioTune != null && _menuTuneState != RadioTuneState.Unavailable;
+    public bool CanTuneRadioMenu => _menuTuneState == RadioTuneState.Ready;
+    public string RadioTuneMenuHint => L[RadioTuneText.HintKey(_menuTuneState)];
+    public bool CanStartRadioMenu => StartRadioAction != null && RadioAnchor.IsUsableSeed(Track);
+    public string StartRadioMenuLabel => L[_menuRadioIntent?.CommittedStation != null
+        ? "Radio_StartNew" : "Track_StartRadio"];
+
+    [RelayCommand]
+    private Task TuneRadioRowAsync() => !IsDisposed && _menuRadioTune is { } tune &&
+        tune.IsExternal == !IsQueueContext && ReferenceEquals(_menuRadioTarget, Track) &&
+        _playerControl.IsOwnerProjectionCurrent(OwnerProjectionScope)
+        ? _playerControl.TuneRadioAsync(tune) : Task.CompletedTask;
+
     public bool ShowRadioExcludeAction { get; private set; }
     public bool CanExcludeRadioMenu => _menuRadioExclusion != null;
     public bool CanExcludeRadioRow => _canExcludeRadioRow;
-    public string RadioExcludeMenuLabel => L[_menuRadioExclusion?.WasCurrent == true ? "Radio_ExcludeAndSkip" : "Radio_ExcludeTrack"];
-    public string RadioExcludeRowLabel => L[_rowRadioExclusion?.WasCurrent == true ? "Radio_ExcludeAndSkip" : "Radio_ExcludeTrack"];
+    public string RadioExcludeMenuLabel => L["Radio_ExcludeTrack"];
+    public string RadioExcludeRowLabel => L["Radio_ExcludeTrack"];
     public string RadioExcludeMenuHint => L[_radioMenuHintKey];
     public string RadioExcludeRowHint => L[_radioRowHintKey];
 
-    private string GetRadioExclusionHint(TrackInfo track, RadioSession? feedbackScope, RadioExclusionTicket? ticket)
+    private string GetRadioExclusionHint(TrackInfo track, RadioSession? feedbackScope, RadioNegativeTicket? ticket)
     {
-        if (ticket != null) return ticket.WasCurrent ? "Radio_ExcludeCurrentTrackHint" : "Radio_ExcludeTrackHint";
+        if (ticket != null) return ticket.CanRemember
+            ? ticket.WasCurrent ? "Radio_RememberDirectionCurrentHint" : "Radio_RememberDirectionHint"
+            : ticket.WasCurrent ? "Radio_ExcludeCurrentTrackHint" : "Radio_ExcludeTrackHint";
         if (feedbackScope == null || !ReferenceEquals(feedbackScope, _playerControl.Station))
             return "Radio_ExcludeTrackUnavailable";
-        var editing = _playerControl.EditingStation;
-        if (PlaybackEngine.IsExplicitTrackSource(feedbackScope, track.Id) ||
-            PlaybackEngine.IsExplicitTrackSource(editing, track.Id))
-            return (editing ?? feedbackScope).Sources.Count == 1 ? "Radio_ExcludeLastSourceHint" : "Radio_ExcludeSourceHint";
+        if (PlaybackEngine.IsExplicitTrackSource(feedbackScope, track.Id))
+            return "Radio_ExcludeLastSourceHint";
         return _playerControl.IsRadioTrackExcluded(track, feedbackScope)
             ? "Radio_ExcludeAlreadyHint" : "Radio_ExcludeTrackUnavailable";
     }
@@ -518,8 +543,16 @@ public sealed partial class TrackItemViewModel : ViewModelBase
         if (visible && _menuRadioIntent?.CommittedStation is { } original &&
             (original.StationId != feedbackScope!.StationId || original.Owner != feedbackScope.Owner))
             visible = false;
+        bool tuneVisible = _menuRadioTune is { } tune && (tune.IsExternal
+            ? !IsQueueContext && !IsDisposed && ReferenceEquals(target, Track)
+            : visible && ReferenceEquals(feedbackScope, tune.Intent.CommittedStation));
+        _menuTuneState = tuneVisible
+            ? _playerControl.GetRadioTuneState(_menuRadioTune) : RadioTuneState.Unavailable;
+        OnPropertyChanged(nameof(ShowRadioTuneMenu));
+        OnPropertyChanged(nameof(CanTuneRadioMenu));
+        OnPropertyChanged(nameof(RadioTuneMenuHint));
         ShowRadioExcludeAction = visible;
-        _menuRadioExclusion = visible ? _playerControl.CaptureRadioExclusion(target!, feedbackScope) : null;
+        _menuRadioExclusion = visible ? _playerControl.CaptureRadioNegative(target!, feedbackScope) : null;
         _radioMenuHintKey = visible ? GetRadioExclusionHint(target!, feedbackScope, _menuRadioExclusion) : "Radio_ExcludeTrackUnavailable";
         OnPropertyChanged(nameof(ShowRadioExcludeAction));
         OnPropertyChanged(nameof(CanExcludeRadioMenu));
@@ -529,13 +562,11 @@ public sealed partial class TrackItemViewModel : ViewModelBase
 
     internal void RefreshRadioRowFeedback(RadioSession? feedbackScope)
     {
-        var old = _rowRadioExclusion;
         RadioRowFeedbackCaptured = true;
         _rowRadioExclusion = !IsDisposed && IsQueueContext && feedbackScope != null
-            ? _playerControl.CaptureRadioExclusion(Track, feedbackScope) : null;
+            ? _playerControl.CaptureRadioNegative(Track, feedbackScope) : null;
         string nextHint = GetRadioExclusionHint(Track, feedbackScope, _rowRadioExclusion);
         SetProperty(ref _canExcludeRadioRow, _rowRadioExclusion != null, nameof(CanExcludeRadioRow));
-        if (old?.WasCurrent != _rowRadioExclusion?.WasCurrent) OnPropertyChanged(nameof(RadioExcludeRowLabel));
         if (_radioRowHintKey != nextHint)
         {
             _radioRowHintKey = nextHint;
@@ -546,10 +577,8 @@ public sealed partial class TrackItemViewModel : ViewModelBase
     internal void ClearRadioRowFeedback()
     {
         RadioRowFeedbackCaptured = false;
-        bool wasCurrent = _rowRadioExclusion?.WasCurrent == true;
         _rowRadioExclusion = null;
         SetProperty(ref _canExcludeRadioRow, false, nameof(CanExcludeRadioRow));
-        if (wasCurrent) OnPropertyChanged(nameof(RadioExcludeRowLabel));
         if (_radioRowHintKey != "Radio_ExcludeTrackUnavailable")
         {
             _radioRowHintKey = "Radio_ExcludeTrackUnavailable";
@@ -557,22 +586,35 @@ public sealed partial class TrackItemViewModel : ViewModelBase
         }
     }
 
-    [RelayCommand]
-    private void ExcludeRadioMenu()
+    private async Task ApplyRadioNegativeAsync(RadioNegativeTicket ticket)
     {
-        if (!IsDisposed && IsQueueContext && _menuRadioExclusion is { } ticket)
-            _playerControl.ExcludeRadioTrack(ticket);
+        var result = await _playerControl.ApplyRadioNegativeAsync(ticket);
+        string? failureKey = result switch
+        {
+            RadioNegativeResult.TemporaryAfterWriteFailure => "Radio_NegativeTemporaryAfterWriteFailure",
+            RadioNegativeResult.WriteFailed => "Radio_NegativeWriteFailed",
+            _ => null
+        };
+        if (failureKey != null && _playerControl.Station is { } current &&
+            current.StationId == ticket.Station.StationId && current.Owner == ticket.Owner &&
+            AppEntry.Services.GetService<NotificationService>() is { } notif)
+            await notif.ShowToastAsync("Dialog_Warning_Title", failureKey, NotificationSeverity.Warning, durationMs: 3000);
     }
 
     [RelayCommand]
-    private void ExcludeRadioRow()
+    private Task ExcludeRadioMenuAsync() =>
+        !IsDisposed && IsQueueContext && _menuRadioExclusion is { } ticket
+            ? ApplyRadioNegativeAsync(ticket) : Task.CompletedTask;
+
+    [RelayCommand]
+    private async Task ExcludeRadioRowAsync()
     {
         // Apply only the immutable ticket obtained before the click; never retry the action on release.
         if (IsDisposed || !IsQueueContext || _rowRadioExclusion is not { } ticket) return;
-        _playerControl.ExcludeRadioTrack(ticket);
+        await ApplyRadioNegativeAsync(ticket);
         // A benign background round may have invalidated this gesture. Renew eligibility for
         // the next gesture only, and never cross the station or owner boundary.
-        if (!ReferenceEquals(_rowRadioExclusion, ticket)) return;
+        if (IsDisposed || !ReferenceEquals(_rowRadioExclusion, ticket)) return;
         var current = _playerControl.Station;
         if (current != null && current.StationId == ticket.Station.StationId && current.Owner == ticket.Owner)
             RefreshRadioRowFeedback(current);
@@ -581,37 +623,17 @@ public sealed partial class TrackItemViewModel : ViewModelBase
     }
 
 
-    [RelayCommand]
-    private Task StartVerifiedArtistRadioAsync() => ApplyVerifiedArtistRadioActionAsync(PlaybackController.ArtistRadioAction.Start);
+    private void OnStartRadio() => StartRadioWithStyle(null);
 
     [RelayCommand]
-    private Task AddVerifiedArtistRadioAsync() => ApplyVerifiedArtistRadioActionAsync(PlaybackController.ArtistRadioAction.Add);
-
-    [RelayCommand]
-    private Task RemoveVerifiedArtistRadioAsync() => ApplyVerifiedArtistRadioActionAsync(PlaybackController.ArtistRadioAction.Remove);
-
-    private Task ApplyVerifiedArtistRadioActionAsync(PlaybackController.ArtistRadioAction action) =>
-        !IsDisposed && _menuVerifiedArtist is { } source && _menuRadioTarget is { } target &&
-        RadioSource.Artist(target) is { } latest && latest.Key == source.Key && _menuRadioIntent is { } intent
-            ? _playerControl.ApplyArtistRadioActionAsync(source, action, intent) : Task.CompletedTask;
-
-    [RelayCommand]
-    private Task AddRadioSourcesAsync() =>
-        !IsDisposed && _menuRadioTargets is { } tracks && _menuRadioIntent is { } intent
-            ? _playerControl.StartRadioAsync(tracks, add: true, intent: intent) : Task.CompletedTask;
-
-    [RelayCommand]
-    private Task RemoveRadioSourcesAsync() =>
-        !IsDisposed && _menuRadioTargets is { } tracks && _menuRadioIntent is { } intent
-            ? _playerControl.EditRadioAsync(tracks.Select(RadioSource.Single), true, intent) : Task.CompletedTask;
-
-    private void OnStartRadio()
+    private void StartRadioWithStyle(string? filterCode)
     {
         if (IsDisposed || !_playerControl.IsOwnerProjectionCurrent(OwnerProjectionScope) ||
-            _menuRadioIntent is not { } opened || _menuRadioTargets is not { } targets) return;
+            _menuRadioIntent is not { } opened) return;
         var latest = _playerControl.CaptureRadioIntent();
         if (latest.Owner != opened.Owner || latest.Version != opened.Version) return;
-        StartRadioAction?.Invoke(targets);
+        if (Core.Youtube.Music.YtmRadioFilterCatalog.TryResolveMenuFilter(filterCode, opened.Owner.IsAuthenticated, out var filter))
+            StartRadioAction?.Invoke(Track, opened, filter);
     }
 
     private void OnRemoveFromPlaylist()
@@ -727,11 +749,10 @@ public sealed partial class TrackItemViewModel : ViewModelBase
         _submenuCts?.Cancel();
         _submenuCts?.Dispose();
         _submenuCts = null;
-        _menuVerifiedArtist = null;
         _menuRadioIntent = null;
         _menuRadioTarget = null;
-        _menuRadioTargets = null;
         _menuRadioExclusion = null;
+        _menuRadioTune = null;
         _playlistMenuItems?.Clear();
     }
     protected override void Dispose(bool disposing)
@@ -743,14 +764,14 @@ public sealed partial class TrackItemViewModel : ViewModelBase
             _submenuCts?.Dispose();
             _submenuCts = null;
 
+            IsMenuOpen = false;
             _trackSubscription?.Unsubscribe();
             _onPlay = null;
             StartRadioAction = null;
-            _menuVerifiedArtist = null;
             _menuRadioIntent = null;
             _menuRadioTarget = null;
-            _menuRadioTargets = null;
             _menuRadioExclusion = null;
+            _menuRadioTune = null;
             _rowRadioExclusion = null;
             RemoveFromPlaylistAction = null;
             SelectionProvider = null;

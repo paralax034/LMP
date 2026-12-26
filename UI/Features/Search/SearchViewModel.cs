@@ -323,7 +323,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
 
         IsLoading = false;
         IsFetchingFromNetwork = false;
-        OnPropertyChanged(nameof(IsBusy));
 
         SearchQuery = string.Empty;
         _currentQuery = string.Empty;
@@ -450,7 +449,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
 
         IsLoading = false;
         IsFetchingFromNetwork = false;
-        OnPropertyChanged(nameof(IsBusy));
     }
 
     private void OnItemsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -490,7 +488,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
             IsFetchingFromNetwork = false;
         }
 
-        OnPropertyChanged(nameof(IsBusy));
         await LoadHistoryAsync();
         if (_isDisposed) return;
 
@@ -507,13 +504,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
     protected override void OnPlay(TrackInfo track)
     {
         if (_isDisposed) return;
-
-        var tracks = GetItemsSnapshot();
-        if (tracks.Count > 0)
-        {
-            _ = PlayerControl.PlayPlaylistAsync(string.Empty, tracks, startTrack: track, source: PlaySource.Search);
-            return;
-        }
 
         _ = PlayerControl.PlayTrackAsync(track, source: PlaySource.Search);
     }
@@ -596,10 +586,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
             Log.Error($"[Search] FetchMore unexpected failure: {ex.Message}");
             return [];
         }
-        finally
-        {
-            OnPropertyChanged(nameof(IsBusy));
-        }
     }
 
     protected override void OnAccountChanged()
@@ -615,7 +601,6 @@ public sealed partial class SearchViewModel : TrackListBaseViewModel
         HasResults = false;
         IsLoading = false;
         IsFetchingFromNetwork = false;
-        OnPropertyChanged(nameof(IsBusy));
 
         try { _searchSession?.Dispose(); } catch { }
         _searchSession = null;

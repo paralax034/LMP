@@ -58,10 +58,12 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         RadioSession? Station, string? TrackId);
 
     /// <summary>Cancellation can win before admission; after admission only the actor completes the queue commit.</summary>
-    internal sealed class RadioQueueCommit(Func<bool>? isOwnerCurrent = null)
+    internal sealed class RadioQueueCommit(Func<bool>? isOwnerCurrent = null, RadioDirectionSnapshot? direction = null, RadioAdmission? metrics = null)
     {
         private readonly TaskCompletionSource<bool> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int _state;
+        internal RadioDirectionSnapshot? Direction { get; } = direction;
+        internal RadioAdmission? Metrics { get; } = metrics;
         internal Task<bool> Completion => _completion.Task;
         internal bool TryBeginCommit()
         {
@@ -128,7 +130,8 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         TimeSpan Position,
         AudioFormat Format,
         int Bitrate,
-        int Session) : IEngineCommand;
+        int Session,
+        ResolvedStreamDescriptor? Replacement = null) : IEngineCommand;
 
     #endregion
 
@@ -190,7 +193,10 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         PlaySource Source,
         string? SourceId,
         PlaybackMedium PlaybackMedium,
-        bool IsLiveStream);
+        bool IsLiveStream)
+    {
+        internal RadioStylePlay? StylePlay { get; init; }
+    }
 
     private readonly record struct PlaybackLifecycleEvent(
         bool IsStarted,
@@ -287,11 +293,9 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
     private readonly Lock _sessionLock = new();
 
     /// <summary>
-    /// Single-flight tasks for initial continuation URL resolution by trackId.
-    /// Shared between background priming and source-level lazy acquire.
+    /// Single-flight work shared by priming and source-level acquire for the same session and variant.
     /// </summary>
-    private readonly ConcurrentDictionary<string, Task<ContinuationUrlResult?>> _pendingUrlAcquisitions
-        = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<ContinuationKey, Task<ContinuationUrlResult?>> _pendingUrlAcquisitions = new();
 
     /// <summary>
     /// Task for the command processing loop (<see cref="ProcessCommandsAsync"/>).
@@ -363,6 +367,7 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
     private TrackInfo? _activePlaybackTrack;
     private int _activePlaybackSessionToken;
     private string _activePlaybackOwnerId = string.Empty;
+    private RadioStylePlay? _activeStylePlay;
     private int _playbackSessionTokenSeq;
     private int _activePlaybackEngineSession;
     private long _activePlaybackAccumulatedMs;
@@ -934,12 +939,13 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
     /// <summary>Queues a cancellable radio start without changing the existing playback session before admission.</summary>
     internal Task<bool> StartRadioQueueAsync(IReadOnlyList<TrackInfo> tracks, TrackInfo startTrack,
         int preservePrefixCount, RadioSession station, long expectedSequence, RadioSession? expectedStation,
-        string? expectedTrackId, CancellationToken ct, Func<bool>? isOwnerCurrent = null, int? expectedPauseEpoch = null)
+        string? expectedTrackId, CancellationToken ct, Func<bool>? isOwnerCurrent = null, int? expectedPauseEpoch = null,
+        RadioDirectionSnapshot? direction = null, RadioAdmission? metrics = null)
     {
         if (ct.IsCancellationRequested || _lifetimeCts.IsCancellationRequested)
             return Task.FromResult(false);
 
-        var completion = new RadioQueueCommit(isOwnerCurrent);
+        var completion = new RadioQueueCommit(isOwnerCurrent, direction, metrics);
         lock (_playerDispatchLock)
         {
             int pauseEpoch = PauseEpoch;
@@ -1342,6 +1348,7 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
             var source = _activePlaybackSource;
             var sourceId = _activePlaybackSourceId;
             var medium = _activePlaybackMedium;
+            var stylePlay = _activeStylePlay;
 
             EndPlaybackSessionLocked(TrackEndReason.Stopped, PlayEndReason.LongPause);
             BeginPlaybackSessionLocked(
@@ -1352,7 +1359,8 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
                 previousEndReason: PlayEndReason.LongPause,
                 source: source,
                 sourceId: sourceId,
-                medium: medium);
+                medium: medium,
+                stylePlay: stylePlay);
             return;
         }
 
@@ -1448,7 +1456,8 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         PlayEndReason previousEndReason = PlayEndReason.UserSwitch,
         PlaySource source = PlaySource.Unknown,
         string? sourceId = null,
-        PlaybackMedium medium = PlaybackMedium.Network)
+        PlaybackMedium medium = PlaybackMedium.Network,
+        RadioStylePlay? stylePlay = null)
     {
         if (_activePlaybackTrack != null)
             EndPlaybackSessionLocked(TrackEndReason.Skipped, previousEndReason);
@@ -1458,6 +1467,7 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
         _activePlaybackTrack = track;
         _activePlaybackSessionToken = token;
         _activePlaybackOwnerId = _auth.State.DisplayId;
+        _activeStylePlay = stylePlay;
         _activePlaybackEngineSession = session;
         _activePlaybackAccumulatedMs = 0;
         _activePlaybackPlayingSinceTick = 0;
@@ -1553,11 +1563,12 @@ public sealed partial class PlaybackEngine : ObservableObject, ISuspendable, IDi
             Source: _activePlaybackSource,
             SourceId: _activePlaybackSourceId,
             PlaybackMedium: _activePlaybackMedium,
-            IsLiveStream: durationMs == 0);
+            IsLiveStream: durationMs == 0) { StylePlay = _activeStylePlay };
 
         _activePlaybackTrack = null;
         _activePlaybackSessionToken = 0;
         _activePlaybackOwnerId = string.Empty;
+        _activeStylePlay = null;
         _activePlaybackEngineSession = 0;
         _activePlaybackAccumulatedMs = 0;
         _activePlaybackPlayingSinceTick = 0;

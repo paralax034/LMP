@@ -332,6 +332,219 @@ public static class CacheTests
         }
     }
 
+    [TestMethod(TestCategory.Unit, "AudioCache disposal drains an in-flight clean index save", Group = TestGroups.Storage)]
+    public static async Task TestDisposeDrainsIndexWriterAsync()
+    {
+        var directory = Directory.CreateTempSubdirectory("LMP-cache-index-dispose-");
+        try
+        {
+            await using var manager = new Core.Audio.Cache.AudioCacheManager(directory.FullName, maxCacheSizeMb: 16);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.BeforeIndexWriteAsync = () =>
+            {
+                entered.TrySetResult();
+                return release.Task;
+            };
+
+            try
+            {
+                const string id = "yt_dispose_fixture";
+                _ = manager.CreateOrUpdate("dispose_fixture_webm", id, "https://example.invalid/audio", 65536,
+                    AudioFormat.WebM, Core.Audio.Interfaces.AudioCodec.Opus, 160);
+                manager.RemoveTrackCache(id);
+                // The writer holds the gate and has already consumed the dirty flag.
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                var disposing = manager.DisposeAsync().AsTask();
+                var secondDispose = manager.DisposeAsync().AsTask();
+                TestAssert.True(!disposing.IsCompleted && !secondDispose.IsCompleted,
+                    "Both disposal callers must wait for the in-flight atomic index save");
+                release.TrySetResult();
+                await Task.WhenAll(disposing, secondDispose).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                TestAssert.True(File.Exists(Path.Combine(directory.FullName, "cache_index.bin")));
+                TestAssert.True(!File.Exists(Path.Combine(directory.FullName, "cache_index.bin.tmp")));
+            }
+            finally
+            {
+                release.TrySetResult();
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod(TestCategory.Unit, "AudioCache: shutdown waits for active eviction and queued clear", Group = TestGroups.Storage)]
+    public static async Task TestDisposeDrainsMaintenanceAsync()
+    {
+        var directory = Directory.CreateTempSubdirectory("LMP-cache-maintenance-dispose-");
+        try
+        {
+            await using var manager = new Core.Audio.Cache.AudioCacheManager(directory.FullName, maxCacheSizeMb: 16);
+            const string id = "yt_maintenance";
+            const string key = "maintenance_fixture_webm";
+            _ = manager.CreateOrUpdate(key, id, "https://example.invalid/audio", 65536,
+                AudioFormat.WebM, Core.Audio.Interfaces.AudioCodec.Opus, 160);
+            await manager.WriteRangeAsync(key, 0, new byte[65536]).ConfigureAwait(false);
+            using var release = new ManualResetEventSlim();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            manager.OnEntryEvicted += _ =>
+            {
+                entered.TrySetResult();
+                release.Wait(TimeSpan.FromSeconds(10));
+            };
+
+            try
+            {
+                var eviction = Task.Run(() => manager.EnforceLimitsAsync(1));
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                var clear = manager.ClearAllAsync();
+                var disposing = manager.DisposeAsync().AsTask();
+                TestAssert.False(disposing.IsCompleted, "Shutdown must drain an admitted eviction before closing its resources");
+                release.Set();
+                await Task.WhenAll(eviction, clear, disposing).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                TestAssert.Equal(0, await manager.EnforceLimitsAsync(1));
+                await manager.ClearAllAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            finally
+            {
+                release.Set();
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod(TestCategory.Unit, "AudioCache: shutdown drains admitted export, rejects queued export", Group = TestGroups.Storage)]
+    public static async Task TestDisposeDrainsExportAsync()
+    {
+        var directory = Directory.CreateTempSubdirectory("LMP-cache-export-dispose-");
+        try
+        {
+            await using var manager = new Core.Audio.Cache.AudioCacheManager(directory.FullName, maxCacheSizeMb: 16);
+            const string id = "yt_00000000002";
+            const string key = "complete-export";
+            var bytes = new byte[65536];
+            Array.Fill(bytes, (byte)0x55);
+            _ = manager.CreateOrUpdate(key, id, "https://example.invalid/audio", bytes.Length,
+                AudioFormat.WebM, Core.Audio.Interfaces.AudioCodec.Opus, 160);
+            await manager.WriteRangeAsync(key, 0, bytes).ConfigureAwait(false);
+            TestAssert.True(manager.IsTrackFullyCached(id));
+
+            string target = Directory.CreateDirectory(Path.Combine(directory.FullName, "exports")).FullName;
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var track = new TrackInfo { Id = id, Title = "Synthetic", Author = "Synthetic" };
+            int rejectedCalls = 0;
+            Task<TrackInfo?> RejectedLookup(string _)
+            {
+                Interlocked.Increment(ref rejectedCalls);
+                return Task.FromResult<TrackInfo?>(track);
+            }
+
+            try
+            {
+                var export = manager.ExportTrackToDownloadsAsync(id, async _ =>
+                {
+                    entered.TrySetResult();
+                    await release.Task.ConfigureAwait(false);
+                    return track;
+                }, _ => Task.CompletedTask, targetDirectory: target);
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                var queued = manager.ExportTrackToDownloadsAsync(id, RejectedLookup, _ => Task.CompletedTask,
+                    targetDirectory: target);
+                var disposing = manager.DisposeAsync().AsTask();
+                TestAssert.False(disposing.IsCompleted);
+                release.TrySetResult();
+                await Task.WhenAll(export, queued, disposing).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                TestAssert.True(await export);
+                TestAssert.False(await queued);
+                TestAssert.False(await manager.ExportTrackToDownloadsAsync(id, RejectedLookup, _ => Task.CompletedTask,
+                    targetDirectory: target));
+                TestAssert.Equal(0, rejectedCalls);
+                TestAssert.Equal(1, Directory.GetFiles(target).Length);
+            }
+            finally
+            {
+                release.TrySetResult();
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod(TestCategory.Unit, "AudioCache: filter partial cache variants before ranking contiguous bytes", Group = TestGroups.Storage)]
+    public static async Task TestPartialCacheSelectionAsync()
+    {
+        var directory = Directory.CreateTempSubdirectory("LMP-cache-partial-selection-");
+        try
+        {
+            await using var manager = new Core.Audio.Cache.AudioCacheManager(directory.FullName, maxCacheSizeMb: 16);
+            const string id = "yt_00000000001";
+            const string webmKey = "webm160";
+            const string mp4Key = "mp4128";
+            const string otherWebmKey = "webm128";
+            const int chunk = 65536;
+            var webm = manager.CreateOrUpdate(webmKey, id, "https://example.invalid/webm160", 8 * chunk,
+                AudioFormat.WebM, Core.Audio.Interfaces.AudioCodec.Opus, 160);
+            var mp4 = manager.CreateOrUpdate(mp4Key, id, "https://example.invalid/mp4", 8 * chunk,
+                AudioFormat.Mp4, Core.Audio.Interfaces.AudioCodec.Aac, 128);
+            var otherWebm = manager.CreateOrUpdate(otherWebmKey, id, "https://example.invalid/webm128", 8 * chunk,
+                AudioFormat.WebM, Core.Audio.Interfaces.AudioCodec.Opus, 128);
+            var bytes = new byte[chunk];
+            for (int i = 0; i < 4; i++)
+            {
+                if (i < 2) await manager.WriteRangeAsync(webmKey, i * chunk, bytes).ConfigureAwait(false);
+                if (i < 3) await manager.WriteRangeAsync(otherWebmKey, i * chunk, bytes).ConfigureAwait(false);
+                await manager.WriteRangeAsync(mp4Key, i * chunk, bytes).ConfigureAwait(false);
+            }
+            TestAssert.True(ReferenceEquals(mp4, manager.FindBestStartupCache(id, chunk)));
+            TestAssert.True(ReferenceEquals(webm, manager.FindBestStartupCache(id, chunk, new(AudioFormat.WebM, 159))));
+            TestAssert.True(ReferenceEquals(otherWebm, manager.FindBestStartupCache(id, chunk, new(AudioFormat.WebM, 128))));
+            TestAssert.Null(manager.FindBestStartupCache(id, chunk, new(AudioFormat.WebM, 256)));
+            TestAssert.Null(manager.FindBestStartupCache(id, 3 * chunk, new(AudioFormat.WebM, 160)));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod(TestCategory.Unit, "Playback analytics: infer medium from the admitted audio source", Group = TestGroups.Audio)]
+    public static async Task TestPlaybackMediumUsesActualSourceAsync()
+    {
+        var directory = Directory.CreateTempSubdirectory("LMP-playback-medium-");
+        try
+        {
+            await using var cache = new Core.Audio.Cache.AudioCacheManager(directory.FullName, maxCacheSizeMb: 16);
+            string personalPath = Path.Combine(directory.FullName, "download.webm");
+            string cachedPath = Path.Combine(directory.FullName, "cache.audio");
+            byte[] fixture = WebMParserTests.BuildSyntheticWebM(out _, out _);
+            await File.WriteAllBytesAsync(personalPath, fixture).ConfigureAwait(false);
+            await File.WriteAllBytesAsync(cachedPath, fixture).ConfigureAwait(false);
+            using var personal = new Core.Audio.Sources.LocalFileSource(personalPath);
+            using var cached = new Core.Audio.Sources.LocalFileSource(cachedPath, cacheManager: cache, cacheKey: "fixture");
+            // A stream resolved as a cache hit may actually open a personal download,
+            // or a network descriptor may be satisfied by an exact full cache source.
+            TestAssert.Equal(PlaybackMedium.LocalFile, PlaybackEngine.ResolvePlaybackMedium(personal, StreamSource.DiskCacheFull));
+            TestAssert.Equal(PlaybackMedium.DiskCache, PlaybackEngine.ResolvePlaybackMedium(cached, StreamSource.YouTubeApi));
+            await using var streamed = new Core.Audio.Sources.CachingStreamSource("streamed", "yt_fixture",
+                "https://example.invalid/audio", 65536, AudioFormat.WebM, Core.Audio.Interfaces.AudioCodec.Opus,
+                160, cache, new StreamingConfig());
+            TestAssert.Equal(PlaybackMedium.Network, PlaybackEngine.ResolvePlaybackMedium(streamed, StreamSource.YouTubeApi));
+            TestAssert.Equal(PlaybackMedium.DiskCache, PlaybackEngine.ResolvePlaybackMedium(streamed, StreamSource.DiskCachePartial));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     [TestMethod(TestCategory.Unit, "AudioCache CreateOrUpdate & ResetPartialEntry Preserve Leases On Size Mismatch", Group = TestGroups.Storage, Order = 10)]
     public static async Task TestCreateOrUpdateResetsPartialCacheOnSizeMismatchAsync()
     {

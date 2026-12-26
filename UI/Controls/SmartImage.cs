@@ -2,6 +2,8 @@ using System.Runtime.CompilerServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media.Imaging;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace LMP.UI.Controls;
@@ -85,8 +87,18 @@ public static class SmartImage
     /// </summary>
     private static ImageCacheService? _imageCache;
     private static int _cacheSubscribed;
+    private const int MaxAwaitingUrls = 512;
+    private const int MaxAwaitingImages = 1024;
+    private const long AwaitingLifetimeMs = 120000;
     private static readonly Lock _awaitingLock = new();
-    private static readonly Dictionary<string, List<WeakReference<Image>>> _awaitingImages = new(StringComparer.Ordinal);
+    private sealed record AwaitingImage(WeakReference<Image> Target, long ExpiresAt);
+    private static readonly Dictionary<string, List<AwaitingImage>> _awaitingImages = new(StringComparer.Ordinal);
+    private static int _awaitingCount;
+    private static DispatcherTimer? _awaitingCleanup;
+    private static readonly ConditionalWeakTable<Image, object> _lifecycle = [];
+    private static readonly object LifecycleMarker = new();
+    private static readonly AttachedProperty<string?> AwaitingUrlProperty =
+        AvaloniaProperty.RegisterAttached<Image, string?>("AwaitingUrl", typeof(SmartImage));
 
     #endregion
 
@@ -100,76 +112,174 @@ public static class SmartImage
         return cache;
     }
 
+    // All registry mutations and visual-property reads occur on the UI thread;
+    // a background cache notification only checks the lock-protected URL index.
     private static void RegisterAwaitingImage(string url, Image image)
+    {
+        if (!image.IsAttachedToVisualTree()) return;
+        UnregisterAwaitingImage(image);
+        long now = Environment.TickCount64;
+        lock (_awaitingLock)
+        {
+            if (_awaitingCount >= MaxAwaitingImages || _awaitingImages.Count >= MaxAwaitingUrls)
+                PruneAwaitersUnsafe(now);
+
+            while (_awaitingCount >= MaxAwaitingImages ||
+                   (_awaitingImages.Count >= MaxAwaitingUrls && !_awaitingImages.ContainsKey(url)))
+                EvictEarliestUrlUnsafe();
+
+            if (!_awaitingImages.TryGetValue(url, out var list))
+                _awaitingImages[url] = list = new List<AwaitingImage>(1);
+
+            list.Add(new(new WeakReference<Image>(image), now + AwaitingLifetimeMs));
+            _awaitingCount++;
+            image.SetValue(AwaitingUrlProperty, url);
+        }
+
+        _awaitingCleanup ??= new DispatcherTimer(TimeSpan.FromSeconds(30), DispatcherPriority.Background,
+            static (_, _) => PruneAwaiters(Environment.TickCount64));
+        if (!_awaitingCleanup.IsEnabled) _awaitingCleanup.Start();
+    }
+
+    private static void UnregisterAwaitingImage(Image image)
+    {
+        if (image.GetValue(AwaitingUrlProperty) is not { } url) return;
+        image.ClearValue(AwaitingUrlProperty);
+        lock (_awaitingLock)
+        {
+            if (_awaitingImages.TryGetValue(url, out var list))
+            {
+                for (int i = list.Count - 1; i >= 0; i--)
+                    if (!list[i].Target.TryGetTarget(out var target) || ReferenceEquals(target, image))
+                    {
+                        list.RemoveAt(i);
+                        _awaitingCount--;
+                    }
+                if (list.Count == 0) _awaitingImages.Remove(url);
+            }
+            StopAwaitingCleanupIfEmptyUnsafe();
+        }
+    }
+
+    private static void PruneAwaiters(long now)
     {
         lock (_awaitingLock)
         {
-            if (!_awaitingImages.TryGetValue(url, out var list))
-            {
-                list = new List<WeakReference<Image>>(1);
-                _awaitingImages[url] = list;
-            }
+            PruneAwaitersUnsafe(now);
+            StopAwaitingCleanupIfEmptyUnsafe();
+        }
+    }
 
+    private static void PruneAwaitersUnsafe(long now)
+    {
+        List<string>? empty = null;
+        foreach (var (url, list) in _awaitingImages)
+        {
             for (int i = list.Count - 1; i >= 0; i--)
             {
-                if (!list[i].TryGetTarget(out var target))
-                    list.RemoveAt(i);
-                else if (ReferenceEquals(target, image))
-                    return;
-            }
+                var entry = list[i];
+                if (entry.Target.TryGetTarget(out var target) &&
+                    entry.ExpiresAt > now && target.IsAttachedToVisualTree() &&
+                    string.Equals(GetSource(target), url, StringComparison.Ordinal) &&
+                    string.Equals(target.GetValue(AwaitingUrlProperty), url, StringComparison.Ordinal))
+                    continue;
 
-            list.Add(new WeakReference<Image>(image));
+                ClearAwaitingMarker(entry, url);
+                list.RemoveAt(i);
+                _awaitingCount--;
+            }
+            if (list.Count == 0) (empty ??= []).Add(url);
         }
+        if (empty != null)
+            foreach (var url in empty) _awaitingImages.Remove(url);
+    }
+
+    private static void EvictEarliestUrlUnsafe()
+    {
+        string? oldestUrl = null;
+        long earliest = long.MaxValue;
+        foreach (var (url, list) in _awaitingImages)
+        {
+            if (list.Count == 0) continue;
+            if (list[0].ExpiresAt >= earliest) continue;
+            oldestUrl = url;
+            earliest = list[0].ExpiresAt;
+        }
+
+        if (oldestUrl != null && _awaitingImages.Remove(oldestUrl, out var entries))
+        {
+            foreach (var entry in entries) ClearAwaitingMarker(entry, oldestUrl);
+            _awaitingCount -= entries.Count;
+        }
+    }
+
+    private static void ClearAwaitingMarker(AwaitingImage entry, string url)
+    {
+        if (entry.Target.TryGetTarget(out var image) &&
+            string.Equals(image.GetValue(AwaitingUrlProperty), url, StringComparison.Ordinal))
+            image.ClearValue(AwaitingUrlProperty);
+    }
+
+    private static void StopAwaitingCleanupIfEmptyUnsafe()
+    {
+        if (_awaitingCount == 0) _awaitingCleanup?.Stop();
     }
 
     private static void OnImageCachedByService(string cachedUrl)
     {
         if (string.IsNullOrEmpty(cachedUrl)) return;
-
-        bool hasExactWaiters;
         lock (_awaitingLock)
         {
-            hasExactWaiters = _awaitingImages.ContainsKey(cachedUrl);
+            if (!_awaitingImages.ContainsKey(cachedUrl)) return;
         }
 
-        if (!hasExactWaiters) return;
-
-        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        Dispatcher.UIThread.Post(() =>
         {
             List<Image>? toReload = null;
-
+            long now = Environment.TickCount64;
             lock (_awaitingLock)
             {
-                if (!_awaitingImages.TryGetValue(cachedUrl, out var list))
-                    return;
-
-                for (int i = list.Count - 1; i >= 0; i--)
+                if (!_awaitingImages.Remove(cachedUrl, out var entries)) return;
+                _awaitingCount -= entries.Count;
+                foreach (var entry in entries)
                 {
-                    if (!list[i].TryGetTarget(out var img) || img.Source != null)
-                    {
-                        list.RemoveAt(i);
+                    if (!entry.Target.TryGetTarget(out var image) ||
+                        !string.Equals(image.GetValue(AwaitingUrlProperty), cachedUrl, StringComparison.Ordinal))
                         continue;
-                    }
 
-                    var currentUrl = GetSource(img);
-                    if (string.Equals(currentUrl, cachedUrl, StringComparison.Ordinal))
-                    {
-                        list.RemoveAt(i);
-                        toReload ??= new List<Image>(2);
-                        toReload.Add(img);
-                    }
+                    image.ClearValue(AwaitingUrlProperty);
+                    if (entry.ExpiresAt > now && image.Source == null &&
+                        image.IsAttachedToVisualTree() &&
+                        string.Equals(GetSource(image), cachedUrl, StringComparison.Ordinal))
+                        (toReload ??= []).Add(image);
                 }
-
-                if (list.Count == 0)
-                    _awaitingImages.Remove(cachedUrl);
+                StopAwaitingCleanupIfEmptyUnsafe();
             }
-
             if (toReload != null)
-            {
-                for (int i = 0; i < toReload.Count; i++)
-                    BeginLoad(toReload[i]);
-            }
+                foreach (var image in toReload) BeginLoad(image);
         });
+    }
+
+    private static object ObserveLifecycle(Image image)
+    {
+        // Static handlers are held by the image, never the other way around.
+        image.AttachedToVisualTree += OnImageAttached;
+        image.DetachedFromVisualTree += OnImageDetached;
+        return LifecycleMarker;
+    }
+
+    private static void OnImageAttached(object? sender, VisualTreeAttachmentEventArgs _)
+    {
+        if (sender is Image image) BeginLoad(image);
+    }
+
+    private static void OnImageDetached(object? sender, VisualTreeAttachmentEventArgs _)
+    {
+        if (sender is not Image image) return;
+        UnregisterAwaitingImage(image);
+        CancelPending(image);
+        DisposeOwned(image);
+        image.Source = null;
     }
 
     static SmartImage()
@@ -199,11 +309,12 @@ public static class SmartImage
     /// </summary>
     private static async void BeginLoad(Image image)
     {
-        if (GetQuality(image) == 0) return;
+        _lifecycle.GetValue(image, ObserveLifecycle);
+        UnregisterAwaitingImage(image);
 
         var url = GetSource(image);
 
-        if (string.IsNullOrEmpty(url))
+        if (!image.IsAttachedToVisualTree() || GetQuality(image) == 0 || string.IsNullOrEmpty(url))
         {
             CancelPending(image);
             DisposeOwned(image);
@@ -312,9 +423,13 @@ public static class SmartImage
         if (bitmap == null)
         {
             RegisterAwaitingImage(url, image);
-            return;
+            // A successful concurrent decode can publish immediately before this
+            // registration. Do not lose that wake-up (or reissue failed HTTP).
+            if (!cache.TryGetFromMemory(url, decodeWidth, out bitmap) || bitmap == null)
+                return;
         }
 
+        UnregisterAwaitingImage(image);
         DisposeOwned(image);
         image.Source = bitmap;
         image.SetValue(IsOwnedProperty, false);
@@ -327,26 +442,24 @@ public static class SmartImage
     /// </summary>
     private static async Task LoadAvaresAsync(Image image, string url, int decodeWidth, CancellationToken ct)
     {
-        var uri = new Uri(url);
-        if (!Avalonia.Platform.AssetLoader.Exists(uri)) return;
-
-        byte[] bytes;
-        using (var assetStream = Avalonia.Platform.AssetLoader.Open(uri))
-        {
-            bytes = new byte[assetStream.Length];
-            _ = await assetStream.ReadAsync(bytes, ct);
-        }
-
-        if (ct.IsCancellationRequested || GetSource(image) != url) return;
-
         var bitmap = await Task.Run(() =>
         {
-            using var stream = new MemoryStream(bytes);
+            var uri = new Uri(url);
+            if (!Avalonia.Platform.AssetLoader.Exists(uri)) return null;
+            using var asset = Avalonia.Platform.AssetLoader.Open(uri);
+            using var buffer = asset.CanSeek ? null : new MemoryStream();
+            if (buffer != null)
+            {
+                asset.CopyTo(buffer);
+                buffer.Position = 0;
+            }
+            Stream stream = buffer ?? asset;
             return decodeWidth > 0
                 ? Bitmap.DecodeToWidth(stream, decodeWidth, BitmapInterpolationMode.MediumQuality)
                 : new Bitmap(stream);
         }, ct);
 
+        if (bitmap == null) return;
         if (ct.IsCancellationRequested || GetSource(image) != url)
         {
             bitmap.Dispose();
@@ -364,16 +477,10 @@ public static class SmartImage
     /// </summary>
     private static async Task LoadLocalAsync(Image image, string url, int decodeWidth, CancellationToken ct)
     {
-        var path = ResolveLocalPath(url);
-        if (path == null || !File.Exists(path))
-        {
-            DisposeOwned(image);
-            image.Source = null;
-            return;
-        }
-
         var bitmap = await Task.Run(() =>
         {
+            var path = ResolveLocalPath(url);
+            if (path == null || !File.Exists(path)) return null;
             using var stream = new FileStream(
                 path, FileMode.Open, FileAccess.Read, FileShare.Read,
                 bufferSize: 4096, useAsync: false);
@@ -383,6 +490,7 @@ public static class SmartImage
                 : new Bitmap(stream);
         }, ct);
 
+        if (bitmap == null) return;
         if (ct.IsCancellationRequested || GetSource(image) != url)
         {
             bitmap.Dispose();

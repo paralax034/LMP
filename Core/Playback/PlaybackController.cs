@@ -20,7 +20,7 @@ public sealed partial class PlaybackController : IDisposable
 
     private readonly PlaybackEngine _audio;
     private readonly LibraryService _library;
-    private readonly YoutubeProvider? _youtube;
+    private readonly IRadioMetadataProvider _radioProvider;
     private readonly CookieAuthService? _auth;
     private readonly TrackRegistry? _trackRegistry;
     private readonly PlaylistSyncService? _playlistSync;
@@ -62,6 +62,7 @@ public sealed partial class PlaybackController : IDisposable
     private void HandleOwnerProjectionChanged()
     {
         var scope = _trackRegistry?.CaptureOwnerScope();
+        ClearDirectionMemory();
         EndRadio();
         if (ReferenceEquals(Interlocked.Exchange(ref _lastOwnerProjection, scope), scope)) return;
         CancelPendingLiveSync(revokedOnly: true);
@@ -105,6 +106,7 @@ public sealed partial class PlaybackController : IDisposable
     public bool ShuffleEnabled => _audio.ShuffleEnabled;
 
     public int QueueCount => _audio.Queue.Count;
+    internal bool CanEnqueueNext(IReadOnlyList<TrackInfo> selection) => !_disposed && _audio.CanEnqueueNext(selection);
 
     /// <summary>
     /// Zero-based index of the currently active track inside <see cref="Queue"/>, or -1 if none.
@@ -199,7 +201,7 @@ public sealed partial class PlaybackController : IDisposable
     public PlaybackController(
         PlaybackEngine audio,
         LibraryService library,
-        YoutubeProvider? youtube = null,
+        IRadioMetadataProvider radioProvider,
         CookieAuthService? auth = null,
         TrackRegistry? trackRegistry = null,
         PlaylistSyncService? playlistSync = null,
@@ -207,7 +209,7 @@ public sealed partial class PlaybackController : IDisposable
     {
         _audio = audio;
         _library = library;
-        _youtube = youtube;
+        _radioProvider = radioProvider;
         _auth = auth;
         _trackRegistry = trackRegistry;
         _lastOwnerProjection = _trackRegistry?.CaptureOwnerScope();
@@ -376,8 +378,6 @@ public sealed partial class PlaybackController : IDisposable
         lock (_radioGate)
         {
             var previousMode = _audio.RepeatMode;
-            var (station, track) = _audio.CaptureRadioMemoryContext();
-            var owner = RadioOwner;
             newMode = previousMode switch
             {
                 RepeatMode.None => RepeatMode.All,
@@ -386,12 +386,6 @@ public sealed partial class PlaybackController : IDisposable
             };
 
             _audio.RepeatMode = newMode;
-            var (committed, current) = _audio.CaptureRadioMemoryContext();
-            if (newMode == RepeatMode.One && station != null && track != null && owner == RadioOwner &&
-                station.StationId == committed?.StationId && track.Id == current?.Id &&
-                !_audio.IsRadioExcluded(station.StationId, owner, track.Id) &&
-                _radioMemory.RecordRepeat(station, owner, track))
-                PublishRadio();
         }
         _library.UpdateSettings(s => s.RepeatMode = newMode);
         RefreshNavigationCapabilities();
@@ -403,7 +397,7 @@ public sealed partial class PlaybackController : IDisposable
     /// <summary>
     /// Validates, registers, and adds a range of unique tracks to the playback queue.
     /// </summary>
-    public int EnqueueRangeUnique(IEnumerable<TrackInfo> tracks)
+    public int EnqueueRangeUnique(IEnumerable<TrackInfo> tracks, bool playNext = false)
     {
         if (_disposed || tracks is null) return 0;
 
@@ -420,7 +414,10 @@ public sealed partial class PlaybackController : IDisposable
             }
         }
 
-        return _audio.EnqueueRangeUnique(materialized);
+        if (!playNext) return _audio.EnqueueRangeUnique(materialized);
+        int placed = _audio.EnqueueNext(materialized);
+        MaintainRadioAfterQueueEdit(placed != 0);
+        return placed;
     }
 
     /// <summary>
@@ -438,7 +435,7 @@ public sealed partial class PlaybackController : IDisposable
         lock (_radioGate)
         {
             var owner = RadioOwner;
-            var (station, current) = _audio.CaptureRadioMemoryContext();
+            var (station, current) = _audio.CaptureRadioRefillContext();
             if (_disposed || station == null || station.Owner != owner || current == null ||
                 !ShouldMaintainRadioAfterQueueEdit(changed, IsPlaying, IsPaused, QueueCount, CurrentQueueIndex)) return;
             // Removal and reordering are not taste signals. Maintain the short tail for this
@@ -658,19 +655,6 @@ public sealed partial class PlaybackController : IDisposable
         bool syncToCloud = _auth?.IsAuthenticated == true && _auth.State.DisplayId == scope.OwnerId &&
             _library.Settings.LikeSyncMode != LikeSyncMode.LocalOnly && _playlistSync != null;
 
-        var tickets = new Dictionary<string, RadioMemoryState.LikeTicket>(StringComparer.Ordinal);
-        lock (_radioGate)
-        {
-            if (!registry.IsOwnerScopeCurrent(scope, ct)) return;
-            var (station, current) = _audio.CaptureRadioMemoryContext();
-            var owner = RadioOwner;
-            if ((owner.ProfileId ?? "guest") == scope.OwnerId)
-                foreach (var track in targets)
-                    if ((station == null || !_audio.IsRadioExcluded(station.StationId, owner, track.Id)) &&
-                        _radioMemory.CaptureLike(station, owner, track, current?.Id) is { } ticket)
-                        tickets[track.Id] = ticket;
-        }
-
         bool acquired = false;
         try
         {
@@ -682,26 +666,12 @@ public sealed partial class PlaybackController : IDisposable
                 () => !_disposed && registry.IsOwnerScopeCurrent(scope, ct),
                 track => registry.ResolveLikeStateAsync(track, scope, ct),
                 (canonical, target) => _library.SetLikeStateAsync(canonical, target, scope, ct,
-                    syncToCloud ? (actual, previous) => _playlistSync?.AdmitLikeMutationForOwner(scope.OwnerId, actual.Id, target, previous) : null),
-                (canonical, _, targetLiked) =>
-                {
-                    if (!tickets.TryGetValue(canonical.Id, out var completed)) return;
-                    lock (_radioGate)
-                    {
-                        if (_disposed || !registry.IsOwnerScopeCurrent(scope, ct)) return;
-                        var (station, _) = _audio.CaptureRadioMemoryContext();
-                        var owner = RadioOwner;
-                        if ((station == null || !_audio.IsRadioExcluded(station.StationId, owner, canonical.Id)) &&
-                            _radioMemory.CompleteLike(completed, station, owner, canonical, targetLiked, canonical.IsLiked))
-                            PublishRadio();
-                    }
-                }).ConfigureAwait(false);
+                    syncToCloud ? (actual, previous) => _playlistSync?.AdmitLikeMutationForOwner(scope.OwnerId, actual.Id, target, previous) : null))
+                .ConfigureAwait(false);
         }
         finally
         {
             if (acquired) _likeGestureGate.Release();
-            lock (_radioGate)
-                foreach (var ticket in tickets.Values) _radioMemory.DropLike(ticket);
         }
     }
 
@@ -709,7 +679,7 @@ public sealed partial class PlaybackController : IDisposable
     // an audio engine, auth service, database, or network client.
     internal static async Task ApplyOwnerLikeGestureAsync(IReadOnlyList<TrackInfo> targets,
         Func<bool> isScopeCurrent, Func<TrackInfo, ValueTask<TrackInfo?>> resolve,
-        Func<TrackInfo, bool, Task<bool>> commit, Action<TrackInfo, bool, bool> accepted)
+        Func<TrackInfo, bool, Task<bool>> commit, Action<TrackInfo, bool, bool>? accepted = null)
     {
         if (targets.Count == 0 || !isScopeCurrent()) return;
         var canonical = new TrackInfo[targets.Count];
@@ -731,7 +701,7 @@ public sealed partial class PlaybackController : IDisposable
             bool committed = await commit(track, targetLiked).ConfigureAwait(false);
             // The first accepted operation may finish under its original owner. Never start a
             // subsequent one after owner revocation, including an A -> B -> A generation change.
-            if (committed) accepted(track, previousLiked, targetLiked);
+            if (committed) accepted?.Invoke(track, previousLiked, targetLiked);
             else return;
         }
     }
@@ -806,14 +776,6 @@ public sealed partial class PlaybackController : IDisposable
     {
         if (_disposed || playlist == null) return;
 
-        if (playlist.Id == LibraryService.LikedPlaylistId)
-        {
-            lock (_radioGate)
-            {
-                if (_radioMemory.RevokeUnliked(Station, RadioOwner)) PublishRadio();
-            }
-        }
-
         var source = _audio.QueueSource;
         if (source.Kind != QueueSourceKind.Playlist
             || !string.Equals(source.Id, playlist.Id, StringComparison.Ordinal))
@@ -829,11 +791,6 @@ public sealed partial class PlaybackController : IDisposable
     private void HandleTrackUpdated(TrackInfo track)
     {
         if (_disposed) return;
-
-        lock (_radioGate)
-        {
-            if (_radioMemory.RevokeUnliked(Station, RadioOwner, track)) PublishRadio();
-        }
 
         var source = _audio.QueueSource;
         if (!PlaybackEngine.ShouldSyncLikedOnTrackUpdated(source, track))
@@ -1005,6 +962,7 @@ public sealed partial class PlaybackController : IDisposable
     /// </summary>
     private void HandleTrackChanged(TrackInfo? track)
     {
+        lock (_radioGate) DropExpiredTuneRetryLocked();
         var previousId = Interlocked.Exchange(ref _lastTrackId, track?.Id);
 
         RefreshNavigationCapabilities();
@@ -1024,6 +982,7 @@ public sealed partial class PlaybackController : IDisposable
         _ = RecordRecentlyPlayedSafeAsync(track);
         lock (_radioGate)
         {
+            DropExpiredTuneRetryLocked();
             if (Station is not { } current || !IsNearRadioEnd(QueueCount, CurrentQueueIndex) || track.Id != CurrentTrack?.Id)
                 return;
             var owner = RadioOwner;
@@ -1048,14 +1007,12 @@ public sealed partial class PlaybackController : IDisposable
     {
         lock (_radioGate)
         {
+            DropExpiredTuneRetryLocked();
             var station = Station;
             var owner = RadioOwner;
-            SynchronizeFallbackLocked(station?.Owner == owner ? station : null);
-            if (!ReferenceEquals(_nextRadioRoundFromZero, station)) _nextRadioRoundFromZero = null;
             if (_deferredRefillStation != null &&
                 !CanRebaseFeedbackDemand(_deferredRefillStation, station, _deferredRefillSequence, _audio.ReplaceSequence, owner))
                 ClearDeferredRefillLocked();
-            if (_radioMemory.Synchronize(station, owner)) PublishRadio();
         }
         DetachRevokedPlaylistSource();
         QueueCountChanged?.Invoke(_audio.Queue.Count);
@@ -1271,7 +1228,6 @@ public sealed partial class PlaybackController : IDisposable
         _disposed = true;
         _auth?.OnAuthStateChanged -= HandleOwnerProjectionChanged;
         CancelRadioRequest();
-        lock (_radioGate) _radioMemory.Synchronize(null, RadioOwner);
 
         CancelPendingLiveSync();
 

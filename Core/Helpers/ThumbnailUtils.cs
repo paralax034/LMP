@@ -8,6 +8,9 @@ namespace LMP.Core.Helpers;
 /// </summary>
 public static class ThumbnailUtils
 {
+    internal static string GetDefaultVideoCover(string rawVideoId) =>
+        $"https://i.ytimg.com/vi/{rawVideoId}/mqdefault.jpg";
+
     /// <summary>
     /// Finds the cover image with the maximum resolution from a list of Thumbnail domain models.
     /// </summary>
@@ -16,7 +19,7 @@ public static class ThumbnailUtils
     {
         if (thumbnails.Count == 0)
         {
-            return fallbackVideoId != null ? $"https://i.ytimg.com/vi/{fallbackVideoId}/mqdefault.jpg" : "";
+            return fallbackVideoId != null ? GetDefaultVideoCover(fallbackVideoId) : "";
         }
 
         Thumbnail? best = null;
@@ -33,7 +36,7 @@ public static class ThumbnailUtils
             }
         }
 
-        return best?.Url ?? (fallbackVideoId != null ? $"https://i.ytimg.com/vi/{fallbackVideoId}/mqdefault.jpg" : "");
+        return best?.Url ?? (fallbackVideoId != null ? GetDefaultVideoCover(fallbackVideoId) : "");
     }
 
     /// <summary>
@@ -56,7 +59,7 @@ public static class ThumbnailUtils
             }
         }
 
-        return bestUrl ?? (fallbackVideoId != null ? $"https://i.ytimg.com/vi/{fallbackVideoId}/mqdefault.jpg" : "");
+        return bestUrl ?? (fallbackVideoId != null ? GetDefaultVideoCover(fallbackVideoId) : "");
     }
 
     /// <summary>

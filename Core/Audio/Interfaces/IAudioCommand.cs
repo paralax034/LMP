@@ -35,7 +35,8 @@ internal sealed record PlayCommand(
     int SessionId,
     TimeSpan? SeekPosition = null,
     CancellationToken ExternalCancellationToken = default,
-    TaskCompletionSource<bool>? Completion = null) : IAudioCommand;
+    TaskCompletionSource<bool>? Completion = null,
+    bool WaitForPreviousSource = false) : IAudioCommand;
 
 /// <summary>
 /// Command to completely stop playback.

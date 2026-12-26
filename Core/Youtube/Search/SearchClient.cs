@@ -22,16 +22,6 @@ public sealed class SearchClient(HttpClient http)
         return artists;
     }
 
-    /// <summary>Reads one music-song search page without following continuation tokens.</summary>
-    internal async Task<List<TrackInfo>> GetMusicSongPageAsync(string query, CancellationToken ct)
-    {
-        var response = await _controller.GetSearchResponseAsync(query, SearchFilter.MusicSong, null, ct)
-            .ConfigureAwait(false);
-        var items = new List<ISearchResult>(response.Videos.Count);
-        ProcessVideos(response.Videos, items, new HashSet<string>(StringComparer.Ordinal), isMusicContext: true);
-        return items.OfType<TrackInfo>().ToList();
-    }
-
     /// <summary>
     /// Returns batches of search results.
     /// </summary>

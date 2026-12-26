@@ -1,5 +1,6 @@
 <Styles xmlns="https://github.com/avaloniaui"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:ctrl="using:LMP.UI.Controls">
 
     <!-- TRACK ROW BASE -->
     <Style Selector="Border.track-row">
@@ -36,14 +37,13 @@
         <Setter Property="Transitions" Value="{x:Null}" />
     </Style>
 
-    <Style Selector="Border.track-row.menu-open">
-        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    <Style Selector="Border.track-row.menu-open, Border.track-row.menu-open:pointerover">
+        <Setter Property="BorderBrush" Value="{DynamicResource BgHighlightBrush}" />
         <Setter Property="Transitions" Value="{x:Null}" />
     </Style>
 
-    <Style Selector="Border.track-row.menu-open:pointerover">
-        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
-        <Setter Property="Transitions" Value="{x:Null}" />
+    <Style Selector="MenuItem.track-remove:pointerover, MenuItem.track-remove:focus-visible, MenuItem.track-remove:pointerover > PathIcon">
+        <Setter Property="Foreground" Value="{DynamicResource SystemErrorBrush}" />
     </Style>
 
     <Style
@@ -87,14 +87,30 @@
     </Style>
 
     <!-- COVER BUTTON -->
-    <Style Selector="Button.cover-btn">
+    <!-- Compact row buttons avoid unrelated global Button style subscriptions. -->
+    <Style Selector="ctrl|TrackSurfaceButton">
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        <Setter Property="HorizontalContentAlignment" Value="Center" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="ctrl|TrackSurfaceButton.cover-btn:pointerover">
+        <Setter Property="Background" Value="{DynamicResource BgElevatedTransparentBrush}" />
+    </Style>
+    <Style Selector="ctrl|TrackSurfaceButton.cover-btn:pressed">
+        <Setter Property="Background" Value="{DynamicResource AccentTransparentBrush}" />
+    </Style>
+    <Style Selector="ctrl|TrackSurfaceButton:disabled">
+        <Setter Property="Opacity" Value="0.4" />
+        <Setter Property="Cursor" Value="Arrow" />
+    </Style>
+    <Style Selector="ctrl|TrackSurfaceButton.cover-btn">
         <Setter Property="Padding" Value="0" />
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
         <Setter Property="CornerRadius" Value="4" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
-            <ControlTemplate TargetType="Button">
+            <ControlTemplate TargetType="ctrl:TrackSurfaceButton">
                 <Border Background="{TemplateBinding Background}"
                     CornerRadius="{TemplateBinding CornerRadius}"
                     ClipToBounds="True">
@@ -125,12 +141,12 @@
             </Transitions>
         </Setter>
     </Style>
-    <Style Selector="Button.cover-btn:pointerover Border.cover-overlay">
+    <Style Selector="ctrl|TrackSurfaceButton.cover-btn:pointerover Border.cover-overlay">
         <Setter Property="Opacity" Value="1" />
     </Style>
 
     <!-- LIKE BUTTON -->
-    <Style Selector="Button.like-btn">
+    <Style Selector="ctrl|TrackSurfaceButton.like-btn">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderBrush" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
@@ -138,7 +154,7 @@
         <Setter Property="Padding" Value="0" />
         <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Template">
-            <ControlTemplate TargetType="Button">
+            <ControlTemplate TargetType="ctrl:TrackSurfaceButton">
                 <ContentPresenter Name="PART_ContentPresenter"
                     Background="Transparent"
                     Content="{TemplateBinding Content}"
@@ -152,7 +168,7 @@
         <Setter Property="Data" Value="{StaticResource Icon.HeartOutline}" />
         <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
     </Style>
-    <Style Selector="Button.like-btn:pointerover PathIcon.like-icon">
+    <Style Selector="ctrl|TrackSurfaceButton.like-btn:pointerover PathIcon.like-icon">
         <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
     </Style>
     <Style Selector="PathIcon.like-icon.is-liked">
@@ -161,7 +177,7 @@
     </Style>
 
     <!-- THREE DOTS BUTTON -->
-    <Style Selector="Button.more-btn">
+    <Style Selector="ctrl|TrackSurfaceButton.more-btn">
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="BorderBrush" Value="Transparent" />
         <Setter Property="BorderThickness" Value="0" />
@@ -177,7 +193,7 @@
             </Transitions>
         </Setter>
         <Setter Property="Template">
-            <ControlTemplate TargetType="Button">
+            <ControlTemplate TargetType="ctrl:TrackSurfaceButton">
                 <ContentPresenter Name="PART_ContentPresenter"
                     Background="Transparent"
                     Foreground="{TemplateBinding Foreground}"
@@ -187,17 +203,31 @@
             </ControlTemplate>
         </Setter>
     </Style>
-    <Style Selector="Border.track-row:pointerover Button.more-btn">
+    <Style Selector="Border.track-row:pointerover ctrl|TrackSurfaceButton.more-btn">
         <Setter Property="Opacity" Value="1" />
         <Setter Property="IsHitTestVisible" Value="True" />
     </Style>
-    <Style Selector="Button.more-btn:pointerover">
+    <Style Selector="ctrl|TrackSurfaceButton.more-btn:pointerover">
         <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
     </Style>
-    <Style Selector="Button.more-btn.active">
+    <Style Selector="ctrl|TrackSurfaceButton.more-btn.active">
         <Setter Property="Opacity" Value="1" />
         <Setter Property="IsHitTestVisible" Value="True" />
         <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+    </Style>
+
+    <Style Selector="ctrl|TrackSurfaceButton:focus-visible">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="ctrl|TrackSurfaceButton.cover-btn:focus-visible Border.cover-overlay">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="ctrl|TrackSurfaceButton.like-btn:focus-visible PathIcon.like-icon">
+        <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+    </Style>
+    <Style Selector="ctrl|TrackSurfaceButton.more-btn:focus-visible">
+        <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+        <Setter Property="IsHitTestVisible" Value="True" />
     </Style>
 
     <Style Selector="TextBlock.duration-text">
@@ -219,53 +249,6 @@
     <!-- DRAG & DROP INDICATORS -->
     <Style Selector="Border.track-row.dragging">
         <Setter Property="Opacity" Value="0.4" />
-    </Style>
-
-    <!-- LOADING DOTS -->
-    <Style Selector="TextBlock.loading-dot1">
-        <Style.Animations>
-            <Animation Duration="0:0:1.2" IterationCount="Infinite">
-                <KeyFrame Cue="0%">
-                    <Setter Property="Opacity" Value="0.2" />
-                </KeyFrame>
-                <KeyFrame Cue="25%">
-                    <Setter Property="Opacity" Value="1.0" />
-                </KeyFrame>
-                <KeyFrame Cue="100%">
-                    <Setter Property="Opacity" Value="0.2" />
-                </KeyFrame>
-            </Animation>
-        </Style.Animations>
-    </Style>
-    <Style Selector="TextBlock.loading-dot2">
-        <Style.Animations>
-            <Animation Duration="0:0:1.2" IterationCount="Infinite" Delay="0:0:0.2">
-                <KeyFrame Cue="0%">
-                    <Setter Property="Opacity" Value="0.2" />
-                </KeyFrame>
-                <KeyFrame Cue="25%">
-                    <Setter Property="Opacity" Value="1.0" />
-                </KeyFrame>
-                <KeyFrame Cue="100%">
-                    <Setter Property="Opacity" Value="0.2" />
-                </KeyFrame>
-            </Animation>
-        </Style.Animations>
-    </Style>
-    <Style Selector="TextBlock.loading-dot3">
-        <Style.Animations>
-            <Animation Duration="0:0:1.2" IterationCount="Infinite" Delay="0:0:0.4">
-                <KeyFrame Cue="0%">
-                    <Setter Property="Opacity" Value="0.2" />
-                </KeyFrame>
-                <KeyFrame Cue="25%">
-                    <Setter Property="Opacity" Value="1.0" />
-                </KeyFrame>
-                <KeyFrame Cue="100%">
-                    <Setter Property="Opacity" Value="0.2" />
-                </KeyFrame>
-            </Animation>
-        </Style.Animations>
     </Style>
 
     <!-- SHARED HEADER STRIP -->

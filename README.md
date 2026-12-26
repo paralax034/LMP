@@ -6,7 +6,7 @@
 Launches in under a second, runs smoothly at 60–144+ FPS, and stays light on RAM.
 
 [![Runtime](https://img.shields.io/badge/.NET-11.0-512BD4?style=flat-square&logo=dotnet)](https://dotnet.microsoft.com/)
-[![UI Framework](https://img.shields.io/badge/Avalonia_UI-12.1-8A2BE2?style=flat-square)](https://avaloniaui.net/)
+[![UI Framework](https://img.shields.io/badge/Avalonia_UI-12.2.2-8A2BE2?style=flat-square)](https://avaloniaui.net/)
 [![Compilation](https://img.shields.io/badge/Compilation-Native_AOT-107C41?style=flat-square)](https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-0078D6?style=flat-square&logo=windows)](https://microsoft.com/windows)
 [![License](https://img.shields.io/badge/License-MIT-333333?style=flat-square)](LICENSE)
@@ -68,6 +68,12 @@ Most desktop music players are basically web browsers wrapped in Electron. **LMP
 
 <br/>
 
+### Radio & Discovery
+
+- Start a station from a track or playlist. In the queue, switch the station to another track without interrupting the song already playing.
+- Choose up to three compatible styles to steer recommendations, or leave **Mix** selected. The station can load more tracks as the queue plays.
+- The queue tells you when no new tracks are available, when a style isn’t supported, or when a request failed and you can retry.
+
 ### Sync, Queue & Discord Rich Presence
 
 - **Two-Way YouTube Sync:** Keep your playlists, Liked Songs, covers, and descriptions in sync with YouTube Music, complete with an easy conflict resolver.
@@ -100,8 +106,9 @@ Most desktop music players are basically web browsers wrapped in Electron. **LMP
 
 - **Compilation:** Fully trimmed **Native AOT** (`.NET 11`, `PublishAot=true`, `TrimMode=full`) with zero runtime reflection or JIT overhead.
 - **Audio & DSP:** Direct Windows **WASAPI** (Shared Paced Zero-Copy), `libopus` (`Concentus`) & `SharpJaad.AAC`, lock-free SPSC `LockFreeRingBuffer<float>`, 16-lane Mid/Side SIMD (`AVX2`/`FMA`/`SSE`) `AudioSpectrumAnalyzer`, Cytomic SVF `EqualizerProcessor`, `EbuR128Analyzer`, `TruePeakLimiter`, and windowed-sinc resampler.
+- **UI:** Avalonia UI 12.2.2 with AsyncImageLoader.Avalonia 4.0.0 for cover art.
 - **Rendering:** Render-thread `CompositionCustomVisualHandler` + SkiaSharp `SKRuntimeEffect` (SkSL) shaders with zero UI-thread wakeups.
-- **Data, Sync & Bypass:** Parameterized ADO.NET SQLite (WAL), `MemoryPack` binary cache, `CommunityToolkit.Mvvm` source generators, persistent Cloud Outbox, and embedded `QuickJS` (`quickjs_bridge.dll`) + `Acornima` AST solver for `sig`, `n-token`, and `poToken` (BotGuard).
+- **Data, Sync & Bypass:** Parameterized ADO.NET SQLite (WAL), `MemoryPack` binary cache, `CommunityToolkit.Mvvm` source generators, persistent Cloud Outbox, and embedded `QuickJS` (`quickjs_bridge.dll`) + `Acornima 1.9.6` AST solver for `sig`, `n-token`, and `poToken` (BotGuard).
 
 </details>
 
@@ -111,7 +118,7 @@ Most desktop music players are basically web browsers wrapped in Electron. **LMP
 
 **Portable:** Download `LMP-Release-latest.7z` from [**dev**](https://github.com/paralax034/LMP/releases/dev), extract, and run `LMP.exe`.
 
-**From Source** (Windows 10/11 x64, .NET 11.0 SDK, Python 3.10+, VS Build Tools C++):
+**From Source** (Windows 10/11 x64, .NET SDK 11.0.101, Python 3.10+, VS Build Tools C++):
 
 ```bash
 git clone https://github.com/paralax034/LMP.git
@@ -168,6 +175,12 @@ python build.py publish
 
 <br/>
 
+### Радио и рекомендации
+
+- Запустите радио от трека или плейлиста. В очереди можно выбрать другой трек как основу станции, не прерывая текущую песню.
+- Выберите до трёх совместимых стилей или оставьте «Микс». По мере воспроизведения радио может добавлять новые рекомендации в очередь.
+- В очереди видно, закончились ли новые рекомендации, не поддерживается ли выбранный стиль или запрос не прошёл и его можно повторить.
+
 ### Синхронизация, очередь и Discord
 
 - **Двусторонний синк с YouTube Music:** Синхронизация плейлистов, «Понравившихся», обложек и описаний с удобным окном выбора при конфликтах.
@@ -200,8 +213,9 @@ python build.py publish
 
 - **Компиляция:** Полный **Native AOT** (`.NET 11`, `PublishAot=true`, `TrimMode=full`) без JIT и рефлексии.
 - **Аудио и DSP:** Прямой **WASAPI** (Shared Paced Zero-Copy), `libopus` (`Concentus`) и `SharpJaad.AAC`, неблокирующий `LockFreeRingBuffer<float>`, 16-канальный Mid/Side SIMD (`AVX2`/`FMA`/`SSE`) анализатор спектра, `EqualizerProcessor` (Cytomic SVF), `EbuR128Analyzer`, `TruePeakLimiter` и оконный sinc-ресэмплер.
+- **Интерфейс:** Avalonia UI 12.2.2 и AsyncImageLoader.Avalonia 4.0.0 для обложек.
 - **Рендеринг:** Поток композитора `CompositionCustomVisualHandler` + шейдеры SkiaSharp `SKRuntimeEffect` (SkSL) без нагрузки на UI-поток.
-- **Данные и сеть:** Параметризованный ADO.NET SQLite (WAL), бинарный кэш `MemoryPack`, `CommunityToolkit.Mvvm` Source Generators, Cloud Outbox и встроенный `QuickJS` (`quickjs_bridge.dll`) + AST-анализатор `Acornima` для `sig`, `n-token` и `poToken` (BotGuard).
+- **Данные и сеть:** Параметризованный ADO.NET SQLite (WAL), бинарный кэш `MemoryPack`, `CommunityToolkit.Mvvm` Source Generators, Cloud Outbox и встроенный `QuickJS` (`quickjs_bridge.dll`) + AST-анализатор `Acornima 1.9.6` для `sig`, `n-token` и `poToken` (BotGuard).
 
 </details>
 
@@ -211,7 +225,7 @@ python build.py publish
 
 **Готовая сборка:** Скачайте `LMP-Release-latest.7z` из [**dev**](https://github.com/paralax034/LMP/releases/dev), распакуйте и запустите `LMP.exe`.
 
-**Из исходников** (Windows 10/11 x64, .NET 11.0 SDK, Python 3.10+, VS Build Tools C++):
+**Из исходников** (Windows 10/11 x64, .NET SDK 11.0.101, Python 3.10+, VS Build Tools C++):
 
 ```bash
 git clone https://github.com/paralax034/LMP.git

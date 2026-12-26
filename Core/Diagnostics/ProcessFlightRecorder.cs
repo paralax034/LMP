@@ -18,6 +18,12 @@ public sealed unsafe partial class ProcessFlightRecorder : IDisposable
     private const int PollIntervalMs = 1_000;
     private const int HeartbeatEveryTicks = 15;
 
+    [Flags]
+    private enum SpikeCause { None = 0, Cpu = 1, Ui = 2, Alloc = 4, Switches = 8, Faults = 16, Io = 32, Gpu = 64 }
+    private int _lastAutomationWarning;
+    private SpikeCause _lastAutomationCause;
+    private uint _lastAutomationThread;
+
     // Spike Detector threshold triggers
     private const double SpikeCpuPercentThreshold = 15.0;
     private const double SpikeUiLatencyMsThreshold = 35.0;
@@ -499,14 +505,16 @@ public sealed unsafe partial class ProcessFlightRecorder : IDisposable
         int gen1Delta = gen1 - _prevGen1;
         int gen2Delta = gen2 - _prevGen2;
 
-        bool isSpike =
-            cpuTotalPercent >= SpikeCpuPercentThreshold ||
-            uiLatencyMs >= SpikeUiLatencyMsThreshold ||
-            allocMbPerSec >= SpikeAllocMbPerSecThreshold ||
-            ctxSwitchesDeltaProc >= SpikeContextSwitchesDeltaThreshold ||
-            hardFaultsDelta >= SpikeHardFaultsDeltaThreshold ||
-            (readBytesDelta + writeBytesDelta) >= SpikeIoDeltaBytesThreshold ||
-            (gpuSample.IsValid && gpuSample.MaxEnginePercent >= SpikeGpuPercentThreshold);
+        SpikeCause cause = SpikeCause.None;
+        if (cpuTotalPercent >= SpikeCpuPercentThreshold) cause |= SpikeCause.Cpu;
+        if (uiLatencyMs >= SpikeUiLatencyMsThreshold) cause |= SpikeCause.Ui;
+        if (allocMbPerSec >= SpikeAllocMbPerSecThreshold) cause |= SpikeCause.Alloc;
+        if (ctxSwitchesDeltaProc >= SpikeContextSwitchesDeltaThreshold) cause |= SpikeCause.Switches;
+        if (hardFaultsDelta >= SpikeHardFaultsDeltaThreshold) cause |= SpikeCause.Faults;
+        if (readBytesDelta + writeBytesDelta >= SpikeIoDeltaBytesThreshold) cause |= SpikeCause.Io;
+        if (gpuSample.IsValid && gpuSample.MaxEnginePercent >= SpikeGpuPercentThreshold) cause |= SpikeCause.Gpu;
+        bool isSpike = cause != SpikeCause.None;
+        if (!isSpike) _lastAutomationCause = SpikeCause.None;
 
         bool isHeartbeat = (tickCounter % HeartbeatEveryTicks) == 0;
 
@@ -529,11 +537,21 @@ public sealed unsafe partial class ProcessFlightRecorder : IDisposable
                         $" | GPU:{gpuSample.MaxEnginePercent:F1}%(3D:{gpuSample.Engine3dPercent:F1}% V:{gpuSample.DedicatedVramMb:F0}+{gpuSample.SharedVramMb:F0}MB)")
                     : string.Empty;
 
-                Log.Warn(string.Create(CultureInfo.InvariantCulture,
-                    $"[PerfSpike] CPU:{cpuTotalPercent:F2}% (U:{cpuUserPercent:F2}% K:{cpuKernelPercent:F2}% dCyc:{FormatShortCount(cyclesDeltaProc)}){gpuInline} | " +
-                    $"UI:{uiLatencyMs:F1}ms | Alloc:{allocMbPerSec:F1}MB/s (Priv:{privateBytes / (1024.0 * 1024.0):F1}MB WS:{proc->WorkingSetSize / (1024.0 * 1024.0):F1}MB) | " +
-                    $"dCtxSw:{ctxSwitchesDeltaProc} | dIO R:{readBytesDelta / 1024}KB W:{writeBytesDelta / 1024}KB | " +
-                    $"TopThr:#{topTid}[{topMod}] dCyc:{FormatShortCount(topTidCycles)}"));
+                // Coalesce only identical UIA churn. Keep the full per-second telemetry below.
+                bool automation = topMod.StartsWith("UIAutomationCore.dll", StringComparison.OrdinalIgnoreCase) &&
+                    (cause & ~(SpikeCause.Alloc | SpikeCause.Switches)) == 0;
+                if (!automation || _lastAutomationCause != cause || _lastAutomationThread != topTid ||
+                    tickCounter - _lastAutomationWarning >= 30)
+                {
+                    _lastAutomationCause = automation ? cause : SpikeCause.None;
+                    _lastAutomationThread = topTid;
+                    _lastAutomationWarning = tickCounter;
+                    Log.Warn(string.Create(CultureInfo.InvariantCulture,
+                        $"[PerfSpike] Cause:{cause} | CPU:{cpuTotalPercent:F2}% (U:{cpuUserPercent:F2}% K:{cpuKernelPercent:F2}% dCyc:{FormatShortCount(cyclesDeltaProc)}){gpuInline} | " +
+                        $"UI:{uiLatencyMs:F1}ms | Alloc:{allocMbPerSec:F1}MB/s (Priv:{privateBytes / (1024.0 * 1024.0):F1}MB WS:{proc->WorkingSetSize / (1024.0 * 1024.0):F1}MB) | " +
+                        $"dCtxSw:{ctxSwitchesDeltaProc} | dIO R:{readBytesDelta / 1024}KB W:{writeBytesDelta / 1024}KB | " +
+                        $"TopThr:#{topTid}[{topMod}] dCyc:{FormatShortCount(topTidCycles)}"));
+                }
             }
 
             sb.Clear();

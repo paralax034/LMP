@@ -2,6 +2,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:vm="using:LMP.UI.Features.Library"
              xmlns:controls="using:LMP.UI.Controls"
+             xmlns:ir="using:Avalonia.Controls"
              x:Class="LMP.UI.Features.Library.LibraryView"
              x:DataType="vm:LibraryViewModel"
              x:Name="LibraryRoot">
@@ -90,7 +91,18 @@
         <!--            PLAYLIST CARD STYLES            -->
         <!-- ========================================== -->
 
-        <Style Selector="Button.playlist-card-inner">
+        <Style Selector="controls|LibraryCardButton.playlist-card-inner">
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="Template">
+                <ControlTemplate TargetType="controls:LibraryCardButton">
+                    <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="{TemplateBinding CornerRadius}" ClipToBounds="True">
+                        <ContentPresenter Name="PART_ContentPresenter" Content="{TemplateBinding Content}"
+                                          ContentTemplate="{TemplateBinding ContentTemplate}" Foreground="{TemplateBinding Foreground}"
+                                          HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
+                    </Border>
+                </ControlTemplate>
+            </Setter>
             <Setter Property="Width" Value="220" />
             <Setter Property="Height" Value="320" />
             <Setter Property="Margin" Value="10" />
@@ -111,18 +123,24 @@
         </Style>
 
         <Style
-            Selector="Button.playlist-card-inner:pointerover /template/ ContentPresenter#PART_ContentPresenter,
-                         Button.playlist-card-inner.is-active /template/ ContentPresenter#PART_ContentPresenter,
-                         Button.playlist-card-inner.menu-open /template/ ContentPresenter#PART_ContentPresenter">
+            Selector="controls|LibraryCardButton.playlist-card-inner:pointerover /template/ ContentPresenter#PART_ContentPresenter,
+                         controls|LibraryCardButton.playlist-card-inner.is-active /template/ ContentPresenter#PART_ContentPresenter,
+                         controls|LibraryCardButton.playlist-card-inner.menu-open /template/ ContentPresenter#PART_ContentPresenter">
             <Setter Property="Background" Value="Transparent" />
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
         </Style>
 
         <Style
-            Selector="Button.playlist-card-inner:pointerover,
-                         Button.playlist-card-inner.is-active,
-                         Button.playlist-card-inner.menu-open">
+            Selector="controls|LibraryCardButton.playlist-card-inner:pointerover,
+                         controls|LibraryCardButton.playlist-card-inner.is-active,
+                         controls|LibraryCardButton.playlist-card-inner.menu-open,
+                         controls|LibraryCardButton.playlist-card-inner:focus-visible">
             <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+        </Style>
+
+        <Style Selector="controls|LibraryCardButton:disabled">
+            <Setter Property="Opacity" Value="0.4" />
+            <Setter Property="Cursor" Value="Arrow" />
         </Style>
 
         <Style Selector="Border.card-info">
@@ -143,7 +161,7 @@
             <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
         </Style>
 
-        <Style Selector="Button.playlist-card-inner:pointerover TextBlock.card-title">
+        <Style Selector="controls|LibraryCardButton.playlist-card-inner:pointerover TextBlock.card-title">
             <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
         </Style>
 
@@ -171,22 +189,19 @@
                 </MenuItem.Icon>
             </MenuItem>
 
-            <MenuItem IsVisible="{Binding !RadioActive}" Header="{Binding L[Track_StartRadio]}" Command="{Binding RadioCommand}">
+            <MenuItem AutomationProperties.Name="{Binding StartRadioMenuLabel}">
+                <MenuItem.Header>
+                    <Button Classes="link-btn" Focusable="False" Padding="0,5,8,5" Margin="0,-5,0,-5"
+                            Content="{Binding StartRadioMenuLabel}" Command="{Binding RadioCommand}"
+                            Click="OnQuickRadioClick" />
+                </MenuItem.Header>
                 <MenuItem.Icon>
                     <PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" />
                 </MenuItem.Icon>
-            </MenuItem>
-            <MenuItem Header="{Binding L[Radio_Label]}" IsVisible="{Binding RadioActive}">
-                <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" /></MenuItem.Icon>
-                <MenuItem Header="{Binding L[Radio_AddSource]}" Command="{Binding AddRadioSourceCommand}" IsVisible="{Binding !PlaylistIsSource}">
-                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistPlus}" Width="16" Height="16" /></MenuItem.Icon>
-                </MenuItem>
-                <MenuItem IsEnabled="{Binding CanRemoveRadioSources}" Header="{Binding L[Radio_RemoveSource]}" Command="{Binding RemoveRadioSourceCommand}" IsVisible="{Binding PlaylistIsSource}">
-                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.PlaylistRemove}" Width="16" Height="16" /></MenuItem.Icon>
-                </MenuItem>
-                <MenuItem Header="{Binding L[Radio_New]}" Command="{Binding RadioCommand}">
-                    <MenuItem.Icon><PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" /></MenuItem.Icon>
-                </MenuItem>
+                <MenuItem.ItemsSource>
+                    <controls:RadioStyleMenuItems Command="{CompiledBinding RadioCommand}"
+                        ShowAuthenticated="{CompiledBinding ShowFamiliarRadioStyle}" />
+                </MenuItem.ItemsSource>
             </MenuItem>
 
             <MenuItem Header="{Binding L[Playlist_Open]}"
@@ -342,22 +357,20 @@
         <!-- ROW 2: CONTENT (Permanently accessible to LayoutManager, without hiding the scroller) -->
         <Grid Grid.Row="2" Margin="0,8,0,0">
 
-            <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+            <ScrollViewer x:Name="LibraryScroll" HorizontalScrollBarVisibility="Disabled" ScrollChanged="OnLibraryScrollChanged">
                 <StackPanel Margin="24,0,24,100">
-                    <ItemsControl ItemsSource="{Binding Playlists}">
-                        <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate>
-                                <WrapPanel Orientation="Horizontal" HorizontalAlignment="Center" />
-                            </ItemsPanelTemplate>
-                        </ItemsControl.ItemsPanel>
-
-                       <ItemsControl.ItemTemplate>
+                    <ir:ItemsRepeater x:Name="PlaylistRepeater" ItemsSource="{Binding Playlists}" VerticalCacheLength="0.35" HorizontalCacheLength="0" ElementClearing="OnPlaylistElementClearing">
+                        <ir:ItemsRepeater.Layout>
+                            <UniformGridLayout Orientation="Horizontal" MinItemWidth="240" MinItemHeight="340" ItemsJustification="Center" ItemsStretch="None" />
+                        </ir:ItemsRepeater.Layout>
+                        <ir:ItemsRepeater.ItemTemplate>
                             <DataTemplate x:DataType="vm:PlaylistCardViewModel">
-                                <Button Classes="playlist-card-inner"
+                                <controls:LibraryCardButton Classes="playlist-card-inner"
                                         Classes.is-active="{Binding IsActive}"
                                         Classes.is-liked="{Binding IsLikedPlaylist}"
                                         Classes.menu-open="{Binding IsMenuOpen}"
                                         Command="{Binding OpenCommand}"
+                                        KeyDown="OnPlaylistKeyDown"
                                         ContextFlyout="{StaticResource SharedPlaylistCardFlyout}">
 
                                     <Grid RowDefinitions="220,*">
@@ -436,28 +449,28 @@
                                                               Width="12" Height="12"
                                                               Foreground="{DynamicResource TextMutedBrush}"
                                                               IsVisible="{Binding IsPrivate}"
-                                                              ToolTip.Tip="{Binding L[Playlist_Private_Tooltip],TargetNullValue=''}" />
+                                                              ToolTip.Tip="{DynamicResource L10n.Playlist_Private_Tooltip}" />
 
                                                     <PathIcon Data="{StaticResource Icon.Link}"
                                                               Width="12" Height="12"
                                                               Foreground="{DynamicResource TextMutedBrush}"
                                                               IsVisible="{Binding IsUnlisted}"
-                                                              ToolTip.Tip="{Binding L[Playlist_Unlisted_Tooltip],TargetNullValue=''}" />
+                                                              ToolTip.Tip="{DynamicResource L10n.Playlist_Unlisted_Tooltip}" />
 
                                                     <PathIcon
                                                         Data="{StaticResource Icon.CloudCheck}"
                                                         Width="12" Height="12"
                                                         Foreground="{DynamicResource TextMutedBrush}"
                                                         IsVisible="{Binding HasCloudSource}"
-                                                        ToolTip.Tip="{Binding L[Playlist_Synced_Tooltip],TargetNullValue=''}" />
+                                                        ToolTip.Tip="{DynamicResource L10n.Playlist_Synced_Tooltip}" />
                                                 </StackPanel>
                                             </StackPanel>
                                         </Border>
                                     </Grid>
-                                </Button>
+                                </controls:LibraryCardButton>
                             </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                        </ir:ItemsRepeater.ItemTemplate>
+                    </ir:ItemsRepeater>
 
                     <StackPanel IsVisible="{Binding !HasPlaylists}" HorizontalAlignment="Center"
                                 Margin="0,60,0,0">

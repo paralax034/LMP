@@ -1,60 +1,48 @@
+using LMP.Core.Youtube.Music;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace LMP.UI.Features.Queue;
 
-/// <summary>Presentation only; the original radio source remains the command parameter.</summary>
-public sealed record RadioSourceDisplay(RadioSource Source, Guid StationId, RadioOwnerContext Owner, string Subtitle, string Help, string RemoveLabel, bool CanRemove,
-    bool IsPendingAddition, bool IsPendingRemoval)
+public sealed partial class RadioChipDisplay(string key, Guid stationId, RadioOwnerContext owner) : ObservableObject
 {
-    public string Title => Source.Title;
-    public string? Cover => Source.Cover;
-    public bool IsArtist => Source.Kind == RadioSourceKind.Artist;
-    public bool IsPlaylist => Source.Kind == RadioSourceKind.Playlist;
-    public bool IsTrack => !IsArtist && !IsPlaylist;
-    public double CoverOpacity => IsPendingRemoval ? 0.48 : IsPendingAddition ? 0.82 : 1;
-    public string Tooltip => $"{Title}\n{Subtitle}\n{Help}";
+    public string Key { get; } = key;
+    public Guid StationId { get; } = stationId;
+    public RadioOwnerContext Owner { get; } = owner;
+    [ObservableProperty] public partial string Label { get; internal set; } = string.Empty;
+    [ObservableProperty] public partial string? Tooltip { get; internal set; }
+    [ObservableProperty] public partial string HintTitle { get; internal set; } = string.Empty;
+    public bool HasHintDetail => HintDetail.Length != 0;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasHintDetail))] public partial string HintDetail { get; internal set; } = string.Empty;
+    public bool HasOrigin => Origin.Length != 0;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HasOrigin))] public partial string Origin { get; internal set; } = string.Empty;
+    [ObservableProperty] public partial bool FromServer { get; internal set; }
+    [ObservableProperty] public partial bool Frequent { get; internal set; }
+    [ObservableProperty] public partial bool IsActive { get; internal set; }
+    [ObservableProperty] public partial bool IsPending { get; internal set; }
+    internal YtmRadioChip Chip { get; set; } = YtmRadioFilterCatalog.DefaultAllChip;
 }
-
-/// <summary>A lightweight menu token; never retains a queue, source plan or track after the popup closes.</summary>
-public sealed record RadioTuneTarget(string TrackId, Guid StationId, long Version, RadioOwnerContext Owner);
-
 public sealed record RadioEndTarget(Guid StationId, RadioOwnerContext Owner);
-
-internal sealed record RadioSourceReorderGesture(PlaybackController.RadioSourceReorderTicket Ticket,
-    IReadOnlyList<RadioSourceDisplay> Displays, int SourceIndex);
-
-/// <summary>Immutable popup row retaining the original station-memory token, never a reconstructed source.</summary>
-public sealed record RadioMemoryDisplay(RadioMemoryItem Item, string Detail, string Hint, string ActionLabel, bool CanRestore)
+public sealed record RadioExcludedDisplay(RadioExcludedTrack? Item, RadioDirectionExclusion? DirectionItem,
+    RadioNegativeUndoTicket? UndoTicket, string Detail, string ActionLabel, string Hint)
 {
-    public string Title => Item.Source.Title;
-    public string? Cover => Item.Source.Cover;
-    public bool IsArtist => Item.Source.Kind == RadioSourceKind.Artist;
-    public bool IsPlaylist => Item.Source.Kind == RadioSourceKind.Playlist;
-    public bool ShowTooltipDetail => !string.IsNullOrWhiteSpace(Detail) && !string.Equals(Detail, Hint, StringComparison.Ordinal);
-    public string Tooltip => $"{Title}\n{Hint}";
-    public string ActionName => $"{ActionLabel}: {Title}";
-}
-
-public sealed record RadioExcludedDisplay(RadioExcludedTrack Item, string Detail, string ActionLabel, string Hint)
-{
-    public string Title => Item.Track.Title;
-    public string? Cover => Item.Track.ThumbnailUrl;
+    internal object Token => (object?)DirectionItem ?? Item!;
+    public bool CanUndo => UndoTicket != null;
+    public string Title => DirectionItem?.Title ?? Item!.Track.Title;
+    // A persisted decision stores only a title and an ID. Do not mask the actual cover on a live row.
+    public string? Cover => Item?.Track is { HasThumbnail: true } live ? live.ThumbnailUrl :
+        DirectionItem?.Track is { HasThumbnail: true } remembered ? remembered.ThumbnailUrl :
+        (DirectionItem?.Track ?? Item?.Track) is { } track && RadioAnchor.IsUsableSeed(track)
+            ? ThumbnailUtils.GetDefaultVideoCover(track.GetRawId()) : null;
     public string Tooltip => $"{Title}\n{Detail}\n{Hint}";
     public string ActionName => $"{ActionLabel}: {Title}";
 }
 
-public sealed record RadioMemoryMenu(Guid StationId, RadioOwnerContext Owner, bool CanRestore,
-    IReadOnlyList<RadioMemoryDisplay> RemovedSources, IReadOnlyList<RadioMemoryDisplay> TrackSuggestions,
-    IReadOnlyList<RadioExcludedDisplay> ExcludedTracks, string RemovedHeader, string SuggestionsHeader,
-    string ExcludedHeader, string UnavailableHint)
+public sealed record RadioMemoryMenu(Guid StationId, RadioOwnerContext Owner, IReadOnlyList<RadioExcludedDisplay> ExcludedTracks, string ExcludedHeader)
 {
-    public bool HasRemoved => RemovedSources.Count > 0;
-    public bool HasSuggestions => TrackSuggestions.Count > 0;
     public bool HasExcluded => ExcludedTracks.Count > 0;
-    public bool ShowUnavailableHint => !CanRestore && (HasRemoved || HasSuggestions);
 }
-
 /// <summary>
 /// ViewModel for the current playback queue screen.
 /// Synchronizes queue items, live playback telemetry, and source playlist navigation with <see cref="PlaybackController"/>.
@@ -65,8 +53,6 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     private readonly PlaylistEditService _editService;
     private readonly Action _syncQueueOnUiDelegate;
     private readonly Action _syncSourceStateOnUiDelegate;
-    private readonly Action _handleCurrentTrackChangedOnUiDelegate;
-    private readonly Action _ensureCurrentVisibleOnUiDelegate;
 
     private string? _activePlaylistId;
     private string? _lastStationTitle;
@@ -76,29 +62,29 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     private TimeSpan _totalQueueDuration;
     private long _lastRenderedPositionSecond = long.MinValue;
     private int _queueSyncPending;
-    private bool _isPageActive;
+    private volatile bool _isPageActive;
+    private long _scrollLifecycleRevision;
+    private string? _lastTrackEventId;
+    private string? _resumeReplayTrackId;
     private bool _isLivePositionSubscribed;
     private bool _disposed;
-    private RadioSourceDisplay[] _radioSourceDisplays = [];
-    private RadioSession? _sourceDisplayBasis;
-    private RadioSession? _sourceDisplayCommitted;
-    private RadioOwnerContext _sourceDisplayOwner;
-    private RadioMemorySnapshot _radioMemory = RadioMemorySnapshot.Empty;
+    private readonly System.Collections.ObjectModel.ObservableCollection<RadioChipDisplay> _radioChips = [];
     private RadioEndTarget? _radioMemoryScope;
     private IReadOnlyList<RadioExcludedTrack> _radioExclusions = [];
+    private IReadOnlyList<RadioDirectionExclusion> _radioDirectionExclusions = [];
     private RadioEndTarget? _radioIdentity;
 
     [ObservableProperty] public partial int CurrentTrackIndex { get; private set; } = -1;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(RadioHeaderStatusTooltip)), NotifyPropertyChangedFor(nameof(HeaderCurrentTrackNumber)),
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(HeaderCurrentTrackNumber)),
         NotifyPropertyChangedFor(nameof(ScrollToCurrentTooltip))]
     public partial string CurrentTrackNumberDisplay { get; private set; } = string.Empty;
     [ObservableProperty] public partial string FormattedElapsedDuration { get; private set; } = string.Empty;
     [ObservableProperty] public partial string FormattedRemainingDuration { get; private set; } = string.Empty;
     [ObservableProperty] public partial string FormattedTotalDuration { get; private set; } = string.Empty;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(RadioHeaderStatusTooltip))]
+    [ObservableProperty]
     public partial string QueueTimeTooltip { get; private set; } = string.Empty;
     [ObservableProperty] public partial double QueueProgressRatio { get; private set; }
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(ShowPlaylistHeader)), NotifyPropertyChangedFor(nameof(ShowPendingRadioTitle)),
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(ShowPlaylistHeader)),
         NotifyPropertyChangedFor(nameof(ShowQueueHeader))]
     public partial bool HasSourcePlaylist { get; private set; }
     [ObservableProperty] public partial bool IsQueueMixed { get; private set; }
@@ -125,125 +111,140 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     }
 
     public bool IsEmpty => TotalCount == 0;
-    public bool ShowQueueTracks => !IsEmpty && !IsFilterEmpty;
+    public bool IsStartingRadioFromQueue => PlayerControl.Work == RadioWork.Starting && !HasStation && !IsEmpty;
+    public bool ShowQueueTracks => !IsEmpty && !IsFilterEmpty && !IsStartingRadioFromQueue;
+    public bool ShowRadioStartingView => (IsEmpty && RadioBusy) || IsStartingRadioFromQueue;
+    public TrackInfo? PendingRadioSeedTrack => PlayerControl.PendingRadioSeedTrack ?? PlayerControl.CurrentTrack;
+    public bool HasPendingRadioSeed => ShowRadioStartingView && PendingRadioSeedTrack != null;
+    public string PendingRadioSeedTitle => PendingRadioSeedTrack?.Title ?? string.Empty;
+    public string PendingRadioSeedArtist => PendingRadioSeedTrack?.Author ?? string.Empty;
+    public string? PendingRadioSeedCover => PendingRadioSeedTrack?.ThumbnailUrl;
     public string HeaderCurrentTrackNumber => IsEmpty ? "0" : CurrentTrackNumberDisplay;
     public string ScrollToCurrentTooltip => $"{HeaderCurrentTrackNumber}/{TotalCount} · {L["Queue_ScrollToCurrent"]}";
-    public IReadOnlyList<RadioSource> RadioSources => PlayerControl.EditingStation?.Sources ?? [];
-    public IReadOnlyList<RadioSourceDisplay> RadioSourceDisplays => _radioSourceDisplays;
-    public bool ShowPlaylistHeader => HasSourcePlaylist && !HasStation && !ShowInitialHeaderStatus && !ShowPendingRadioTitle;
-    public bool ShowQueueHeader => !HasSourcePlaylist && !HasStation && !ShowInitialHeaderStatus && !ShowPendingRadioTitle;
-    public bool ShowPendingRadioTitle => ShowRadioStatus && !HasStation && IsEmpty;
-    public bool CanRemoveSource => RadioSources.Count > 1;
-    public bool CanReorderRadioSources => PlayerControl.CanReorderRadioSources;
-
-    internal RadioSourceReorderGesture? CaptureSourceReorder(RadioSourceDisplay display)
-    {
-        if (PlayerControl.CaptureRadioSourceReorder() is not { } ticket) return null;
-        var displays = _radioSourceDisplays;
-        var sources = ticket.Station.Sources;
-        if (displays.Length != sources.Count) return null;
-
-        int sourceIndex = -1;
-        for (int i = 0; i < displays.Length; i++)
-        {
-            var candidate = displays[i];
-            if (!ReferenceEquals(candidate.Source, sources[i]) || candidate.StationId != ticket.Station.StationId ||
-                candidate.Owner != ticket.Owner || candidate.IsPendingAddition || candidate.IsPendingRemoval)
-                return null;
-            if (ReferenceEquals(candidate, display)) sourceIndex = i;
-        }
-        return sourceIndex >= 0 ? new(ticket, displays, sourceIndex) : null;
-    }
-
-    internal bool IsSourceReorderCurrent(RadioSourceReorderGesture gesture) =>
-        ReferenceEquals(gesture.Displays, _radioSourceDisplays) &&
-        PlayerControl.CaptureRadioSourceReorder() is { } current &&
-        ReferenceEquals(current.Station, gesture.Ticket.Station) && current == gesture.Ticket;
-
-    internal bool TryCommitSourceReorder(RadioSourceReorderGesture gesture, int destinationIndex)
-    {
-        if ((uint)destinationIndex >= (uint)gesture.Displays.Count || destinationIndex == gesture.SourceIndex ||
-            !ReferenceEquals(gesture.Displays, _radioSourceDisplays)) return false;
-
-        if (!PlayerControl.TryReorderRadioSource(gesture.Ticket, gesture.Displays[gesture.SourceIndex].Source.Key, destinationIndex))
-            return false;
-
-        // Publish the exact new order before the drag preview is rendered at its old positions.
-        SyncRadioSourceDisplays();
-        OnPropertyChanged(nameof(CanReorderRadioSources));
-        return true;
-    }
-    public bool HasPendingSources => !ReferenceEquals(PlayerControl.EditingStation, PlayerControl.Station);
-    public RadioMemorySnapshot RadioMemory => _radioMemory;
+    public IReadOnlyList<RadioChipDisplay> RadioChipDisplay => _radioChips;
+    public bool ShowPlaylistHeader => !IsEmpty && HasSourcePlaylist && !ShowRadioTitle;
+    public bool ShowQueueHeader => !HasSourcePlaylist && !ShowRadioTitle;
+    public bool ShowRadioTitle => ShowEmpty || HasStation || ShowRadioStatus;
+    [ObservableProperty] public partial bool HasSelectedStyles { get; private set; }
+    [ObservableProperty] public partial string StyleFraction { get; private set; } = string.Empty;
+    [ObservableProperty] public partial string StyleCount { get; private set; } = string.Empty;
+    public bool CanChooseRadioStyle => PlayerControl.CanEditRadioFilters && (HasStation || ShowEmpty);
+    public string? RadioHeaderTitle => RadioBusy
+        ? PlayerControl.PendingRadioTitle ?? StationName ?? L["Radio_Title"]
+        : StationName ?? PlayerControl.PendingRadioTitle ?? L["Radio_Title"];
     public IReadOnlyList<RadioExcludedTrack> RadioExclusions => _radioExclusions;
-    public bool HasRadioMemory => _radioMemory.RemovedSources.Count > 0 || _radioMemory.TrackSuggestions.Count > 0;
-    public bool HasRadioExclusions => _radioExclusions.Count > 0;
-    public string SourceListTooltip => string.Format(L["Radio_StationSources"], StationName);
+    public bool HasRadioExclusions => _radioExclusions.Count > 0 || _radioDirectionExclusions.Count > 0;
     public bool CanReloadRadio => PlayerControl.CanReloadRadio;
+    public bool CanRetryRadio => PlayerControl.CanRetryRadio;
     public bool RadioBusy => PlayerControl.Work is RadioWork.Starting or RadioWork.Refreshing or RadioWork.Adding or RadioWork.Editing;
+    public bool IsRadioAdding => PlayerControl.Work == RadioWork.Adding;
     public bool RadioError => PlayerControl.Work is RadioWork.Empty or RadioWork.Failed or RadioWork.Interrupted;
     public bool ShowRadioStatus => RadioBusy || RadioError;
-    public bool ShowHeaderRadioStatus => ShowRadioStatus && !IsEmpty;
-    public bool ShowInitialHeaderStatus => ShowHeaderRadioStatus && !HasStation;
-    public bool ShowStationHeaderStatus => HasStation && (ShowHeaderRadioStatus || LoadingTail);
-    public bool LoadingTail => PlayerControl.Work == RadioWork.Background;
-    public bool QueueActivity => RadioBusy || LoadingTail;
-    public bool ShowEmpty => IsEmpty && !ShowRadioStatus;
-    public bool ShowEmptyRadioState => IsEmpty && ShowRadioStatus;
-    public string RadioDismissLabel => L[RadioError ? "Window_Close" : "Common_Cancel"];
-    public string? PendingRadioTitle => PlayerControl.PendingRadioTitle;
-    public string RadioHeaderStatusTooltip => IsEmpty ? RadioStatusHint : $"{RadioStatusHint}\n{CurrentTrackNumberDisplay}/{TotalCount} · {QueueTimeTooltip}";
+    public bool RadioSignalActive => _isPageActive && !IsEffectivelySuspended && (RadioBusy || PlayerControl.Work == RadioWork.Background);
+    public bool QueueActivity => RadioSignalActive || (_isPageActive && !IsEffectivelySuspended && LoadingSeeds);
+    public bool ShowEmpty => IsEmpty && !RadioBusy;
+    public bool ShowEmptyRadioState => IsEmpty && RadioError;
+    public bool ShowUnanchoredRadioRetry => !HasStation && !IsEmpty && CanRetryRadio;
+    public bool ShowRadioCancel => RadioBusy || (!IsEmpty && RadioError);
+    public string RadioCancelLabel => L[RadioBusy ? "Radio_CancelRequest" : "Window_Close"];
+    public string RadioRefreshLabel => L[CanRetryRadio ? "Radio_Retry" : "Radio_Refresh"];
+    public string RadioRefreshTooltip => RadioBusy ? RadioStatus : CanRetryRadio ? RadioRetryTooltip : L["Radio_ReplaceUpcoming"];
+    public string RadioRetryTooltip => PlayerControl.PendingRadioTitle is { } title
+        ? string.Format(L["Radio_RetryTarget"], title) : L["Radio_Retry"];
+    public string RadioMoreTooltip => RadioBusy ? RadioStatus : L["Radio_MoreHint"];
+    public string QueueDownloadTooltip => L[HasStation ? "Queue_DownloadRadioHint" : "Queue_DownloadAll"];
+    public string QueueSaveTooltip => L[HasStation ? "Queue_SaveRadioHint" : "Queue_SaveToPlaylist"];
+    internal long RadioStatusVersion => PlayerControl.CaptureRadioIntent().Version;
     public string RadioStatusHint
     {
         get
         {
             var hint = PlayerControl.Work switch
             {
+                RadioWork.Failed when PlayerControl.LastRadioIssue == RadioIssue.StyleMismatch => L["Radio_StyleMismatch"],
+                RadioWork.Failed when PlayerControl.LastRadioIssue == RadioIssue.Fallback => L["Radio_FallbackHint"],
+                RadioWork.Failed when PlayerControl.LastRadioIssue == RadioIssue.Timeout => L["Radio_TimeoutHint"],
                 RadioWork.Failed when IsEmpty => L["Radio_StartFailedHint"],
                 RadioWork.Failed => L["Radio_Unavailable"],
-                RadioWork.Empty => L["Radio_EmptyHint"],
+                RadioWork.Empty when PlayerControl.LastRadioIssue == RadioIssue.Exhausted => L["Radio_ExhaustedHint"],
+                RadioWork.Empty when PlayerControl.LastRadioIssue is RadioIssue.Filtered or RadioIssue.NoEligible => L["Radio_NoEligibleHint"],
+                RadioWork.Empty => L[IsEmpty ? "Radio_EmptyHint" : "Radio_EmptyQueueUnchanged"],
                 RadioWork.Interrupted => L["Radio_InterruptedHint"],
                 _ => RadioStatus
             };
-            return RadioError && HasPendingSources ? $"{hint} {L["Radio_PendingSources"]}" : hint;
+            return hint;
         }
     }
     public string RadioStatus => L[PlayerControl.Work switch
     {
-        RadioWork.Editing => "Radio_Editing",
+        RadioWork.Starting => "Radio_Loading",
+        RadioWork.Editing when PlayerControl.IsEditingRadioFilters => "Radio_Editing",
+        RadioWork.Editing => "Radio_Retuning",
         RadioWork.Refreshing => "Radio_RefreshProgress",
         RadioWork.Adding or RadioWork.Background => "Radio_MoreProgress",
-        RadioWork.Failed or RadioWork.Empty or RadioWork.Interrupted when HasPendingSources => "Radio_DraftNotApplied",
         RadioWork.Interrupted => "Radio_Interrupted",
+        RadioWork.Empty when PlayerControl.LastRadioIssue == RadioIssue.Exhausted => "Radio_Exhausted",
         RadioWork.Empty => "Radio_Empty",
+        RadioWork.Failed when PlayerControl.LastRadioIssue == RadioIssue.StyleMismatch => "Radio_StyleMismatchShort",
         RadioWork.Failed => "Radio_FailedStatus",
-        _ => "Radio_Loading"
+        _ => HasStation ? "Radio_Active" : "Radio_Idle"
     }];
 
     internal RadioTuneTarget? CaptureRadioTuneTarget()
     {
         var intent = PlayerControl.CaptureRadioIntent();
-        return intent.CommittedStation is { } station && PlayerControl.CurrentTrack is { } track && RadioSource.IsUsableSeed(track)
-            ? new(track.Id, station.StationId, intent.Version, intent.Owner) : null;
+        return PlayerControl.CaptureRadioTuneTarget(intent, PlayerControl.CurrentTrack, playingOnly: true);
     }
 
-    private static bool CanTuneRadio(RadioTuneTarget? target) => target is not null;
+    internal string GetTuneHint(RadioTuneTarget? target) => L[Shared.RadioTuneText.HintKey(PlayerControl.GetRadioTuneState(target))];
+
+    private bool CanTuneRadio(RadioTuneTarget? target) => PlayerControl.GetRadioTuneState(target) == RadioTuneState.Ready;
 
     [RelayCommand(CanExecute = nameof(CanTuneRadio))]
-    private Task TuneRadioAsync(RadioTuneTarget? target)
-    {
-        if (target is null || PlayerControl.CurrentTrack is not { } track || track.Id != target.TrackId)
-            return Task.CompletedTask;
-
-        var intent = PlayerControl.CaptureRadioIntent();
-        return intent.Version == target.Version && intent.Owner == target.Owner && intent.CommittedStation?.StationId == target.StationId
-            ? PlayerControl.TuneRadioAsync(track, intent) : Task.CompletedTask;
-    }
+    private Task TuneRadioAsync(RadioTuneTarget? target) => PlayerControl.TuneRadioAsync(target);
 
     [RelayCommand] private void CancelRadio() => PlayerControl.CancelRadioRequestAndReset();
     [RelayCommand] private Task RetryRadioAsync() => PlayerControl.RetryRadioAsync();
-    [RelayCommand] private Task RefreshRadioAsync() => PlayerControl.ReloadRadioAsync(false);
+    [RelayCommand] private Task RadioRefreshOrRetryAsync() => CanRetryRadio ? PlayerControl.RetryRadioAsync() : PlayerControl.ReloadRadioAsync(false);
     [RelayCommand] private Task MoreRadioAsync() => PlayerControl.ReloadRadioAsync(true);
+    private TrackInfo? FindQueueRadioSeed()
+    {
+        if (PlayerControl.CurrentTrack is { } current && RadioAnchor.IsUsableSeed(current))
+            return current;
+
+        int count = _items.TotalCount;
+        for (int i = count - 1; i >= 0; i--)
+        {
+            var candidate = _items.GetMasterTrackAt(i);
+            if (RadioAnchor.IsUsableSeed(candidate))
+                return candidate;
+        }
+        return null;
+    }
+
+    public bool ShowRadioFooter => HasStation && !IsRadioAdding;
+
+    public bool ShowFamiliarRadioStyle => PlayerControl.CaptureRadioIntent().Owner.IsAuthenticated;
+
+    public string? QueueRadioSeedTitle => FindQueueRadioSeed()?.Title;
+
+    public bool ShowStartRadioFooter =>
+        !HasStation && !ShowRadioTitle && !IsEmpty && !IsFilterEmpty && FindQueueRadioSeed() != null;
+
+    [RelayCommand]
+    private Task StartRadioFromQueueAsync() => StartRadioFromQueueWithStyleAsync(null);
+
+    [RelayCommand]
+    private Task StartRadioFromQueueWithStyleAsync(string? filterCode)
+    {
+        if (_disposed || HasStation || FindQueueRadioSeed() is not { } seed)
+            return Task.CompletedTask;
+
+        var intent = PlayerControl.CaptureRadioIntent();
+        return YtmRadioFilterCatalog.TryResolveMenuFilter(filterCode, intent.Owner.IsAuthenticated, out var filter)
+            ? PlayerControl.StartRadioAsync(seed, intent, filter) : Task.CompletedTask;
+    }
+
     [RelayCommand]
     private void ResetQueueFilter()
     {
@@ -251,84 +252,128 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         FlushPendingFilter();
     }
 
-    [RelayCommand(AllowConcurrentExecutions = true)]
-    private Task RestoreRadioMemoryAsync(RadioMemoryItem item) => PlayerControl.RestoreRadioMemoryAsync(item);
     [RelayCommand]
-    private void UndoRadioExclusion(RadioExcludedTrack item) => PlayerControl.UndoRadioExclusion(item);
-    [RelayCommand(AllowConcurrentExecutions = true)]
-    private Task RemoveSourceAsync(RadioSourceDisplay display)
+    private async Task UndoRadioNegativeAsync(RadioNegativeUndoTicket ticket)
     {
-        if (display == null || !display.CanRemove) return Task.CompletedTask;
-        var intent = PlayerControl.CaptureRadioIntent();
-        if (intent.Owner != display.Owner || intent.CommittedStation?.StationId != display.StationId ||
-            intent.Basis is not { } basis || basis.StationId != display.StationId || basis.Sources.Count < 2 ||
-            !basis.Sources.Any(source => ReferenceEquals(source, display.Source))) return Task.CompletedTask;
-        return PlayerControl.EditRadioAsync([display.Source], true, intent);
+        var scope = _radioMemoryScope;
+        if (scope == null || CaptureRadioEndTarget() != scope) return;
+        var result = await PlayerControl.UndoRadioNegativeAsync(ticket);
+        if (result == RadioNegativeUndoResult.WriteFailed && !_disposed && CaptureRadioEndTarget() == scope &&
+            AppEntry.Services.GetService<NotificationService>() is { } notif)
+            await notif.ShowToastAsync("Dialog_Warning_Title", "Radio_NegativeUndoWriteFailed", NotificationSeverity.Warning, durationMs: 3000);
+    }
+    [RelayCommand(AllowConcurrentExecutions = true)]
+    private Task ToggleRadioChipAsync(RadioChipDisplay? display)
+    {
+        if (display == null || !_radioChips.Contains(display)) return Task.CompletedTask;
+        return ChangeStylesAsync(display.Chip.Token, null, display.StationId, display.Owner);
     }
 
-    private string DescribeRadioSource(RadioSource source) => source.Kind switch
+    private Task ChangeStylesAsync(YtmFilterToken? toggle, YtmFilterToken[]? preset, Guid stationId, RadioOwnerContext owner)
     {
-        RadioSourceKind.Playlist => $"{L["Nav_Playlist"]} · {L.GetPlural("Playlist_TracksCount", source.Tracks.Count)}",
-        RadioSourceKind.Artist => L["Radio_SourceArtist"],
-        _ => string.IsNullOrWhiteSpace(source.Tracks[0].Author)
-            ? L["Radio_SourceTrack"] : $"{L["Radio_SourceTrack"]} · {source.Tracks[0].Author}"
-    };
-
-    private void SyncRadioSourceDisplays(bool force = false)
-    {
-        // Capture the source basis and owner together, not across independent station reads.
+        if (_disposed || !_isPageActive || !CanChooseRadioStyle) return Task.CompletedTask;
         var intent = PlayerControl.CaptureRadioIntent();
-        var committed = intent.CommittedStation;
-        var basis = intent.Basis;
-        if (!force && ReferenceEquals(basis, _sourceDisplayBasis) && ReferenceEquals(committed, _sourceDisplayCommitted) &&
-            intent.Owner == _sourceDisplayOwner) return;
-        _sourceDisplayBasis = basis;
-        _sourceDisplayCommitted = committed;
-        _sourceDisplayOwner = intent.Owner;
-        Guid stationId = basis?.StationId ?? committed?.StationId ?? Guid.Empty;
-        var sources = basis?.Sources ?? [];
-        var committedSources = committed?.Sources ?? [];
-        bool hasDraft = !ReferenceEquals(basis, committed);
-        var existing = new Dictionary<RadioSource, RadioSourceDisplay>(ReferenceEqualityComparer.Instance);
-        foreach (var display in _radioSourceDisplays) existing[display.Source] = display;
-        var displays = new List<RadioSourceDisplay>(sources.Count);
-        var committedKeys = hasDraft ? committedSources.Select(source => source.Key).ToHashSet(StringComparer.Ordinal) : null;
-        var draftKeys = hasDraft ? sources.Select(source => source.Key).ToHashSet(StringComparer.Ordinal) : null;
-
-        void AddDisplay(RadioSource source, bool pendingAddition, bool pendingRemoval)
+        if (intent.Owner != owner || stationId != (intent.CommittedStation?.StationId ?? Guid.Empty) ||
+            !ReferenceEquals(_displayAnchor, intent.CommittedStation?.Anchor))
+            return Task.CompletedTask;
+        if (ShowEmpty && stationId == Guid.Empty)
         {
-            bool canRemove = !pendingRemoval && sources.Count > 1;
-            string subtitle = DescribeRadioSource(source);
-            string removeLabel = L[pendingRemoval ? "Radio_SourceRemovalPending" : canRemove ? "Radio_SourceRemoveAction" : "Radio_SourceLast"];
-            string help = pendingRemoval ? L["Radio_SourcePendingRemoval"] :
-                canRemove ? L["Radio_SourceHelp"] : L["Radio_LastSourceHint"];
-            if (pendingAddition) help = $"{L["Radio_SourcePendingAddition"]}\n{help}";
-            displays.Add(existing.TryGetValue(source, out var old) && old.StationId == stationId && old.Owner == intent.Owner &&
-                old.Subtitle == subtitle && old.Help == help && old.RemoveLabel == removeLabel && old.CanRemove == canRemove &&
-                old.IsPendingAddition == pendingAddition && old.IsPendingRemoval == pendingRemoval
-                ? old : new(source, stationId, intent.Owner, subtitle, help, removeLabel, canRemove, pendingAddition, pendingRemoval));
+            if (RadioError && PlayerControl.TryEditFailedStart(intent, toggle, preset))
+                _seedFilters = [.. PlayerControl.CaptureFailedStartFilters(owner) ?? []];
+            else
+                _seedFilters = preset != null ? [.. preset] : toggle is { } clicked
+                    ? YtmRadioFilterCatalog.ApplyToggle(_seedFilters, clicked) : [];
+            SyncRadioChips(null, owner);
+            return Task.CompletedTask;
+        }
+        return HasStation ? PlayerControl.EditRadioFiltersAsync(intent, toggle, preset) : Task.CompletedTask;
+    }
+
+    private void SyncRadioChips(RadioSession? station, RadioOwnerContext owner, bool force = false)
+    {
+        if (station == null && !ShowRadioTitle)
+        {
+            if (_radioChips.Count != 0) _radioChips.Clear();
+            _displayAnchor = null;
+            _displayServerChips = null;
+            _displayCommitted = null;
+            _styleSelection = [];
+            return;
         }
 
-        // Represent the intended order, then retain any committed sources awaiting removal.
-        foreach (var source in sources)
-            AddDisplay(source, committedKeys != null && !committedKeys.Contains(source.Key), pendingRemoval: false);
-        if (draftKeys != null)
-            foreach (var source in committedSources)
-                if (!draftKeys.Contains(source.Key)) AddDisplay(source, pendingAddition: false, pendingRemoval: true);
-
-        if (displays.Count == _radioSourceDisplays.Length)
+        var stationId = station?.StationId ?? Guid.Empty;
+        EnsureStyleHistory(owner);
+        if (!ReferenceEquals(_displayAnchor, station?.Anchor) ||
+            (_radioChips.Count != 0 && (_radioChips[0].StationId != stationId || _radioChips[0].Owner != owner)))
         {
-            bool identical = true;
-            for (int i = 0; i < displays.Count; i++)
+            // Generated chips and open menu rows belong to an anchor, not merely to a station ID.
+            _displayAnchor = station?.Anchor;
+            _radioChips.Clear();
+            CloseStylePanel();
+            OnPropertyChanged(nameof(StyleAnchor));
+        }
+        IReadOnlyList<YtmFilterToken> committed = station?.ActiveFilters ?? PlayerControl.CaptureFailedStartFilters(owner) ?? _seedFilters;
+        var pending = station == null ? null : PlayerControl.CapturePendingRadioFilters(station);
+        var serverChips = station?.ServerChips;
+        var selection = pending ?? committed;
+        // Station and pending snapshots are immutable. Queue and feedback events
+        // frequently re-publish the same inputs without changing any chip.
+        bool rebuild = _radioChips.Count == 0 || !ReferenceEquals(serverChips, _displayServerChips);
+        if (!rebuild && !force && ReferenceEquals(committed, _displayCommitted) &&
+            ReferenceEquals(selection, _styleSelection)) return;
+
+        if (rebuild || HasMissingChips(committed) || (pending != null && HasMissingChips(pending)))
+        {
+            var chips = YtmRadioFilterCatalog.MergeDisplayChips(serverChips ?? [], owner.IsAuthenticated, committed, pending);
+            chips.RemoveAll(static c => c.IsDefaultAll);
+            if (_radioChips.Count == 0) PrioritizeStyles(chips, owner);
+
+            // Append new suggestions without moving existing targets under the pointer.
+            var existing = _radioChips.ToDictionary(item => item.Key, StringComparer.Ordinal);
+            foreach (var chip in chips)
             {
-                if (ReferenceEquals(displays[i], _radioSourceDisplays[i])) continue;
-                identical = false;
-                break;
+                if (!existing.TryGetValue(chip.Key, out var item))
+                {
+                    item = new RadioChipDisplay(chip.Key, stationId, owner);
+                    _radioChips.Add(item);
+                    existing.Add(item.Key, item);
+                    _styleCatalog = null;
+                }
+                if (!chip.IsFromServer && item.Chip.IsFromServer) continue;
+                if (item.Chip.Token != chip.Token || item.Chip.IsFromServer != chip.IsFromServer) _styleCatalog = null;
+                item.Chip = chip;
             }
-            if (identical) return;
         }
-        _radioSourceDisplays = displays.ToArray();
-        OnPropertyChanged(nameof(RadioSourceDisplays));
+
+        _displayServerChips = serverChips;
+        _displayCommitted = committed;
+        _styleSelection = selection;
+        HasSelectedStyles = _styleSelection.Count != 0;
+        StyleFraction = $"{_styleSelection.Count}/{YtmRadioFilterCatalog.MaxActiveFilters}";
+        StyleCount = string.Format(L["Radio_StyleCount"], _styleSelection.Count, YtmRadioFilterCatalog.MaxActiveFilters);
+        foreach (var item in _radioChips)
+        {
+            var token = item.Chip.Token!.Value;
+            var selected = FindStyle(_styleSelection, token.Code);
+            item.IsActive = selected.Code != null;
+            item.Label = StyleLabel(token, selected.FallbackLabel ?? item.Chip.ServerLabel);
+            item.IsPending = pending != null && item.IsActive != (FindStyle(committed, token.Code).Code != null);
+            SetStyleHint(item, token, item.Chip.IsFromServer);
+        }
+        RefreshStylePanel();
+    }
+
+    internal RadioAnchor? StyleAnchor => _displayAnchor;
+
+    private bool HasMissingChips(IReadOnlyList<YtmFilterToken> filters)
+    {
+        for (int i = 0; i < filters.Count; i++)
+        {
+            int j = 0;
+            while (j < _radioChips.Count && _radioChips[j].Key != filters[i].Code) j++;
+            if (j == _radioChips.Count) return true;
+        }
+        return false;
     }
 
     private static bool SameMemoryItems<T>(IReadOnlyList<T> left, IReadOnlyList<T> right) where T : class
@@ -342,99 +387,72 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
 
     private void SyncRadioMemory(bool force = false) => SyncRadioMemory(PlayerControl.CaptureRadioFeedback(), force);
 
-    private void SyncRadioMemory((RadioSession? Station, RadioOwnerContext Owner, RadioMemorySnapshot Memory,
-        IReadOnlyList<RadioExcludedTrack> Exclusions) feedback, bool force = false)
+    private void SyncRadioMemory((RadioSession? Station, RadioOwnerContext Owner,
+        IReadOnlyList<RadioExcludedTrack> Exclusions, IReadOnlyList<RadioDirectionExclusion> DirectionExclusions) feedback, bool force = false)
     {
         var scope = feedback.Station is { } station ? new RadioEndTarget(station.StationId, feedback.Owner) : null;
-        var next = feedback.Memory;
-        var exclusions = feedback.Exclusions;
-        bool scopeChanged = scope != _radioMemoryScope;
-        bool memoryChanged = force || scopeChanged || next.StationId != _radioMemory.StationId || next.CanRestore != _radioMemory.CanRestore ||
-            !SameMemoryItems(next.RemovedSources, _radioMemory.RemovedSources) ||
-            !SameMemoryItems(next.TrackSuggestions, _radioMemory.TrackSuggestions);
-        bool exclusionsChanged = force || scopeChanged || !SameMemoryItems(exclusions, _radioExclusions);
-        if (!memoryChanged && !exclusionsChanged) return;
-
-        bool hadMemory = HasRadioMemory;
+        bool changed = force || scope != _radioMemoryScope || !SameMemoryItems(feedback.Exclusions, _radioExclusions) ||
+            !SameMemoryItems(feedback.DirectionExclusions, _radioDirectionExclusions);
+        if (!changed) return;
         bool hadExclusions = HasRadioExclusions;
         _radioMemoryScope = scope;
-        _radioMemory = next;
-        _radioExclusions = exclusions;
-        if (memoryChanged)
-        {
-            OnPropertyChanged(nameof(RadioMemory));
-            if (hadMemory != HasRadioMemory) OnPropertyChanged(nameof(HasRadioMemory));
-        }
-        if (exclusionsChanged)
-        {
-            OnPropertyChanged(nameof(RadioExclusions));
-            if (hadExclusions != HasRadioExclusions) OnPropertyChanged(nameof(HasRadioExclusions));
-        }
+        _radioExclusions = feedback.Exclusions;
+        _radioDirectionExclusions = feedback.DirectionExclusions;
+        OnPropertyChanged(nameof(RadioExclusions));
+        if (hadExclusions != HasRadioExclusions) OnPropertyChanged(nameof(HasRadioExclusions));
     }
 
-    internal RadioMemoryMenu? CreateRadioMemoryMenu(bool exclusionsOnly, bool refresh = true)
+    internal RadioMemoryMenu? CreateRadioMemoryMenu(bool refresh = true)
     {
         if (refresh) SyncRadioMemory();
-        var snapshot = _radioMemory;
-        if (_radioMemoryScope is not { } scope || !(exclusionsOnly ? HasRadioExclusions : HasRadioMemory)) return null;
-        Guid stationId = scope.StationId;
-        bool canRestore = snapshot.StationId == stationId && snapshot.CanRestore;
-
-        RadioMemoryDisplay CreateItem(RadioMemoryItem item, bool removed)
+        if (_radioMemoryScope is not { } scope || !HasRadioExclusions || CaptureRadioEndTarget() != scope) return null;
+        RadioExcludedDisplay CreateExcluded(RadioExcludedTrack? temporary, RadioDirectionExclusion? remembered)
         {
-            string detail = item.Source.Kind switch
-            {
-                RadioSourceKind.Playlist => L.GetPlural("Playlist_TracksCount", item.Source.Tracks.Count),
-                RadioSourceKind.Artist => L["Radio_SourceArtist"],
-                _ => string.IsNullOrWhiteSpace(item.Source.Tracks[0].Author) ? L["Radio_SourceTrack"] : item.Source.Tracks[0].Author
-            };
-            string hint = DescribeRadioSource(item.Source);
-            if (!removed)
-            {
-                bool liked = (item.Reason & RadioMemoryReason.Liked) != 0;
-                bool repeated = (item.Reason & RadioMemoryReason.Repeated) != 0;
-                string reason = liked && repeated ? $"{L["Radio_MemoryLiked"]} · {L["Radio_MemoryRepeatEnabled"]}" :
-                    liked ? L["Radio_MemoryLiked"] : repeated ? L["Radio_MemoryRepeatEnabled"] : string.Empty;
-                if (reason.Length > 0) hint = $"{reason} · {hint}";
-            }
-            return new(item, detail, hint, L[removed ? "Radio_MemoryRestore" : "Radio_MemoryAdd"], canRestore);
+            var ticket = PlayerControl.CaptureRadioNegativeUndo(temporary, remembered);
+            return new(temporary, remembered, ticket,
+                L[remembered == null ? "Radio_ExclusionStationScope" : "Radio_ExclusionDirectionScope"],
+                L["Radio_AllowTrack"], L[ticket == null ? "Radio_AllowTrackUnavailable" :
+                    remembered == null ? "Radio_AllowTrackHint" : "Radio_ForgetDirectionHint"]);
         }
-
-        RadioMemoryDisplay[] removed = exclusionsOnly ? [] : snapshot.RemovedSources.Where(item => item.StationId == stationId)
-            .Select(item => CreateItem(item, removed: true)).ToArray();
-        RadioMemoryDisplay[] suggestions = exclusionsOnly ? [] : snapshot.TrackSuggestions.Where(item => item.StationId == stationId)
-            .Select(item => CreateItem(item, removed: false)).ToArray();
-        RadioExcludedDisplay[] excluded = !exclusionsOnly ? [] : _radioExclusions.Where(item => item.StationId == stationId && item.Owner == scope.Owner)
-            .Select(item => new RadioExcludedDisplay(item,
-                string.IsNullOrWhiteSpace(item.Track.Author) ? L["Radio_SourceTrack"] : item.Track.Author,
-                L["Radio_AllowTrack"], L["Radio_AllowTrackHint"])).ToArray();
-        if (removed.Length == 0 && suggestions.Length == 0 && excluded.Length == 0) return null;
-        return new(stationId, scope.Owner, canRestore, removed, suggestions, excluded,
-            L["Radio_MemoryRemoved"], L["Radio_MemorySuggested"], L["Radio_ExcludedPrompt"], L["Radio_MemoryUnavailable"]);
+        var excluded = new List<RadioExcludedDisplay>();
+        var byTrack = _radioDirectionExclusions.ToDictionary(item => item.TrackId, StringComparer.Ordinal);
+        foreach (var item in _radioExclusions)
+        {
+            if (item.StationId != scope.StationId || item.Owner != scope.Owner) continue;
+            byTrack.Remove(item.TrackId, out var remembered);
+            excluded.Add(CreateExcluded(item, remembered));
+        }
+        foreach (var item in byTrack.Values) excluded.Add(CreateExcluded(null, item));
+        return excluded.Count == 0 ? null : new(scope.StationId, scope.Owner, excluded, L["Radio_ExcludedPrompt"]);
     }
-
-    internal bool CanRestoreRadioMemoryItem(RadioMemoryItem item) =>
-        _radioMemoryScope is { } scope && CaptureRadioEndTarget() == scope &&
-        _radioMemory.CanRestore && _radioMemory.StationId == item.StationId &&
-        (_radioMemory.RemovedSources.Any(candidate => ReferenceEquals(candidate, item)) ||
-         _radioMemory.TrackSuggestions.Any(candidate => ReferenceEquals(candidate, item)));
-
-    internal bool CanUndoRadioExclusion(RadioExcludedTrack item) =>
-        _radioMemoryScope is { } scope && CaptureRadioEndTarget() == scope &&
-        scope.StationId == item.StationId && scope.Owner == item.Owner &&
-        _radioExclusions.Any(candidate => ReferenceEquals(candidate, item));
+    internal bool CanUndoRadioNegative(RadioExcludedDisplay row) =>
+        row.UndoTicket != null && _radioMemoryScope is { } scope && CaptureRadioEndTarget() == scope &&
+        (row.Item == null || _radioExclusions.Any(candidate => ReferenceEquals(candidate, row.Item))) &&
+        (row.DirectionItem == null || _radioDirectionExclusions.Any(candidate => ReferenceEquals(candidate, row.DirectionItem)));
 
     protected override void OnFilterApplied()
     {
         base.OnFilterApplied();
         OnPropertyChanged(nameof(ShowQueueTracks));
+        OnPropertyChanged(nameof(ShowStartRadioFooter));
+        OnPropertyChanged(nameof(QueueRadioSeedTitle));
     }
 
-    private void SyncRadio() => SyncRadioCore(notifyFeedback: true);
+    private void SyncRadio()
+    {
+        // The radio completion can be dispatched before the coalesced queue notification.
+        if (IsEmpty && !RadioBusy && HasStation && PlayerControl.CaptureRadioQueueView().Queue.Count > 0)
+            SyncWithAudioQueue();
+        else
+            SyncRadioCore(notifyFeedback: true);
+    }
 
     private void OnOwnerProjectionChanged()
     {
         if (_disposed) return;
+        _seedFilters = [];
+        ResetStyleHistory();
+        ResetDiscovery();
         _items.RefreshOwnerProjection();
         SyncRadioCore(notifyFeedback: true);
     }
@@ -463,22 +481,22 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
                 OnPropertyChanged(nameof(QueueBackdropColor));
             }
         }
-        SyncRadioSourceDisplays();
+        SyncRadioChips(feedback.Station, feedback.Owner);
         SyncRadioMemory(feedback);
-        OnPropertyChanged(nameof(RadioSources));
-        OnPropertyChanged(nameof(CanRemoveSource));
-        OnPropertyChanged(nameof(CanReorderRadioSources));
-        OnPropertyChanged(nameof(HasPendingSources));
-        OnPropertyChanged(nameof(SourceListTooltip));
         OnPropertyChanged(nameof(CanReloadRadio));
+        OnPropertyChanged(nameof(CanRetryRadio));
         OnPropertyChanged(nameof(RadioBusy));
         OnPropertyChanged(nameof(RadioError));
         OnPropertyChanged(nameof(ShowRadioStatus));
-        OnPropertyChanged(nameof(LoadingTail));
+        OnPropertyChanged(nameof(RadioSignalActive));
         OnPropertyChanged(nameof(QueueActivity));
         OnPropertyChanged(nameof(RadioStatus));
-        OnPropertyChanged(nameof(RadioDismissLabel));
-        OnPropertyChanged(nameof(PendingRadioTitle));
+        OnPropertyChanged(nameof(RadioRefreshLabel));
+        OnPropertyChanged(nameof(RadioRefreshTooltip));
+        OnPropertyChanged(nameof(RadioRetryTooltip));
+        OnPropertyChanged(nameof(RadioMoreTooltip));
+        OnPropertyChanged(nameof(QueueDownloadTooltip));
+        OnPropertyChanged(nameof(QueueSaveTooltip));
         if (notifyFeedback)
         {
             NotifyQueueRadioLayout();
@@ -493,16 +511,31 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     }
     private void NotifyQueueRadioLayout()
     {
-        OnPropertyChanged(nameof(ShowHeaderRadioStatus));
-        OnPropertyChanged(nameof(ShowInitialHeaderStatus));
-        OnPropertyChanged(nameof(ShowStationHeaderStatus));
         OnPropertyChanged(nameof(ShowPlaylistHeader));
-        OnPropertyChanged(nameof(ShowPendingRadioTitle));
+        OnPropertyChanged(nameof(ShowRadioTitle));
+        OnPropertyChanged(nameof(RadioHeaderTitle));
         OnPropertyChanged(nameof(ShowQueueHeader));
         OnPropertyChanged(nameof(ShowEmpty));
+        OnPropertyChanged(nameof(CanChooseRadioStyle));
+        UpdateDiscovery();
+        OnPropertyChanged(nameof(QueueBackdropColor));
         OnPropertyChanged(nameof(ShowEmptyRadioState));
+        OnPropertyChanged(nameof(ShowUnanchoredRadioRetry));
+        OnPropertyChanged(nameof(ShowRadioCancel));
+        OnPropertyChanged(nameof(RadioCancelLabel));
         OnPropertyChanged(nameof(RadioStatusHint));
-        OnPropertyChanged(nameof(RadioHeaderStatusTooltip));
+        OnPropertyChanged(nameof(IsRadioAdding));
+        OnPropertyChanged(nameof(IsStartingRadioFromQueue));
+        OnPropertyChanged(nameof(ShowQueueTracks));
+        OnPropertyChanged(nameof(ShowRadioStartingView));
+        OnPropertyChanged(nameof(HasPendingRadioSeed));
+        OnPropertyChanged(nameof(PendingRadioSeedTitle));
+        OnPropertyChanged(nameof(PendingRadioSeedArtist));
+        OnPropertyChanged(nameof(PendingRadioSeedCover));
+        OnPropertyChanged(nameof(ShowRadioFooter));
+        OnPropertyChanged(nameof(ShowFamiliarRadioStyle));
+        OnPropertyChanged(nameof(ShowStartRadioFooter));
+        OnPropertyChanged(nameof(QueueRadioSeedTitle));
     }
 
     public override bool CanReorderItems => CanReorder && TotalCount > 1;
@@ -519,7 +552,9 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         : L["Queue_GoToPlaylist"];
 
     public IRelayCommand ScrollToCurrentTrackCommand { get; }
-    public Color? QueueBackdropColor => HasStation ? ThemeManagerService.GetThemeColor("Accent") : SourcePlaylistColor;
+    public Color? QueueBackdropColor => ShowEmpty ? null : HasStation
+        ? ThemeManagerService.GetThemeColor("Accent")
+        : SourcePlaylistColor ?? ThemeManagerService.GetThemeColor("Accent");
     public string? StationName => PlayerControl.RadioTitle;
     public bool HasStation => StationName != null;
     public IRelayCommand EndRadioCommand { get; }
@@ -573,8 +608,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
 
         _syncQueueOnUiDelegate = SyncQueueFromPendingOnUi;
         _syncSourceStateOnUiDelegate = SyncSourcePlaylistState;
-        _handleCurrentTrackChangedOnUiDelegate = HandleCurrentTrackChangedOnUi;
-        _ensureCurrentVisibleOnUiDelegate = EnsureCurrentVisibleOnUi;
+        _lastTrackEventId = PlayerControl.CurrentTrack?.Id;
 
         _items.IsQueueContext = true;
 
@@ -589,6 +623,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         DownloadAllCommand = new AsyncRelayCommand(DownloadAllAsync, () => TotalCount > 0);
         SaveQueueToPlaylistCommand = new AsyncRelayCommand(SaveQueueToPlaylistAsync, () => TotalCount > 0);
 
+        LibService.RadioStyles.Changed += OnStyleHistoryChanged;
         PlayerControl.RadioChanged += SyncRadio;
         PlayerControl.OwnerProjectionChanged += OnOwnerProjectionChanged;
         PlayerControl.QueueChanged += OnAudioQueueChanged;
@@ -606,35 +641,58 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     public override Task OnNavigatedToAsync()
     {
         var baseTask = base.OnNavigatedToAsync();
+        Interlocked.Increment(ref _scrollLifecycleRevision);
         _isPageActive = true;
+        if (ShowEmpty && !HasStation && _styleReorderDue)
+        {
+            _radioChips.Clear();
+            SyncRadioChips(null, PlayerControl.CaptureRadioIntent().Owner);
+        }
+        UpdateDiscovery();
         UpdateLivePositionSubscription(IsEffectivelySuspended);
         RefreshPlaybackTiming(force: true);
         if (_isLikedSource)
             ApplyLikedAccentColor();
-        if (HasStation) OnPropertyChanged(nameof(QueueBackdropColor));
+        if (HasStation || SourcePlaylistColor is null)
+            OnPropertyChanged(nameof(QueueBackdropColor));
 
         return baseTask;
     }
 
     public override void OnNavigatedFrom()
     {
+        Interlocked.Increment(ref _scrollLifecycleRevision);
+        _resumeReplayTrackId = null;
         _isPageActive = false;
+        LeaveDiscovery();
         UpdateLivePositionSubscription(IsEffectivelySuspended);
         base.OnNavigatedFrom();
     }
 
     protected override void OnSuspend(SuspendLevel level)
     {
+        Interlocked.Increment(ref _scrollLifecycleRevision);
+        if (IsEffectivelySuspended) ResetDiscovery();
         UpdateLivePositionSubscription(isSuspended: true);
         base.OnSuspend(level);
     }
 
     protected override void OnResume(SuspendLevel previousLevel)
     {
+        Interlocked.Increment(ref _scrollLifecycleRevision);
+        // RestoreFromTray calls ForceSync after this callback. It may publish a track
+        // change whose audio state was updated while hidden but whose UI event was not
+        // delivered yet. That replay is not a new visible playback-follow gesture.
+        string? actualTrackId = PlayerControl.CurrentTrack?.Id;
+        _resumeReplayTrackId = string.Equals(actualTrackId, _lastTrackEventId, StringComparison.Ordinal)
+            ? null : actualTrackId;
         base.OnResume(previousLevel);
         UpdateLivePositionSubscription(isSuspended: false);
         if (_isPageActive)
+        {
+            UpdateDiscovery();
             RefreshPlaybackTiming(force: true);
+        }
     }
 
     public int GetCurrentTrackVisualIndex()
@@ -654,17 +712,21 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         return _items.IndexOfTrackId(playingId);
     }
 
+    private bool CanRequestQueueScroll => !_disposed && _isPageActive && !IsEffectivelySuspended;
+    internal long ScrollLifecycleRevision => Volatile.Read(ref _scrollLifecycleRevision);
+
     private void RequestScrollToCurrentTrack()
     {
-        if (CurrentTrackIndex < 0)
+        if (!CanRequestQueueScroll || CurrentTrackIndex < 0)
             return;
 
         if (!string.IsNullOrWhiteSpace(FilterQuery) && GetCurrentTrackVisualIndex() < 0)
         {
             FilterQuery = string.Empty;
+            long revision = ScrollLifecycleRevision;
             PostToUiIfAlive(() =>
             {
-                if (!_disposed && CurrentTrackIndex >= 0)
+                if (revision == ScrollLifecycleRevision && CanRequestQueueScroll && CurrentTrackIndex >= 0)
                     ScrollToCurrentRequested?.Invoke();
             }, DispatcherPriority.Loaded);
             return;
@@ -729,6 +791,8 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
 
     private void UpdateLivePositionSubscription(bool isSuspended)
     {
+        OnPropertyChanged(nameof(RadioSignalActive));
+        OnPropertyChanged(nameof(QueueActivity));
         bool shouldSubscribe = !_disposed && _isPageActive && !isSuspended;
         if (shouldSubscribe == _isLivePositionSubscribed)
             return;
@@ -792,31 +856,43 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
             RefreshPlaybackTiming(force: true);
     }
 
-    private void OnCurrentTrackChanged(TrackInfo? _)
+    private void OnCurrentTrackChanged(TrackInfo? track)
     {
         if (_disposed) return;
 
+        long revision = ScrollLifecycleRevision;
+        bool follow = CanRequestQueueScroll;
+        string? trackId = track?.Id;
         if (Dispatcher.UIThread.CheckAccess())
-            HandleCurrentTrackChangedOnUi();
+            HandleCurrentTrackChangedOnUi(revision, follow, trackId);
         else
-            Dispatcher.UIThread.Post(_handleCurrentTrackChangedOnUiDelegate);
+            Dispatcher.UIThread.Post(() => HandleCurrentTrackChangedOnUi(revision, follow, trackId));
     }
 
-    private void HandleCurrentTrackChangedOnUi()
+    private void HandleCurrentTrackChangedOnUi(long revision, bool follow, string? trackId)
     {
         if (_disposed) return;
+
+        bool isCurrentEvent = string.Equals(trackId, PlayerControl.CurrentTrack?.Id, StringComparison.Ordinal);
+        bool replay = isCurrentEvent && _resumeReplayTrackId != null &&
+            string.Equals(trackId, _resumeReplayTrackId, StringComparison.Ordinal);
+        if (isCurrentEvent)
+        {
+            _resumeReplayTrackId = null;
+            _lastTrackEventId = trackId;
+        }
 
         RecalculateQueueTimingState();
         ClearQueueCommand.NotifyCanExecuteChanged();
+        OnPropertyChanged(nameof(ShowStartRadioFooter));
+        OnPropertyChanged(nameof(QueueRadioSeedTitle));
         AdvanceRadioFeedbackRevision();
 
-        if (_isPageActive && !IsEffectivelySuspended && GetCurrentTrackVisualIndex() >= 0)
-            Dispatcher.UIThread.Post(_ensureCurrentVisibleOnUiDelegate, DispatcherPriority.Loaded);
-    }
-
-    private void EnsureCurrentVisibleOnUi()
-    {
-        if (!_disposed && _isPageActive && !IsEffectivelySuspended && GetCurrentTrackVisualIndex() >= 0)
+        // The view owns the layout-deferred scroll and its user-input stamp, not the VM.
+        // An event that was posted before hiding the page must never become a new follow
+        // request merely because the dispatcher handles it after restoration.
+        if (follow && !replay && revision == ScrollLifecycleRevision && CanRequestQueueScroll &&
+            isCurrentEvent && GetCurrentTrackVisualIndex() >= 0)
             EnsureCurrentVisibleRequested?.Invoke();
     }
 
@@ -831,14 +907,15 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
 
     private void SyncQueueFromPendingOnUi()
     {
-        Volatile.Write(ref _queueSyncPending, 0);
-        if (!_disposed)
+        if (Interlocked.Exchange(ref _queueSyncPending, 0) != 0 && !_disposed)
             SyncWithAudioQueue();
     }
 
     private void OnAudioQueueShuffled()
     {
         if (_disposed) return;
+        long revision = ScrollLifecycleRevision;
+        bool follow = CanRequestQueueScroll;
 
         PostToUiIfAlive(() =>
         {
@@ -850,12 +927,12 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
             else
                 AdvanceRadioFeedbackRevision();
 
-            if (!_isPageActive || IsEffectivelySuspended)
+            if (!follow || revision != ScrollLifecycleRevision || !CanRequestQueueScroll)
                 return;
 
             void TriggerScroll()
             {
-                if (_disposed || !_isPageActive || IsEffectivelySuspended)
+                if (revision != ScrollLifecycleRevision || !CanRequestQueueScroll)
                     return;
 
                 if (GetCurrentTrackVisualIndex() >= 0)
@@ -890,13 +967,20 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         OnPropertyChanged(nameof(GoToPlaylistTooltip));
         OnPropertyChanged(nameof(ScrollToCurrentTooltip));
         OnPropertyChanged(nameof(RadioStatus));
+        OnPropertyChanged(nameof(RadioCancelLabel));
         OnPropertyChanged(nameof(RadioStatusHint));
-        OnPropertyChanged(nameof(RadioHeaderStatusTooltip));
-        OnPropertyChanged(nameof(RadioDismissLabel));
-        OnPropertyChanged(nameof(PendingRadioTitle));
-        OnPropertyChanged(nameof(SourceListTooltip));
-        SyncRadioSourceDisplays(force: true);
+        OnPropertyChanged(nameof(RadioRefreshLabel));
+        OnPropertyChanged(nameof(RadioRefreshTooltip));
+        OnPropertyChanged(nameof(RadioRetryTooltip));
+        OnPropertyChanged(nameof(RadioMoreTooltip));
+        OnPropertyChanged(nameof(QueueDownloadTooltip));
+        OnPropertyChanged(nameof(QueueSaveTooltip));
+        OnPropertyChanged(nameof(RadioHeaderTitle));
+        UpdateDiscovery(refresh: true);
         SyncRadioMemory(force: true);
+        var (station, owner, _, _) = PlayerControl.CaptureRadioFeedback();
+        _styleCatalog = null;
+        SyncRadioChips(station, owner, force: true);
         RefreshPlaybackTiming(force: true);
     }
 
@@ -1044,6 +1128,9 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         SetRadioFeedbackStation(feedbackStation);
         RecalculateQueueTimingState(rawQueue);
         OnPropertyChanged(nameof(IsEmpty));
+        if (ShowEmpty && !HasStation && _radioChips.Count == 0)
+            SyncRadioChips(null, PlayerControl.CaptureRadioIntent().Owner);
+        if (!IsEmpty) _seedFilters = [];
         OnPropertyChanged(nameof(ShowQueueTracks));
         NotifyQueueRadioLayout();
         OnPropertyChanged(nameof(HeaderCurrentTrackNumber));
@@ -1136,7 +1223,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         string totalText = FormatDuration(_totalQueueDuration);
 
         FormattedElapsedDuration = elapsedText;
-        FormattedRemainingDuration = $"-{remainingText}";
+        FormattedRemainingDuration = IsEmpty ? remainingText : $"-{remainingText}";
         FormattedTotalDuration = totalText;
         QueueProgressRatio = _totalQueueDuration.TotalSeconds > 0
             ? Math.Clamp(elapsed.TotalSeconds / _totalQueueDuration.TotalSeconds, 0.0, 1.0)
@@ -1184,9 +1271,11 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         if (disposing && !_disposed)
         {
             _disposed = true;
+            ResetDiscovery();
             _isPageActive = false;
             UpdateLivePositionSubscription(isSuspended: true);
 
+            LibService.RadioStyles.Changed -= OnStyleHistoryChanged;
             PlayerControl.RadioChanged -= SyncRadio;
             PlayerControl.OwnerProjectionChanged -= OnOwnerProjectionChanged;
             PlayerControl.QueueChanged -= OnAudioQueueChanged;

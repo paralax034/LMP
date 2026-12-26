@@ -138,6 +138,29 @@ public sealed class ListeningAnalyticsService : IDisposable
         return _repository.GetRecentSessionsAsync(CurrentOwnerId, limit, ct);
     }
 
+    internal event Action? StatisticsChanged;
+
+    // Radio ranks by valid plays, independently of the listening-time leaderboard.
+    internal Task<List<PeriodTrackAggregate>> GetRadioCandidatesAsync(long fromUtcMs, long toUtcMs, CancellationToken ct = default) =>
+        _repository.GetTopRadioSeedsAsync(CurrentOwnerId, fromUtcMs, toUtcMs, limit: 20, ct);
+
+#if DEBUG
+    // Reference implementation for parity tests and the synthetic before/after benchmark.
+    internal static void RankRadioCandidates(List<PeriodTrackAggregate> rows)
+    {
+        rows.RemoveAll(static row => row.CompletedCount <= 0 || row.IsExcludedFromStats ||
+            string.IsNullOrWhiteSpace(row.Title) || !RadioAnchor.IsUsableSeedId(row.TrackId));
+        rows.Sort(static (a, b) =>
+        {
+            int plays = b.CompletedCount.CompareTo(a.CompletedCount);
+            if (plays != 0) return plays;
+            int recent = b.LastPlayedUtcMs.CompareTo(a.LastPlayedUtcMs);
+            return recent != 0 ? recent : string.CompareOrdinal(a.TrackId, b.TrackId);
+        });
+    }
+
+#endif
+
     public async Task<List<TrackListeningSummary>> GetTopTracksAsync(
         long fromUtcMs,
         long toUtcMs,
@@ -334,6 +357,7 @@ public sealed class ListeningAnalyticsService : IDisposable
             _playCountCache.Clear();
             _cachedOwnerId = CurrentOwnerId;
         }
+        StatisticsChanged?.Invoke();
     }
 
     private void EnsureCacheOwnerLocked(string ownerId)

@@ -4,6 +4,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:vm="using:LMP.UI.Features.Player"
     xmlns:controls="using:LMP.UI.Controls"
+    xmlns:youtube="using:LMP.Core.Youtube"
     x:DataType="vm:PlayerBarViewModel"
     Padding="0"
     ClipToBounds="False"
@@ -47,62 +48,14 @@
                         BackgroundBrush="{DynamicResource BgHighlightBrush}"
                         BufferBrush="{DynamicResource TextSecondaryBrush}" />
 
-                    <!-- Single seamless spark across the entire timeline on load -->
-                    <Border Name="SparkContainer"
-                        ClipToBounds="True"
-                        CornerRadius="2"
+                    <!-- Unified seamless spark across the entire timeline on load -->
+                    <controls:LoadingSparkBar Name="SparkContainer"
                         HorizontalAlignment="Stretch"
                         VerticalAlignment="Top"
                         Height="4"
-                        IsHitTestVisible="False"
-                        IsVisible="{Binding IsLoading}">
-                        <Border Name="SparkRunner"
-                            Width="120" Height="4"
-                            HorizontalAlignment="Left"
-                            CornerRadius="2"
-                            RenderTransformOrigin="0,0.5">
-                            <Border.RenderTransform>
-                                <TranslateTransform X="-120" />
-                            </Border.RenderTransform>
-                            <Border.Styles>
-                                <Style
-                                    Selector="Border#SparkContainer[IsVisible=True] > Border#SparkRunner">
-                                    <Style.Animations>
-                                        <Animation Duration="0:0:1.8"
-                                            IterationCount="Infinite"
-                                            Easing="CubicEaseInOut">
-                                            <!-- Phase 1: Fast start -->
-                                            <KeyFrame Cue="0%">
-                                                <Setter Property="TranslateTransform.X" Value="-120" />
-                                            </KeyFrame>
-                                            <!-- Phase 2: Deceleration/center drift -->
-                                            <KeyFrame Cue="30%">
-                                                <Setter Property="TranslateTransform.X" Value="320" />
-                                            </KeyFrame>
-                                            <KeyFrame Cue="60%">
-                                                <Setter Property="TranslateTransform.X" Value="620" />
-                                            </KeyFrame>
-                                            <!-- Phase 3: Explosive acceleration -->
-                                            <KeyFrame Cue="85%">
-                                                <Setter Property="TranslateTransform.X" Value="1820" />
-                                            </KeyFrame>
-                                            <!-- Phase 4: Final off-screen exit -->
-                                            <KeyFrame Cue="100%">
-                                                <Setter Property="TranslateTransform.X" Value="2400" />
-                                            </KeyFrame>
-                                        </Animation>
-                                    </Style.Animations>
-                                </Style>
-                            </Border.Styles>
-                            <Border.Background>
-                                <LinearGradientBrush StartPoint="0%,50%" EndPoint="100%,50%">
-                                    <GradientStop Offset="0" Color="Transparent" />
-                                    <GradientStop Offset="0.5" Color="{DynamicResource Accent}" />
-                                    <GradientStop Offset="1" Color="Transparent" />
-                                </LinearGradientBrush>
-                            </Border.Background>
-                        </Border>
-                    </Border>
+                        CornerRadius="2"
+                        SparkWidth="160"
+                        IsActive="{Binding IsLoading}" />
                 </Grid>
 
                 <!-- Preview cursor (ghosted, follows mouse) -->
@@ -588,18 +541,20 @@
 
                                         <!-- Header with title and force refresh button -->
                                         <Grid ColumnDefinitions="*,Auto" Margin="4,2,4,6">
-                                            <TextBlock Grid.Column="0"
-                                                FontWeight="Bold"
-                                                FontSize="13"
-                                                HorizontalAlignment="Left"
-                                                VerticalAlignment="Center"
-                                                Text="{Binding L[Stream_SelectQuality]}" />
+                                            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="5"
+                                                VerticalAlignment="Center">
+                                                <TextBlock FontWeight="Bold" FontSize="13"
+                                                    Text="{Binding L[Stream_SelectQuality]}" />
+                                                <TextBlock FontSize="13" Foreground="{DynamicResource TextMutedBrush}"
+                                                    Text="{Binding AvailableFormats.Count, StringFormat='({0})'}" />
+                                            </StackPanel>
 
                                             <Button Grid.Column="1"
                                                 Width="26" Height="26"
                                                 Classes="icon-btn"
+                                                Classes.active="{Binding IsFormatsLoading}"
                                                 Command="{Binding ForceLoadFormatsCommand}"
-                                                ToolTip.Tip="{Binding L[Stream_RefreshFormats]}"
+                                                ToolTip.Tip="{Binding FormatsRefreshTooltip}"
                                                 HorizontalAlignment="Right"
                                                 VerticalAlignment="Center"
                                                 CornerRadius="6">
@@ -608,31 +563,21 @@
                                                         Data="{StaticResource Icon.Refresh}"
                                                         Classes.spinning="{Binding IsFormatsLoading}"
                                                         HorizontalAlignment="Center"
-                                                        VerticalAlignment="Center" />
+                                                        VerticalAlignment="Center">
+                                                        <PathIcon.Transitions>
+                                                            <Transitions>
+                                                                <BrushTransition Property="Foreground" Duration="0:0:0.15" />
+                                                            </Transitions>
+                                                        </PathIcon.Transitions>
+                                                    </PathIcon>
                                                 </Panel>
                                             </Button>
                                         </Grid>
 
-                                        <StackPanel Orientation="Horizontal" Spacing="10"
-                                            Margin="4,12"
-                                            HorizontalAlignment="Center" VerticalAlignment="Center"
-                                            IsVisible="{Binding IsFormatsLoading}">
-                                            <TextBlock Text="{Binding L[Nav_PleaseWait]}"
-                                                Foreground="{DynamicResource TextSecondaryBrush}"
-                                                FontSize="13"
-                                                VerticalAlignment="Center" />
-                                            <PathIcon Data="{StaticResource Icon.Sync}"
-                                                Classes="spinning"
-                                                Width="14" Height="14"
-                                                Foreground="{DynamicResource AccentBrush}"
-                                                VerticalAlignment="Center" />
-                                        </StackPanel>
-
                                         <!-- Tabular grid based on high-performance Grid -->
-                                        <ItemsControl ItemsSource="{Binding AvailableFormats}"
-                                            IsVisible="{Binding !IsFormatsLoading}">
+                                        <ItemsControl ItemsSource="{Binding AvailableFormats}">
                                             <ItemsControl.ItemTemplate>
-                                                <DataTemplate>
+                                                <DataTemplate x:DataType="youtube:StreamOption">
                                                     <Button HorizontalAlignment="Stretch"
                                                         Margin="0,2"
                                                         Classes="format-item-btn"

@@ -50,7 +50,6 @@ public partial class TrackListControl : UserControl
     private string? _leadTrackId;
     private TrackItemViewModel? _deferredSingleSelectVm;
     private int _deferredSingleSelectIndex = -1;
-    private bool _pendingFilterScrollReset;
 
     private Point _dragStartPoint;
     private int _dragSourceIndex = -1;
@@ -134,15 +133,6 @@ public partial class TrackListControl : UserControl
         set => SetValue(IsLoadingMoreProperty, value);
     }
 
-    public static readonly StyledProperty<bool> IsFetchingFromNetworkProperty =
-        AvaloniaProperty.Register<TrackListControl, bool>(nameof(IsFetchingFromNetwork));
-
-    public bool IsFetchingFromNetwork
-    {
-        get => GetValue(IsFetchingFromNetworkProperty);
-        set => SetValue(IsFetchingFromNetworkProperty, value);
-    }
-
     public static readonly StyledProperty<bool> ReachedEndProperty =
         AvaloniaProperty.Register<TrackListControl, bool>(nameof(ReachedEnd));
 
@@ -165,7 +155,7 @@ public partial class TrackListControl : UserControl
         AvaloniaProperty.Register<TrackListControl, string?>(nameof(FilterText));
 
     /// <summary>
-    /// Search filter text. Resets vertical scroll to top on change.
+    /// Search filter text. Clears active selection on trimmed value change; scroll reset is driven by <see cref="VirtualTrackList.FilterApplied"/>.
     /// </summary>
     public string? FilterText
     {
@@ -218,16 +208,6 @@ public partial class TrackListControl : UserControl
     #endregion
 
     #region Direct Properties
-
-    public static readonly DirectProperty<TrackListControl, string> LoadingMoreTextProperty =
-        AvaloniaProperty.RegisterDirect<TrackListControl, string>(
-            nameof(LoadingMoreText), static o => o.LoadingMoreText, static (o, v) => o.LoadingMoreText = v);
-
-    public string LoadingMoreText
-    {
-        get;
-        private set => SetAndRaise(LoadingMoreTextProperty, ref field, value);
-    } = "Searching for more";
 
     public static readonly DirectProperty<TrackListControl, string> EndOfListTextProperty =
         AvaloniaProperty.RegisterDirect<TrackListControl, string>(
@@ -437,9 +417,8 @@ public partial class TrackListControl : UserControl
                         : null;
                     if (targetVm == null)
                     {
-                        var ordered = virtualList.GetSelectedViewModelsOrdered();
-                        if (ordered.Count > 0)
-                            targetVm = ordered[0];
+                        int first = virtualList.EnumerateSelectedIndices().FirstOrDefault(-1);
+                        if (first >= 0) targetVm = virtualList[first];
                     }
 
                     if (targetVm != null)
@@ -516,12 +495,9 @@ public partial class TrackListControl : UserControl
     {
         if (Items is not IVirtualTrackList virtualList || virtualList.SelectedCount == 0) return;
 
-        var ordered = virtualList.GetSelectedViewModelsOrdered();
-        var rep = ordered.Count > 0
-            ? ordered[0]
-            : ((uint)_leadIndex < (uint)virtualList.FilteredCount ? virtualList[_leadIndex] : null);
-
-        if (rep == null) return;
+        int first = virtualList.EnumerateSelectedIndices().FirstOrDefault(-1);
+        if (first < 0) return;
+        var rep = virtualList[first];
 
         if (IsPlaylistContext)
         {
@@ -550,15 +526,6 @@ public partial class TrackListControl : UserControl
             if (!string.Equals(oldTrimmed, newTrimmed, StringComparison.Ordinal))
             {
                 ClearSelection();
-                if (newTrimmed.Length == 0)
-                {
-                    _pendingFilterScrollReset = false;
-                    ResetScrollPosition();
-                }
-                else
-                {
-                    _pendingFilterScrollReset = true;
-                }
             }
         }
         else if (change.Property == ItemsProperty)
@@ -583,7 +550,7 @@ public partial class TrackListControl : UserControl
         {
             bool stationChanged = change.Property == RadioFeedbackStationProperty &&
                 !SameRadioStation(change.GetOldValue<RadioSession?>(), RadioFeedbackStation);
-            if (stationChanged || !ShowRadioFeedback)
+            if (stationChanged || (change.Property == ShowRadioFeedbackProperty && !ShowRadioFeedback))
                 CloseSharedTrackMenu();
             else if (!_radioMenuGesture)
                 _openTrackMenuVm?.RefreshRadioMenuFeedback(RadioFeedbackStation);
@@ -632,6 +599,9 @@ public partial class TrackListControl : UserControl
         if (items is INotifyCollectionChanged incc)
             incc.CollectionChanged += OnItemsCollectionChanged;
 
+        if (items is VirtualTrackList concreteList)
+            concreteList.FilterApplied += OnVirtualFilterApplied;
+
         if (items is IVirtualTrackList vtl)
         {
             vtl.SelectionChanged += _virtualSelectionHandler;
@@ -646,7 +616,10 @@ public partial class TrackListControl : UserControl
         if (items == null) return;
 
         if (items is VirtualTrackList concreteList)
+        {
+            concreteList.FilterApplied -= OnVirtualFilterApplied;
             concreteList.ClearRealizedVms();
+        }
 
         if (items is INotifyCollectionChanged incc)
             incc.CollectionChanged -= OnItemsCollectionChanged;
@@ -693,18 +666,17 @@ public partial class TrackListControl : UserControl
         }
     }
 
+    private void OnVirtualFilterApplied()
+    {
+        ResetScrollPosition();
+    }
+
     private void OnItemsCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         if (Items is IVirtualTrackList virtualList)
         {
             if (e.Action == NotifyCollectionChangedAction.Reset)
             {
-                if (_pendingFilterScrollReset)
-                {
-                    _pendingFilterScrollReset = false;
-                    ResetScrollPosition();
-                }
-
                 SyncSelectionCursorsAfterReset(virtualList);
             }
 
@@ -994,14 +966,7 @@ public partial class TrackListControl : UserControl
         if (source.DataContext is TrackItemViewModel vm && vm.IsSelected && SelectedCount > 1 &&
             Items is IVirtualTrackList vtl)
         {
-            var orderedVms = vtl.GetSelectedViewModelsOrdered();
-            var indices = new List<int>(orderedVms.Count);
-            for (int i = 0; i < orderedVms.Count; i++)
-            {
-                int idx = vtl.IndexOf(orderedVms[i]);
-                if (idx >= 0) indices.Add(idx);
-            }
-
+            var indices = vtl.EnumerateSelectedIndices().ToList();
             dragIndices = indices.Count > 0 ? indices : [_dragSourceIndex];
         }
         else
@@ -1546,6 +1511,10 @@ public partial class TrackListControl : UserControl
                 feedback.AddHandler(KeyUpEvent, OnRadioMenuKeyUp, RoutingStrategies.Bubble, handledEventsToo: true);
                 break;
             }
+        // The shared presenter may detach while a delayed hover is opening a submenu.
+        // Never reattach an open child popup during the next overlay measure pass.
+        foreach (var item in flyout.Items)
+            if (item is MenuItem { IsSubMenuOpen: true } parent) parent.Close();
         flyout.ShowAt(target, showAtPointer);
         if (!flyout.IsOpen) ReleaseSharedTrackMenu();
     }
@@ -1666,6 +1635,18 @@ public partial class TrackListControl : UserControl
             vm.RefreshRadioRowFeedback(RadioFeedbackStation);
     }
 
+    private void OnQuickRadioClick(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if (sender is Button button) button.FindAncestorOfType<MenuItem>()?.Close();
+        var owner = _openTrackMenuVm;
+        long generation = _radioMenuGestureGeneration;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (generation == _radioMenuGestureGeneration && ReferenceEquals(owner, _openTrackMenuVm))
+                CloseSharedTrackMenu();
+        }, DispatcherPriority.Background);
+    }
+
     private void OnMenuFlyoutOpened(object? sender, EventArgs e)
     {
         if (sender is MenuFlyout flyout && (!ReferenceEquals(flyout, _openTrackMenu) ||
@@ -1686,7 +1667,6 @@ public partial class TrackListControl : UserControl
     private void UpdateLocalizedTexts()
     {
         var L = LocalizationService.Instance;
-        LoadingMoreText = L["Search_LoadingMore"];
         EndOfListText = L["Search_EndOfList"];
     }
 

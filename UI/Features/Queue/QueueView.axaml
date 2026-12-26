@@ -1,68 +1,23 @@
 <UserControl xmlns="https://github.com/avaloniaui"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:ir="using:Avalonia.Controls"
+    xmlns:shell="using:LMP.UI.Features.Shell"
     xmlns:vm="using:LMP.UI.Features.Queue"
     xmlns:controls="using:LMP.UI.Controls"
     x:Class="LMP.UI.Features.Queue.QueueView"
     x:DataType="vm:QueueViewModel">
 
     <UserControl.Resources>
-        <DataTemplate x:Key="RadioMemoryRowTemplate" x:DataType="vm:RadioMemoryDisplay">
-            <Button x:Name="MemoryEntryButton" Classes="link-btn radio-memory-entry" Height="40" Padding="4,2"
-                    HorizontalContentAlignment="Stretch" HorizontalAlignment="Stretch" IsEnabled="{Binding CanRestore}"
-                    Click="OnRadioMemoryItemClicked" ToolTip.ShowOnDisabled="True"
-                    AutomationProperties.Name="{Binding ActionName}" AutomationProperties.HelpText="{Binding Tooltip}">
-                <ToolTip.Tip>
-                    <StackPanel DataContext="{Binding #MemoryEntryButton.((vm:RadioMemoryDisplay)DataContext)}" x:DataType="vm:RadioMemoryDisplay" Spacing="3">
-                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                            <PathIcon Data="{StaticResource Icon.Plus}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                            <TextBlock Grid.Column="1" Text="{Binding ActionName}" FontSize="13" FontWeight="Normal" TextWrapping="Wrap" />
-                        </Grid>
-                        <TextBlock IsVisible="{Binding ShowTooltipDetail}" Text="{Binding Detail}" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
-                        <TextBlock Text="{Binding Hint}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                    </StackPanel>
-                </ToolTip.Tip>
-                <Grid ColumnDefinitions="28,*,16" ColumnSpacing="6" VerticalAlignment="Center">
-                    <Panel Width="28" Height="28" VerticalAlignment="Center">
-                        <Border Classes="source-cover" Classes.artist-avatar="{Binding IsArtist}" ClipToBounds="True"
-                                Background="{DynamicResource BgHighlightBrush}">
-                            <Panel>
-                                <PathIcon Data="{StaticResource Icon.MusicNote}" IsVisible="{Binding !IsArtist}"
-                                          Width="16" Height="16" Foreground="{DynamicResource TextMutedBrush}" />
-                                <PathIcon Data="{StaticResource Icon.Account}" IsVisible="{Binding IsArtist}"
-                                          Width="16" Height="16" Foreground="{DynamicResource TextMutedBrush}" />
-                                <Image controls:SmartImage.Source="{Binding Cover}" Stretch="UniformToFill" />
-                            </Panel>
-                        </Border>
-                        <Border IsVisible="{Binding IsPlaylist}" Background="{DynamicResource BgPrimaryBrush}" CornerRadius="3"
-                                Padding="1" HorizontalAlignment="Right" VerticalAlignment="Bottom">
-                            <PathIcon Data="{StaticResource Icon.PlaylistMusic}" Width="11" Height="11" Foreground="{DynamicResource TextPrimaryBrush}" />
-                        </Border>
-                    </Panel>
-                    <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="1">
-                        <TextBlock Text="{Binding Title}" FontSize="13" FontWeight="Normal" TextTrimming="CharacterEllipsis" />
-                        <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextTrimming="CharacterEllipsis" />
-                    </StackPanel>
-                    <PathIcon Grid.Column="2" Classes="memory-action-glyph" Data="{StaticResource Icon.Plus}"
-                              Width="14" Height="14" VerticalAlignment="Center" />
-                </Grid>
-            </Button>
-        </DataTemplate>
+        <LinearGradientBrush x:Key="SeedCaptionGradient" StartPoint="0%,0%" EndPoint="0%,100%">
+            <GradientStop Offset="0" Color="#00060410" />
+            <GradientStop Offset="0.58" Color="#AB060410" />
+            <GradientStop Offset="1" Color="#EA060410" />
+        </LinearGradientBrush>
         <DataTemplate x:Key="RadioExcludedRowTemplate" x:DataType="vm:RadioExcludedDisplay">
             <Button x:Name="ExcludedEntryButton" Classes="link-btn radio-memory-entry" Height="40" Padding="4,2"
                     HorizontalContentAlignment="Stretch" HorizontalAlignment="Stretch"
-                    Click="OnRadioExcludedItemClicked"
-                    AutomationProperties.Name="{Binding ActionName}" AutomationProperties.HelpText="{Binding Tooltip}">
-                <ToolTip.Tip>
-                    <StackPanel DataContext="{Binding #ExcludedEntryButton.((vm:RadioExcludedDisplay)DataContext)}" x:DataType="vm:RadioExcludedDisplay" Spacing="3">
-                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                            <PathIcon Data="{StaticResource Icon.Undo}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                            <TextBlock Grid.Column="1" Text="{Binding ActionName}" FontSize="13" FontWeight="Normal" TextWrapping="Wrap" />
-                        </Grid>
-                        <TextBlock Text="{Binding Detail}" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
-                        <TextBlock Text="{Binding Hint}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                    </StackPanel>
-                </ToolTip.Tip>
+                    Click="OnRadioExcludedItemClicked" IsEnabled="{Binding CanUndo}"
+                    AutomationProperties.Name="{Binding ActionName}" AutomationProperties.HelpText="{Binding Tooltip}" ToolTip.Tip="{Binding Hint}">
                 <Grid ColumnDefinitions="28,*,16" ColumnSpacing="6" VerticalAlignment="Center">
                     <Border Width="28" Height="28" CornerRadius="8" ClipToBounds="True"
                             Background="{DynamicResource BgHighlightBrush}">
@@ -85,16 +40,6 @@
                           Focusable="True" KeyboardNavigation.TabNavigation="Cycle" KeyDown="OnRadioMemoryKeyDown"
                           HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
                 <StackPanel Spacing="8">
-                    <StackPanel IsVisible="{Binding HasRemoved}" Spacing="2">
-                        <TextBlock Text="{Binding RemovedHeader}" FontSize="12" FontWeight="Normal"
-                               Foreground="{DynamicResource TextSecondaryBrush}" Margin="4,0" />
-                        <ItemsControl ItemsSource="{Binding RemovedSources}" ItemTemplate="{StaticResource RadioMemoryRowTemplate}" />
-                    </StackPanel>
-                    <StackPanel IsVisible="{Binding HasSuggestions}" Spacing="2">
-                        <TextBlock Text="{Binding SuggestionsHeader}" FontSize="12" FontWeight="Normal"
-                               Foreground="{DynamicResource TextSecondaryBrush}" Margin="4,0" />
-                        <ItemsControl ItemsSource="{Binding TrackSuggestions}" ItemTemplate="{StaticResource RadioMemoryRowTemplate}" />
-                    </StackPanel>
                     <StackPanel IsVisible="{Binding HasExcluded}" Spacing="2">
                         <TextBlock Text="{Binding ExcludedHeader}" FontSize="12" FontWeight="Normal"
                                Foreground="{DynamicResource TextSecondaryBrush}" Margin="4,0" />
@@ -105,25 +50,125 @@
                             </ir:ItemsRepeater.Layout>
                         </ir:ItemsRepeater>
                     </StackPanel>
-                    <TextBlock IsVisible="{Binding ShowUnavailableHint}" Text="{Binding UnavailableHint}" FontSize="12"
-                           Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" Margin="4,0" />
                 </StackPanel>
             </ScrollViewer>
+        </Flyout>
+        <Flyout x:Key="SelectedStylesFlyout" Placement="Bottom" VerticalOffset="5" FlyoutPresenterClasses="queue-filter-popup"
+                Closed="OnStylePanelClosed">
+            <ItemsControl x:DataType="vm:QueueViewModel" DataContext="{x:Null}" ItemsSource="{Binding StyleRows}"
+                          KeyboardNavigation.TabNavigation="Cycle" KeyDown="OnStylePanelKeyDown" Margin="2">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate><StackPanel /></ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:RadioStyleRow">
+                        <Border Classes="style-pill-slot" Classes.leaving="{Binding IsLeaving}" ClipToBounds="True">
+                            <!-- Mirror the trailing action reservation so the visible capsule stays under the counter. -->
+                            <Grid ColumnDefinitions="22,Auto" HorizontalAlignment="Center" VerticalAlignment="Top">
+                                <Button Grid.Column="1" Classes="style-pill" Height="28" MinHeight="0" MaxWidth="260"
+                                        FocusAdorner="{x:Null}" Focusable="{Binding !IsLeaving}" Click="OnStyleRowClicked"
+                                        AutomationProperties.Name="{Binding Label}" AutomationProperties.HelpText="{Binding Detail}">
+                                    <Grid ColumnDefinitions="Auto,22" Background="Transparent">
+                                        <Border Classes="style-pill-surface" Height="28" BorderThickness="1" CornerRadius="14" Padding="10,0">
+                                            <TextBlock Text="{Binding Label}" MaxWidth="210" FontSize="13" VerticalAlignment="Center"
+                                                       TextTrimming="CharacterEllipsis" />
+                                        </Border>
+                                        <PathIcon Grid.Column="1" Classes="style-pill-remove" Data="{StaticResource Icon.Minus}" Width="12" Height="12"
+                                                  IsHitTestVisible="False" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Grid>
+                                </Button>
+                            </Grid>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </Flyout>
+        <Flyout x:Key="StylePanelFlyout" Placement="BottomEdgeAlignedRight" FlyoutPresenterClasses="queue-memory-popup"
+                Closed="OnStylePanelClosed">
+            <StackPanel x:DataType="vm:QueueViewModel" DataContext="{x:Null}" Width="{Binding StylePanelWidth}" Margin="6" Spacing="6"
+                        KeyboardNavigation.TabNavigation="Cycle" KeyDown="OnStylePanelKeyDown">
+                <TextBlock Text="{Binding PanelTitle}" FontWeight="SemiBold" FontSize="14" Margin="6,3" />
+                <TextBlock IsVisible="{Binding ShowStyleStats}" Text="{Binding L[Radio_StyleStatsHint]}" TextWrapping="Wrap"
+                           Foreground="{DynamicResource TextSecondaryBrush}" FontSize="12" Margin="6,0,6,3" />
+                <TextBox x:Name="StyleQuery" IsVisible="{Binding ShowStyleSearch}" PlaceholderText="{Binding L[Radio_StyleSearch]}"
+                         Text="{Binding StyleSearch, Mode=TwoWay}" Margin="3,0" />
+                <TextBlock Text="{Binding PanelMessage}" IsVisible="{Binding HasPanelMessage}" Margin="6,4"
+                           TextWrapping="Wrap" Foreground="{DynamicResource TextSecondaryBrush}" />
+                <ScrollViewer MaxHeight="354" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                    <ir:ItemsRepeater Margin="0,0,6,0" ItemsSource="{Binding StyleRows}" HorizontalCacheLength="0" VerticalCacheLength="0.3">
+                        <ir:ItemsRepeater.Layout><StackLayout Orientation="Vertical" EstimatedItemSize="36" /></ir:ItemsRepeater.Layout>
+                        <ir:ItemsRepeater.ItemTemplate>
+                            <DataTemplate x:DataType="vm:RadioStyleRow">
+                                <StackPanel>
+                                    <TextBlock Text="{Binding Category}" IsVisible="{Binding HasGroup}" FontSize="12" FontWeight="SemiBold"
+                                               Margin="6,8,6,3" Foreground="{DynamicResource AccentTextBrush}" />
+                                    <Button Classes="style-row" Background="Transparent" Click="OnStyleRowClicked" IsEnabled="{Binding Available}"
+                                            Height="34" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="6,0"
+                                            ToolTip.Placement="Bottom" ToolTip.Tip="{Binding Detail}" AutomationProperties.Name="{Binding Label}" AutomationProperties.HelpText="{Binding Detail}">
+                                        <Grid ColumnDefinitions="*,Auto,Auto,18" ColumnSpacing="6">
+                                            <TextBlock Text="{Binding Label}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                            <Border Grid.Column="1" IsVisible="{Binding HasCount}" Width="56" Height="3" CornerRadius="1.5"
+                                                    VerticalAlignment="Center" Background="{DynamicResource BgHighlightBrush}">
+                                                <Border Width="{Binding BarWidth}" HorizontalAlignment="Left" CornerRadius="1.5"
+                                                        Background="{DynamicResource AccentBrush}" />
+                                            </Border>
+                                            <TextBlock Grid.Column="2" Text="{Binding Count}" IsVisible="{Binding HasCount}" VerticalAlignment="Center" FontFeatures="tnum"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}" MinWidth="18" TextAlignment="Right" />
+                                            <PathIcon Grid.Column="3" Data="{StaticResource Icon.Check}" Width="12" Height="12"
+                                                      Foreground="{DynamicResource AccentTextBrush}" IsVisible="{Binding Selected}" />
+                                        </Grid>
+                                    </Button>
+                                </StackPanel>
+                            </DataTemplate>
+                        </ir:ItemsRepeater.ItemTemplate>
+                    </ir:ItemsRepeater>
+                </ScrollViewer>
+            </StackPanel>
         </Flyout>
     </UserControl.Resources>
 
     <UserControl.Styles>
-        <!-- PlayerBar SparkRunner's easing, timing and phases in a width-normalized coordinate space. -->
-        <Style Selector="Border.queue-spark.busy">
-            <Style.Animations>
-                <Animation Duration="0:0:1.8" IterationCount="Infinite" Easing="CubicEaseInOut">
-                    <KeyFrame Cue="0%"><Setter Property="TranslateTransform.X" Value="-120" /></KeyFrame>
-                    <KeyFrame Cue="30%"><Setter Property="TranslateTransform.X" Value="320" /></KeyFrame>
-                    <KeyFrame Cue="60%"><Setter Property="TranslateTransform.X" Value="620" /></KeyFrame>
-                    <KeyFrame Cue="85%"><Setter Property="TranslateTransform.X" Value="1820" /></KeyFrame>
-                    <KeyFrame Cue="100%"><Setter Property="TranslateTransform.X" Value="2400" /></KeyFrame>
-                </Animation>
-            </Style.Animations>
+        <Style Selector="Button#StyleCounter.active TextBlock.style-fraction, Button#StyleCounter:pointerover TextBlock.style-fraction">
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+        </Style>
+        <Style Selector="Button#StyleCounter TextBlock.style-fraction">
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+        </Style>
+        <Style Selector="Grid.radio-skeleton-layer">
+            <Setter Property="Opacity" Value="0" />
+            <Setter Property="Transitions">
+                <Transitions><DoubleTransition Property="Opacity" Duration="0:0:0.22" Easing="CubicEaseOut" /></Transitions>
+            </Setter>
+        </Style>
+        <Style Selector="Grid.radio-skeleton-layer.busy">
+            <Setter Property="Opacity" Value="1" />
+        </Style>
+        <Style Selector="ScrollViewer.queue-list-layer">
+            <Setter Property="Opacity" Value="0" />
+            <Setter Property="Transitions">
+                <Transitions><DoubleTransition Property="Opacity" Duration="0:0:0.24" Easing="CubicEaseOut" /></Transitions>
+            </Setter>
+        </Style>
+        <Style Selector="ScrollViewer.queue-list-layer.revealed">
+            <Setter Property="Opacity" Value="1" />
+        </Style>
+        <Style Selector="StackPanel.radio-chip-host">
+            <Setter Property="Opacity" Value="0.75" />
+            <Setter Property="Transitions">
+                <Transitions><DoubleTransition Property="Opacity" Duration="0:0:0.20" Easing="CubicEaseOut" /></Transitions>
+            </Setter>
+        </Style>
+        <Style Selector="StackPanel.radio-chip-host.ready">
+            <Setter Property="Opacity" Value="1" />
+        </Style>
+        <Style Selector="ScrollViewer.radio-chip-strip">
+            <Setter Property="Opacity" Value="0.75" />
+            <Setter Property="Transitions">
+                <Transitions><DoubleTransition Property="Opacity" Duration="0:0:0.22" Easing="CubicEaseOut" /></Transitions>
+            </Setter>
+        </Style>
+        <Style Selector="ScrollViewer.radio-chip-strip.ready">
+            <Setter Property="Opacity" Value="1" />
         </Style>
         <Style Selector="StackPanel.queue-scroll-content">
             <Setter Property="Margin" Value="0,10,0,24" />
@@ -144,28 +189,163 @@
         <Style Selector="MenuItem:pointerover PathIcon.radio-menu-glyph, MenuItem:focus-visible PathIcon.radio-menu-glyph, Button.radio-memory-entry:pointerover PathIcon.memory-action-glyph, Button.radio-memory-entry:focus-visible PathIcon.memory-action-glyph">
             <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
         </Style>
-        <Style Selector="Border.source-activity-mark">
-            <Setter Property="Opacity" Value="0" />
-            <Setter Property="Transitions">
-                <Transitions><DoubleTransition Property="Opacity" Duration="0:0:0.15" /></Transitions>
-            </Setter>
-        </Style>
-        <Style Selector="Button.radio-avatar:pointerover Border.source-activity-mark, Button.radio-avatar:focus-visible Border.source-activity-mark, Button.radio-avatar:pressed Border.source-activity-mark, Button.radio-avatar.active Border.source-activity-mark, Button.radio-avatar.source-dragging Border.source-activity-mark">
-            <Setter Property="Opacity" Value="1" />
-        </Style>
-        <Style Selector="TextBlock.radio-status">
+        <Style Selector="PathIcon.style-marker">
+            <Setter Property="Data" Value="{StaticResource Icon.ClockOutline}" />
             <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
         </Style>
-
-        <Style Selector="TextBlock.radio-status.warning">
-            <Setter Property="Foreground" Value="{DynamicResource SystemWarnOrangeBrush}" />
+        <Style Selector="PathIcon.style-marker.server">
+            <Setter Property="Data" Value="{StaticResource Icon.Youtube}" />
         </Style>
-
-        <Style Selector="Border.source-cover">
-            <Setter Property="CornerRadius" Value="8" />
+        <Style Selector="PathIcon.style-marker.frequent">
+            <Setter Property="Data" Value="{StaticResource Icon.StyleStar}" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
         </Style>
-        <Style Selector="Border.artist-avatar">
-            <Setter Property="CornerRadius" Value="14" />
+        <Style Selector="controls|QueueSurfaceButton.radio-chip">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Height" Value="32" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Padding" Value="10,0" />
+        </Style>
+        <Style Selector="controls|QueueSurfaceButton.radio-chip TextBlock.radio-chip-label">
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+            <Setter Property="Transitions"><Transitions><BrushTransition Property="Foreground" Duration="0:0:0.15" /><DoubleTransition Property="Opacity" Duration="0:0:0.15" /></Transitions></Setter>
+        </Style>
+        <Style Selector="controls|QueueSurfaceButton.radio-chip:pointerover TextBlock.radio-chip-label, controls|QueueSurfaceButton.radio-chip:focus-visible TextBlock.radio-chip-label">
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+        </Style>
+        <Style Selector="controls|QueueSurfaceButton.radio-chip.active TextBlock.radio-chip-label">
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+        </Style>
+        <Style Selector="Border.radio-chip-indicator">
+            <Setter Property="Opacity" Value="0" />
+            <Setter Property="Transitions"><Transitions><DoubleTransition Property="Opacity" Duration="0:0:0.15" /></Transitions></Setter>
+        </Style>
+        <Style Selector="controls|QueueSurfaceButton.radio-chip.active Border.radio-chip-indicator"><Setter Property="Opacity" Value="1" /></Style>
+        <Style Selector="controls|QueueSurfaceButton.radio-chip.pending Border.radio-chip-indicator"><Setter Property="Opacity" Value="0.45" /></Style>
+        <Style Selector="controls|QueueSurfaceButton.radio-chip.pending:not(.active) TextBlock.radio-chip-label"><Setter Property="Opacity" Value="0.65" /></Style>
+        <Style Selector="Button.radio-more">
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+        </Style>
+        <Style Selector="Button.radio-more:pointerover, Button.radio-more:focus-visible">
+            <Setter Property="Foreground" Value="{DynamicResource AccentHoverBrush}" />
+        </Style>
+        <Style Selector="Button.radio-more:disabled">
+            <Setter Property="Foreground" Value="{DynamicResource TextMutedBrush}" />
+        </Style>
+        <Style Selector="Button.radio-pill-main">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+            <Setter Property="CornerRadius" Value="18,0,0,18" />
+            <Setter Property="Padding" Value="14,0,12,0" />
+            <Setter Property="Height" Value="34" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Transitions">
+                <Transitions>
+                    <BrushTransition Property="Background" Duration="0:0:0.15" />
+                    <BrushTransition Property="Foreground" Duration="0:0:0.15" />
+                </Transitions>
+            </Setter>
+        </Style>
+        <Style Selector="Button.radio-pill-main PathIcon">
+            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+        </Style>
+        <Style Selector="Button.radio-pill-main:pointerover, Button.radio-pill-main:focus-visible">
+            <Setter Property="Background" Value="{DynamicResource AccentTransparentBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+        </Style>
+        <Style Selector="Button.radio-pill-chevron">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+            <Setter Property="CornerRadius" Value="0,18,18,0" />
+            <Setter Property="Width" Value="34" />
+            <Setter Property="Height" Value="34" />
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Transitions">
+                <Transitions>
+                    <BrushTransition Property="Background" Duration="0:0:0.15" />
+                    <BrushTransition Property="Foreground" Duration="0:0:0.15" />
+                </Transitions>
+            </Setter>
+        </Style>
+        <Style Selector="Button.radio-pill-chevron:pointerover, Button.radio-pill-chevron:focus-visible, Button.radio-pill-chevron.active">
+            <Setter Property="Background" Value="{DynamicResource AccentTransparentBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+        </Style>
+        <!-- Repeated queue buttons use their own style key: unrelated Button.class selectors
+             otherwise subscribe to every cell, even when those classes will never be present. -->
+        <Style Selector="controls|QueueSurfaceButton">
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="HorizontalContentAlignment" Value="Center" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="Template">
+                <ControlTemplate>
+                    <ContentPresenter Name="PART_ContentPresenter" Background="{TemplateBinding Background}"
+                                      BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                      CornerRadius="{TemplateBinding CornerRadius}" Padding="{TemplateBinding Padding}"
+                                      Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                                      Foreground="{TemplateBinding Foreground}"
+                                      HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                      VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+                </ControlTemplate>
+            </Setter>
+        </Style>
+        <Style Selector="controls|QueueSurfaceButton:disabled"><Setter Property="Opacity" Value="0.5" /></Style>
+        <Style Selector="controls|QueueSurfaceButton.seed-radio">
+            <Setter Property="IsHitTestVisible" Value="False" />
+            <Setter Property="Width" Value="32" />
+            <Setter Property="Height" Value="32" />
+            <Setter Property="MinWidth" Value="0" />
+            <Setter Property="MinHeight" Value="0" />
+            <Setter Property="CornerRadius" Value="16" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="BorderBrush" Value="#C0FFFFFF" />
+            <Setter Property="Padding" Value="0" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Opacity" Value="0" />
+            <Setter Property="Transitions"><Transitions><DoubleTransition Property="Opacity" Duration="0:0:0.15" /></Transitions></Setter>
+        </Style>
+        <Style Selector="Grid.seed-tile:pointerover controls|QueueSurfaceButton.seed-radio, Grid.seed-tile:focus-within controls|QueueSurfaceButton.seed-radio">
+            <Setter Property="IsHitTestVisible" Value="True" />
+            <Setter Property="Opacity" Value="1" />
+        </Style>
+        <Style Selector="controls|QueueSurfaceButton.seed-radio:pointerover, controls|QueueSurfaceButton.seed-radio:focus-visible, controls|QueueSurfaceButton.seed-radio:pressed">
+            <Setter Property="BorderBrush" Value="{DynamicResource AccentTextBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+        </Style>
+        <Style Selector="controls|QueueSurfaceButton.seed-card">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+        <Style Selector="controls|QueueSurfaceButton.seed-card Border.seed-hover">
+            <Setter Property="Opacity" Value="0" />
+            <Setter Property="Transitions"><Transitions><DoubleTransition Property="Opacity" Duration="0:0:0.15" /></Transitions></Setter>
+        </Style>
+        <Style Selector="Grid.seed-tile:pointerover Border.seed-hover, Grid.seed-tile:focus-within Border.seed-hover">
+            <Setter Property="Opacity" Value="1" />
+        </Style>
+        <Style Selector="Path.signal-wave">
+            <Setter Property="Opacity" Value="0" />
+            <Setter Property="IsHitTestVisible" Value="False" />
+        </Style>
+        <Style Selector="Path.signal-wave.broadcast">
+            <Style.Animations>
+                <Animation Duration="0:0:1.15" IterationCount="Infinite" Easing="SineEaseInOut">
+                    <KeyFrame Cue="0%"><Setter Property="Opacity" Value="0" /></KeyFrame>
+                    <KeyFrame Cue="45%"><Setter Property="Opacity" Value="0.9" /></KeyFrame>
+                    <KeyFrame Cue="100%"><Setter Property="Opacity" Value="0" /></KeyFrame>
+                </Animation>
+            </Style.Animations>
         </Style>
         <Style Selector="Button.header-icon-btn:not(.danger):not(.queue-popup-owner):pressed PathIcon, Button.header-icon-btn.queue-popup-owner:pressed PathIcon.queue-owner-glyph">
             <Setter Property="Foreground" Value="{DynamicResource AccentHoverBrush}" />
@@ -173,27 +353,10 @@
     </UserControl.Styles>
 
     <Grid>
-        <!-- Empty State -->
-        <StackPanel IsVisible="{Binding ShowEmpty}" HorizontalAlignment="Center"
-            VerticalAlignment="Center" Spacing="12">
-            <PathIcon Data="{StaticResource Icon.PlaylistMusic}"
-                Width="48" Height="48"
-                Foreground="{DynamicResource TextMutedBrush}"
-                Opacity="0.6"
-                HorizontalAlignment="Center" />
-            <StackPanel HorizontalAlignment="Center" Spacing="4">
-                <TextBlock Text="{Binding L[Queue_Empty]}" FontSize="16" FontWeight="SemiBold"
-                    Foreground="{DynamicResource TextPrimaryBrush}" TextAlignment="Center" />
-                <TextBlock Text="{Binding L[Queue_EmptySubtitle]}" FontSize="13"
-                    Foreground="{DynamicResource TextMutedBrush}" TextAlignment="Center" />
-            </StackPanel>
-        </StackPanel>
-
-        <!-- The initial radio fetch uses the same header; an ordinary empty queue remains unchanged. -->
-        <Grid RowDefinitions="46,Auto,2,*" IsVisible="{Binding !ShowEmpty}">
+        <Grid RowDefinitions="46,Auto,2,*">
 
             <!-- Cinematic animated ambient backdrop spanning header + list, attenuated on scroll -->
-            <controls:AmbientBackdrop x:Name="AmbientBackdrop"
+            <controls:AmbientBackdrop x:Name="AmbientBackdrop" IsVisible="{Binding !ShowEmpty}"
                 Grid.Row="0" Grid.RowSpan="4"
                 BaseColor="{Binding QueueBackdropColor}"
                 IsPlaying="{Binding IsPlaybackActive}"
@@ -210,7 +373,22 @@
                     <ColumnDefinition Width="*" MinWidth="254" />
                 </Grid.ColumnDefinitions>
 
-                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="5" Height="30"
+                <Grid x:Name="EmptyRadioStatus" HorizontalAlignment="Left" ColumnDefinitions="16,Auto,Auto,26" ColumnSpacing="5" Margin="16,0,0,0"
+                      IsVisible="{Binding ShowEmptyRadioState}" VerticalAlignment="Center">
+                    <PathIcon Data="{StaticResource Icon.InformationOutline}" Width="14" Height="14"
+                              Foreground="{DynamicResource TextSecondaryBrush}" />
+                    <TextBlock Grid.Column="1" Text="{Binding RadioStatus}" MaxWidth="125" FontSize="12" VerticalAlignment="Center"
+                               Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding RadioStatusHint}" AutomationProperties.HelpText="{Binding RadioStatusHint}" />
+                    <Button Grid.Column="2" Classes="link-btn" Command="{Binding RetryRadioCommand}"
+                            IsVisible="{Binding CanRetryRadio}" Content="{Binding L[Radio_Retry]}" />
+                    <Button Grid.Column="3" Classes="header-icon-btn" Width="26" Height="26" Padding="0"
+                            Command="{Binding CancelRadioCommand}" ToolTip.Tip="{Binding L[Window_Close]}"
+                            AutomationProperties.Name="{Binding L[Window_Close]}">
+                        <PathIcon Data="{StaticResource Icon.Close}" Width="12" Height="12" />
+                    </Button>
+                </Grid>
+                <Grid IsVisible="{Binding !IsEmpty}" ColumnDefinitions="Auto,*" ColumnSpacing="5" Height="30"
                       VerticalAlignment="Center" HorizontalAlignment="Stretch" Margin="12,0,4,0">
                         <!-- Size the counter lane to the current queue, not a permanent four-digit sample. -->
                         <TextBlock TextTrimming="CharacterEllipsis" FontSize="12" FontWeight="SemiBold" FontFeatures="tnum"
@@ -219,265 +397,72 @@
                         </TextBlock>
                         <Button x:Name="QueueCurrentButton" Classes="header-cell-btn inline" BorderThickness="0" Padding="4,4"
                                 HorizontalAlignment="Left" VerticalAlignment="Center"
-                                Command="{Binding ScrollToCurrentTrackCommand}" AutomationProperties.Name="{Binding ScrollToCurrentTooltip}">
-                            <ToolTip.Tip>
-                                <StackPanel DataContext="{Binding #QueueCurrentButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                    <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                        <PathIcon Data="{StaticResource Icon.PlaylistMusic}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                        <TextBlock Grid.Column="1" Text="{Binding L[Queue_ScrollToCurrent]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                    </Grid>
-                                    <TextBlock FontSize="11" Foreground="{DynamicResource TextMutedBrush}">
-                                        <Run Text="{Binding HeaderCurrentTrackNumber}" /><Run Text="/" /><Run Text="{Binding TotalCount}" />
-                                    </TextBlock>
-                                </StackPanel>
-                            </ToolTip.Tip>
+                                Command="{Binding ScrollToCurrentTrackCommand}" AutomationProperties.Name="{Binding ScrollToCurrentTooltip}" ToolTip.Tip="{Binding ScrollToCurrentTooltip}">
                             <TextBlock FontSize="12" FontFeatures="tnum" TextTrimming="CharacterEllipsis" VerticalAlignment="Center">
                                 <Run Text="{Binding HeaderCurrentTrackNumber}" FontWeight="SemiBold" Foreground="{DynamicResource AccentTextBrush}" /><Run Text="/" Foreground="{DynamicResource TextMutedBrush}" /><Run Text="{Binding TotalCount}" FontWeight="SemiBold" Foreground="{DynamicResource TextSecondaryBrush}" />
                             </TextBlock>
                         </Button>
-                        <TextBlock x:Name="QueueTimeText" Grid.Column="1" FontSize="12" FontFeatures="tnum" VerticalAlignment="Center" HorizontalAlignment="Left" TextTrimming="CharacterEllipsis">
-                            <ToolTip.Tip>
-                                <StackPanel DataContext="{Binding #QueueTimeText.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                    <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                        <PathIcon Data="{StaticResource Icon.ClockOutline}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                        <TextBlock Grid.Column="1" Text="{Binding L[Queue_TimingTitle]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                    </Grid>
-                                    <TextBlock Text="{Binding QueueTimeTooltip}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                </StackPanel>
-                            </ToolTip.Tip>
+                        <TextBlock x:Name="QueueTimeText" Grid.Column="1" FontSize="12" FontFeatures="tnum" VerticalAlignment="Center" HorizontalAlignment="Left" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding QueueTimeTooltip}">
                             <Run Text="{Binding FormattedElapsedDuration}" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" /><Run Text=" / " Foreground="{DynamicResource TextMutedBrush}" /><Run Text="{Binding FormattedRemainingDuration}" Foreground="{DynamicResource TextSecondaryBrush}" /><Run Text=" / " Foreground="{DynamicResource TextMutedBrush}" /><Run Text="{Binding FormattedTotalDuration}" Foreground="{DynamicResource TextMutedBrush}" />
                         </TextBlock>
                 </Grid>
 
                 <Grid x:Name="RadioStatusSlot" Grid.Column="1" Margin="8,0" VerticalAlignment="Center">
                     <Panel HorizontalAlignment="Stretch">
-                        <TextBlock IsVisible="{Binding ShowQueueHeader}" Text="{Binding L[Nav_Queue]}" FontSize="14" FontWeight="SemiBold"
-                                   HorizontalAlignment="Center" TextTrimming="CharacterEllipsis" />
                         <Grid IsVisible="{Binding ShowPlaylistHeader}" ColumnDefinitions="*,Auto" HorizontalAlignment="Center">
-                            <Button x:Name="QueuePlaylistButton" Classes="link-btn" Command="{Binding GoToSourcePlaylistCommand}" AutomationProperties.Name="{Binding GoToPlaylistTooltip}">
-                                <ToolTip.Tip>
-                                    <StackPanel DataContext="{Binding #QueuePlaylistButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                            <PathIcon Data="{StaticResource Icon.PlaylistMusic}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                            <TextBlock Grid.Column="1" Text="{Binding GoToPlaylistTooltip}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        </Grid>
-                                    </StackPanel>
-                                </ToolTip.Tip>
+                            <Button x:Name="QueuePlaylistButton" Classes="link-btn" Command="{Binding GoToSourcePlaylistCommand}" AutomationProperties.Name="{Binding GoToPlaylistTooltip}" ToolTip.Tip="{Binding GoToPlaylistTooltip}">
                                 <TextBlock Text="{Binding SourcePlaylistDisplayName}" FontSize="14" FontWeight="SemiBold"
                                            Foreground="{DynamicResource AccentTextBrush}" TextTrimming="CharacterEllipsis" />
                             </Button>
-                            <Border x:Name="QueueMixedBadge" Grid.Column="1" Classes="meta-chip" Margin="6,0,0,0" IsVisible="{Binding IsQueueMixed}">
-                                <ToolTip.Tip>
-                                    <StackPanel DataContext="{Binding #QueueMixedBadge.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                            <PathIcon Data="{StaticResource Icon.PlaylistMusic}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                            <TextBlock Grid.Column="1" Text="{Binding L[Queue_MixedBadge]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        </Grid>
-                                        <TextBlock Text="{Binding L[Queue_MixedTooltip]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </ToolTip.Tip>
+                            <Border x:Name="QueueMixedBadge" Grid.Column="1" Classes="meta-chip" Margin="6,0,0,0" IsVisible="{Binding IsQueueMixed}" ToolTip.Tip="{Binding L[Queue_MixedTooltip]}">
                                 <TextBlock Text="{Binding L[Queue_MixedBadge]}" FontSize="11" FontWeight="SemiBold"
                                            Foreground="{DynamicResource TextSecondaryBrush}" />
                             </Border>
                         </Grid>
-                        <!-- Active status replaces the station title; the whole compact group remains centered. -->
-                        <Grid x:Name="StationHeaderGroup" IsVisible="{Binding HasStation}" HorizontalAlignment="Center"
-                              ColumnDefinitions="Auto,Auto,*,Auto">
-                            <PathIcon Data="{StaticResource Icon.RadioTower}" Foreground="{DynamicResource AccentTextBrush}"
-                                      Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,5,0" />
-                            <TextBlock Grid.Column="1" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"
-                                       VerticalAlignment="Center" Margin="0,0,5,0">
-                                <Run Text="{Binding L[Radio_Label]}" /><Run Text=" &#x00B7;" />
-                            </TextBlock>
-                            <Panel Grid.Column="2" VerticalAlignment="Center">
-                                <TextBlock x:Name="StationTitle" IsVisible="{Binding !ShowStationHeaderStatus}" Text="{Binding StationName}" TextTrimming="CharacterEllipsis" FontSize="14" FontWeight="SemiBold"
-                                           Foreground="{DynamicResource TextPrimaryBrush}">
-                                    <ToolTip.Tip>
-                                        <StackPanel DataContext="{Binding #StationTitle.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                            <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                <PathIcon Data="{StaticResource Icon.RadioTower}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                                <TextBlock Grid.Column="1" Text="{Binding StationName}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                            </Grid>
-                                        </StackPanel>
-                                    </ToolTip.Tip>
-                                </TextBlock>
-                                <TextBlock x:Name="StationStatusText" IsVisible="{Binding ShowStationHeaderStatus}" Text="{Binding RadioStatus}"
-                                           TextTrimming="CharacterEllipsis" FontSize="14" FontWeight="SemiBold"
-                                           Classes="radio-status" Classes.warning="{Binding RadioError}">
-                                    <ToolTip.Tip>
-                                        <StackPanel DataContext="{Binding #StationStatusText.((vm:QueueViewModel)DataContext)}"
-                                                    x:DataType="vm:QueueViewModel" Spacing="3">
-                                            <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                <Panel Width="13" Height="13" VerticalAlignment="Top">
-                                                    <PathIcon Data="{StaticResource Icon.RadioTower}" IsVisible="{Binding !RadioError}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" />
-                                                    <PathIcon Data="{StaticResource Icon.AlertCircleOutline}" IsVisible="{Binding RadioError}" Width="13" Height="13" Foreground="{DynamicResource SystemWarnOrangeBrush}" />
-                                                </Panel>
-                                                <TextBlock Grid.Column="1" Text="{Binding StationName}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                            </Grid>
-                                            <TextBlock Text="{Binding RadioStatus}" FontSize="12" TextWrapping="Wrap" />
-                                            <TextBlock Text="{Binding RadioStatusHint}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                        </StackPanel>
-                                    </ToolTip.Tip>
-                                </TextBlock>
-                            </Panel>
-                            <StackPanel x:Name="StationActivitySlot" Grid.Column="3" IsVisible="{Binding ShowRadioStatus}"
-                                        Orientation="Horizontal" Spacing="4" Margin="6,0,0,0" VerticalAlignment="Center">
-                                <Button x:Name="RadioRetryButton" Classes="link-btn" IsVisible="{Binding RadioError}"
-                                        Command="{Binding RetryRadioCommand}" Padding="0" Height="26" MinHeight="0" AutomationProperties.Name="{Binding L[Radio_Retry]}">
-                                    <ToolTip.Tip>
-                                        <StackPanel DataContext="{Binding #RadioRetryButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                            <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                <PathIcon Data="{StaticResource Icon.Refresh}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                                <TextBlock Grid.Column="1" Text="{Binding L[Radio_Retry]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                            </Grid>
-                                            <TextBlock Text="{Binding RadioStatusHint}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                        </StackPanel>
-                                    </ToolTip.Tip>
-                                    <TextBlock Text="{Binding L[Radio_Retry]}" FontSize="12" Foreground="{DynamicResource AccentTextBrush}" />
-                                </Button>
-                                <Button x:Name="RadioCancelButton" Classes="header-icon-btn" Command="{Binding CancelRadioCommand}"
-                                        Width="24" Height="26" MinWidth="0" MinHeight="0" Padding="0" AutomationProperties.Name="{Binding RadioDismissLabel}">
-                                    <ToolTip.Tip>
-                                        <StackPanel DataContext="{Binding #RadioCancelButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                            <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                <PathIcon Data="{StaticResource Icon.Close}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                                <TextBlock Grid.Column="1" Text="{Binding RadioDismissLabel}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                            </Grid>
-                                        </StackPanel>
-                                    </ToolTip.Tip>
-                                    <PathIcon Data="{StaticResource Icon.Close}" Width="14" Height="14" />
-                                </Button>
-                            </StackPanel>
-                        </Grid>
-                        <Grid IsVisible="{Binding ShowPendingRadioTitle}" ColumnDefinitions="Auto,*" ColumnSpacing="5" HorizontalAlignment="Center">
-                            <PathIcon Data="{StaticResource Icon.RadioTower}" Width="14" Height="14" Foreground="{DynamicResource AccentTextBrush}" VerticalAlignment="Center" />
-                            <TextBlock x:Name="PendingStationTitle" Grid.Column="1" Text="{Binding PendingRadioTitle}" TextTrimming="CharacterEllipsis"
-                                       FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center">
-                                <ToolTip.Tip>
-                                    <StackPanel DataContext="{Binding #PendingStationTitle.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                            <PathIcon Data="{StaticResource Icon.RadioTower}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                            <TextBlock Grid.Column="1" Text="{Binding PendingRadioTitle}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        </Grid>
-                                    </StackPanel>
-                                </ToolTip.Tip>
-                            </TextBlock>
-                        </Grid>
-                        <Grid x:Name="InitialRadioActivitySlot" IsVisible="{Binding ShowInitialHeaderStatus}"
-                              ColumnDefinitions="Auto,Auto,*,Auto" Height="26" HorizontalAlignment="Center" VerticalAlignment="Center">
-                            <PathIcon Data="{StaticResource Icon.RadioTower}" Width="14" Height="14" Foreground="{DynamicResource AccentTextBrush}"
-                                      VerticalAlignment="Center" Margin="0,0,5,0" />
-                            <TextBlock Grid.Column="1" FontSize="12" Foreground="{DynamicResource TextSecondaryBrush}"
-                                       VerticalAlignment="Center" Margin="0,0,5,0">
-                                <Run Text="{Binding L[Radio_Label]}" /><Run Text=" &#x00B7;" />
-                            </TextBlock>
-                            <TextBlock Grid.Column="2" x:Name="InitialStatusText" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center"
-                                       TextTrimming="CharacterEllipsis" Text="{Binding RadioStatus}"
-                                       Classes="radio-status" Classes.warning="{Binding RadioError}">
-                                <ToolTip.Tip>
-                                    <StackPanel DataContext="{Binding #InitialStatusText.((vm:QueueViewModel)DataContext)}"
-                                                x:DataType="vm:QueueViewModel" Spacing="3">
-                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                            <PathIcon Data="{StaticResource Icon.RadioTower}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" />
-                                            <TextBlock Text="{Binding RadioStatus}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        </StackPanel>
-                                        <TextBlock Text="{Binding PendingRadioTitle}" FontSize="12" TextWrapping="Wrap" />
-                                        <TextBlock Text="{Binding RadioStatusHint}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </ToolTip.Tip>
-                            </TextBlock>
-                            <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="4" Margin="6,0,0,0" VerticalAlignment="Center">
-                                <Button x:Name="InitialRadioRetryButton" Classes="link-btn" IsVisible="{Binding RadioError}"
-                                        Command="{Binding RetryRadioCommand}" Padding="0" Height="22" MinHeight="0" AutomationProperties.Name="{Binding L[Radio_Retry]}">
-                                    <ToolTip.Tip>
-                                        <StackPanel DataContext="{Binding #InitialRadioRetryButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                            <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                <PathIcon Data="{StaticResource Icon.Refresh}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                                <TextBlock Grid.Column="1" Text="{Binding L[Radio_Retry]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                            </Grid>
-                                            <TextBlock Text="{Binding RadioStatusHint}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                        </StackPanel>
-                                    </ToolTip.Tip>
-                                    <TextBlock Text="{Binding L[Radio_Retry]}" FontSize="12" Foreground="{DynamicResource AccentTextBrush}" />
-                                </Button>
-                                <Button x:Name="InitialRadioCancelButton" Classes="header-icon-btn"
-                                        Command="{Binding CancelRadioCommand}" Width="24" Height="22" MinWidth="0" MinHeight="0" Padding="0" AutomationProperties.Name="{Binding RadioDismissLabel}">
-                                    <ToolTip.Tip>
-                                        <StackPanel DataContext="{Binding #InitialRadioCancelButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                            <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                <PathIcon Data="{StaticResource Icon.Close}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                                <TextBlock Grid.Column="1" Text="{Binding RadioDismissLabel}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                            </Grid>
-                                        </StackPanel>
-                                    </ToolTip.Tip>
-                                    <PathIcon Data="{StaticResource Icon.Close}" Width="14" Height="14" />
-                                </Button>
-                            </StackPanel>
+                        <Grid IsVisible="{Binding ShowRadioTitle}" HorizontalAlignment="Center" ColumnDefinitions="32,*,Auto,Auto">
+                            <Grid Width="24" Height="24" ToolTip.Tip="{Binding RadioStatus}">
+                                <PathIcon Data="{StaticResource Icon.RadioTower}" Foreground="{DynamicResource AccentTextBrush}"
+                                          Width="16" Height="16" />
+                                <Path Classes="signal-wave" Classes.broadcast="{Binding RadioSignalActive}"
+                                      Stroke="{DynamicResource AccentTextBrush}" StrokeThickness="1.5"
+                                      Data="M4.6,2.6 C0.5,6.6 0.5,12.6 4.6,16.6 M19.4,2.6 C23.5,6.6 23.5,12.6 19.4,16.6" />
+                            </Grid>
+                            <TextBlock Grid.Column="1" Text="{Binding RadioHeaderTitle}"
+                                       TextTrimming="CharacterEllipsis" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            <Button Grid.Column="2" Classes="header-icon-btn" IsVisible="{Binding ShowUnanchoredRadioRetry}"
+                                    Command="{Binding RetryRadioCommand}" ToolTip.Tip="{Binding RadioRetryTooltip}" AutomationProperties.Name="{Binding RadioRetryTooltip}">
+                                <PathIcon Data="{StaticResource Icon.Refresh}" Width="15" Height="15" />
+                            </Button>
+                            <Button Grid.Column="3" Classes="header-icon-btn" IsVisible="{Binding ShowRadioCancel}"
+                                    Command="{Binding CancelRadioCommand}" ToolTip.Tip="{Binding RadioCancelLabel}"
+                                    AutomationProperties.Name="{Binding RadioCancelLabel}">
+                                <PathIcon Data="{StaticResource Icon.Close}" Width="14" Height="14" />
+                            </Button>
                         </Grid>
                     </Panel>
                 </Grid>
 
                 <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,12,0">
-                    <Button x:Name="QueueShuffleButton" Command="{Binding ShuffleQueueCommand}" Classes="header-icon-btn" AutomationProperties.Name="{Binding L[Queue_Shuffle]}">
-                        <ToolTip.Tip>
-                            <StackPanel DataContext="{Binding #QueueShuffleButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                    <PathIcon Data="{StaticResource Icon.Shuffle}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                    <TextBlock Grid.Column="1" Text="{Binding L[Queue_Shuffle]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                </Grid>
-                                <TextBlock Text="{Binding L[Queue_ShuffleHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                            </StackPanel>
-                        </ToolTip.Tip>
+                    <Button x:Name="QueueShuffleButton" Command="{Binding ShuffleQueueCommand}" Classes="header-icon-btn" AutomationProperties.Name="{Binding L[Queue_Shuffle]}" ToolTip.Tip="{Binding L[Queue_Shuffle]}">
                         <PathIcon Data="{StaticResource Icon.Shuffle}" Width="17" Height="17" />
                     </Button>
-                    <Button x:Name="QueueDownloadButton" Command="{Binding DownloadAllCommand}" Classes="header-icon-btn" AutomationProperties.Name="{Binding L[Queue_DownloadAll]}">
-                        <ToolTip.Tip>
-                            <StackPanel DataContext="{Binding #QueueDownloadButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                    <PathIcon Data="{StaticResource Icon.Download}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                    <TextBlock Grid.Column="1" Text="{Binding L[Queue_DownloadAll]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                </Grid>
-                                <TextBlock Text="{Binding L[Queue_DownloadAllHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                            </StackPanel>
-                        </ToolTip.Tip>
+                    <Button x:Name="QueueDownloadButton" Command="{Binding DownloadAllCommand}" Classes="header-icon-btn" AutomationProperties.Name="{Binding L[Queue_DownloadAll]}" ToolTip.Tip="{Binding QueueDownloadTooltip}">
                         <PathIcon Data="{StaticResource Icon.Download}" Width="17" Height="17" />
                     </Button>
-                    <Button x:Name="QueueSaveButton" Command="{Binding SaveQueueToPlaylistCommand}" Classes="header-icon-btn" AutomationProperties.Name="{Binding L[Queue_SaveToPlaylist]}">
-                        <ToolTip.Tip>
-                            <StackPanel DataContext="{Binding #QueueSaveButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                    <PathIcon Data="{StaticResource Icon.ContentSave}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                    <TextBlock Grid.Column="1" Text="{Binding L[Queue_SaveToPlaylist]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                </Grid>
-                                <TextBlock Text="{Binding L[Queue_SaveHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                            </StackPanel>
-                        </ToolTip.Tip>
+                    <Button x:Name="QueueSaveButton" Command="{Binding SaveQueueToPlaylistCommand}" Classes="header-icon-btn" AutomationProperties.Name="{Binding L[Queue_SaveToPlaylist]}" ToolTip.Tip="{Binding QueueSaveTooltip}">
                         <PathIcon Data="{StaticResource Icon.ContentSave}" Width="16" Height="16" />
                     </Button>
-                    <Button x:Name="QueueClearButton" Command="{Binding ClearQueueCommand}" Classes="header-icon-btn danger" AutomationProperties.Name="{Binding L[Queue_Clear]}">
-                        <ToolTip.Tip>
-                            <StackPanel DataContext="{Binding #QueueClearButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                    <PathIcon Data="{StaticResource Icon.Broom}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource SystemErrorBrush}" />
-                                    <TextBlock Grid.Column="1" Text="{Binding L[Queue_Clear]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                </Grid>
-                                <TextBlock Text="{Binding L[Queue_ClearHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                            </StackPanel>
-                        </ToolTip.Tip>
+                    <Button x:Name="QueueClearButton" Command="{Binding ClearQueueCommand}" Classes="header-icon-btn danger" AutomationProperties.Name="{Binding L[Queue_Clear]}" ToolTip.Tip="{Binding L[Queue_ClearHint]}">
                         <PathIcon Data="{StaticResource Icon.Broom}" Width="16" Height="16" />
                     </Button>
-                    <Button x:Name="QueueFilterButton" Classes="header-icon-btn queue-popup-owner queue-search" Classes.filtered="{Binding !CanReorder}"
+                    <Button IsVisible="{Binding IsEmpty}" Classes="header-icon-btn"
+                            Command="{Binding $parent[Window].((shell:MainWindowViewModel)DataContext).NavigateCommand}" CommandParameter="Search"
+                            ToolTip.Tip="{Binding L[Nav_Search]}" AutomationProperties.Name="{Binding L[Nav_Search]}">
+                        <PathIcon Data="{StaticResource Icon.Search}" Width="18" Height="18" />
+                    </Button>
+                    <Button IsVisible="{Binding !IsEmpty}" x:Name="QueueFilterButton" Classes="header-icon-btn queue-popup-owner queue-search" Classes.filtered="{Binding !CanReorder}"
                             IsEnabled="{Binding !IsEmpty}"
-                            AutomationProperties.Name="{Binding L[Search_LocalFilterTitle]}">
-                        <ToolTip.Tip>
-                            <StackPanel DataContext="{Binding #QueueFilterButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <PathIcon Data="{StaticResource Icon.Search}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
-                                    <TextBlock Text="{Binding L[Search_LocalFilterTitle]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                </StackPanel>
-                                <TextBlock Text="{Binding L[Queue_FilterHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                            </StackPanel>
-                        </ToolTip.Tip>
+                            AutomationProperties.Name="{Binding L[Search_LocalFilterTitle]}" ToolTip.Tip="{Binding L[Search_LocalFilterTitle]}">
                         <PathIcon Classes="queue-owner-glyph" Data="{StaticResource Icon.Search}" Width="18" Height="18" />
                         <Button.Flyout>
                             <Flyout Placement="BottomEdgeAlignedRight" FlyoutPresenterClasses="queue-filter-popup" Opened="OnQueueFilterOpened" Closed="OnQueueFilterClosed">
@@ -491,358 +476,231 @@
                 </StackPanel>
             </Grid>
 
-            <!-- Radio tools and the original source identities share one fixed-height, scrollable strip. -->
-            <Grid x:Name="RadioRow" Grid.Row="1" Height="38" IsVisible="{Binding HasStation}"
-                  ColumnDefinitions="Auto,*,68" Margin="12,0">
-                    <StackPanel x:Name="RadioQuickTools" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button x:Name="RadioRefreshButton" Classes="header-icon-btn" Command="{Binding RefreshRadioCommand}" IsEnabled="{Binding CanReloadRadio}"
-                                 AutomationProperties.Name="{Binding L[Radio_Refresh]}" ToolTip.ShowOnDisabled="True">
-                            <ToolTip.Tip>
-                                <StackPanel DataContext="{Binding #RadioRefreshButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                    <StackPanel Orientation="Horizontal" Spacing="6">
-                                        <PathIcon Data="{StaticResource Icon.Refresh}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
-                                        <TextBlock Text="{Binding L[Radio_Refresh]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                    <TextBlock Text="{Binding L[Radio_RefreshHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                    <TextBlock IsVisible="{Binding !CanReloadRadio}" Text="{Binding L[Radio_MemoryUnavailable]}" FontSize="11" Foreground="{DynamicResource SystemWarnOrangeBrush}" TextWrapping="Wrap" />
-                                </StackPanel>
-                            </ToolTip.Tip>
+            <!-- Reserve the fixed-height chip row from frame 0 while starting radio to avoid layout jumps. -->
+            <Grid x:Name="RadioRow" Grid.Row="1" Height="38" IsVisible="{Binding ShowRadioTitle}"
+                  ColumnDefinitions="72,*,36,36" Margin="12,0">
+                <StackPanel x:Name="RadioQuickTools" HorizontalAlignment="Left" Classes="radio-chip-host" Classes.ready="{Binding HasStation}"
+                                Orientation="Horizontal" VerticalAlignment="Center" IsEnabled="{Binding HasStation}">
+                        <Button Classes="header-icon-btn" Command="{Binding RadioRefreshOrRetryCommand}" IsEnabled="{Binding CanReloadRadio}"
+                                AutomationProperties.Name="{Binding RadioRefreshLabel}" ToolTip.Tip="{Binding RadioRefreshTooltip}"
+                                ToolTip.ShowOnDisabled="True">
                             <PathIcon Data="{StaticResource Icon.Refresh}" Width="18" Height="18" />
                         </Button>
-                        <Button x:Name="RadioMoreButton" Classes="header-icon-btn" Command="{Binding MoreRadioCommand}" IsEnabled="{Binding CanReloadRadio}"
-                                 AutomationProperties.Name="{Binding L[Radio_More]}" ToolTip.ShowOnDisabled="True">
-                            <ToolTip.Tip>
-                                <StackPanel DataContext="{Binding #RadioMoreButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                    <StackPanel Orientation="Horizontal" Spacing="6">
-                                        <PathIcon Data="{StaticResource Icon.Plus}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
-                                        <TextBlock Text="{Binding L[Radio_More]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                    <TextBlock Text="{Binding L[Radio_MoreHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                    <TextBlock IsVisible="{Binding !CanReloadRadio}" Text="{Binding L[Radio_MemoryUnavailable]}" FontSize="11" Foreground="{DynamicResource SystemWarnOrangeBrush}" TextWrapping="Wrap" />
-                                </StackPanel>
-                            </ToolTip.Tip>
-                            <PathIcon Data="{StaticResource Icon.Plus}" Width="18" Height="18" />
-                        </Button>
-                        <Button x:Name="RadioOptionsButton" Classes="header-icon-btn queue-popup-owner" Padding="0"
-                                 AutomationProperties.Name="{Binding L[Radio_Actions]}">
-                            <ToolTip.Tip>
-                                <StackPanel DataContext="{Binding #RadioOptionsButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                    <StackPanel Orientation="Horizontal" Spacing="6">
-                                        <PathIcon Data="{StaticResource Icon.DotsHorizontal}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
-                                        <TextBlock Text="{Binding L[Radio_Actions]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                    <TextBlock Text="{Binding L[Radio_ActionsHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                </StackPanel>
-                            </ToolTip.Tip>
+                    </StackPanel>
+                <Button Grid.Column="3" IsEnabled="{Binding CanChooseRadioStyle}" x:Name="RadioOptionsButton" Classes="header-icon-btn queue-popup-owner" Padding="0"
+                                 AutomationProperties.Name="{Binding L[Radio_Actions]}" ToolTip.Tip="{Binding L[Radio_Actions]}">
                             <PathIcon Classes="queue-owner-glyph" Data="{StaticResource Icon.DotsHorizontal}" Width="18" Height="18" />
                             <Button.Flyout>
-                                <MenuFlyout Placement="BottomEdgeAlignedLeft" x:DataType="vm:QueueViewModel"
+                                <MenuFlyout Placement="BottomEdgeAlignedRight" x:DataType="vm:QueueViewModel"
                                             Opened="OnRadioFlyoutOpened" Closed="OnRadioFlyoutClosed">
-                                    <MenuItem x:Name="RadioTuneMenuItem" Header="{Binding L[Radio_TuneTowardTrack]}" Command="{Binding TuneRadioCommand}" AutomationProperties.Name="{Binding L[Radio_TuneTowardTrack]}" ToolTip.ShowOnDisabled="True">
-                                        <ToolTip.Tip>
-                                            <StackPanel DataContext="{Binding #RadioTuneMenuItem.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                                <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                    <PathIcon Data="{StaticResource Icon.MusicNote}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                                    <TextBlock Grid.Column="1" Text="{Binding L[Radio_TuneTowardTrack]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                                </Grid>
-                                                <TextBlock Text="{Binding L[Radio_TuneHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                                <TextBlock IsVisible="{Binding !#RadioTuneMenuItem.IsEffectivelyEnabled}" Text="{Binding L[Radio_TuneUnavailable]}" FontSize="11" Foreground="{DynamicResource SystemWarnOrangeBrush}" TextWrapping="Wrap" />
-                                            </StackPanel>
-                                        </ToolTip.Tip>
+                                    <MenuItem x:Name="RadioFiltersItem" Header="{Binding L[Radio_StyleFilters]}" Click="OnStyleMenuClicked">
+                                        <MenuItem.Icon><PathIcon Classes="radio-menu-glyph" Data="{StaticResource Icon.FilterCheck}" Width="16" Height="16" /></MenuItem.Icon>
+                                    </MenuItem>
+                                    <MenuItem x:Name="RadioStatsItem" Header="{Binding L[Radio_StyleStats]}" Click="OnStyleMenuClicked">
+                                        <MenuItem.Icon><PathIcon Classes="radio-menu-glyph" Data="{StaticResource Icon.ChartBar}" Width="16" Height="16" /></MenuItem.Icon>
+                                    </MenuItem>
+                                    <Separator IsVisible="{Binding HasStation}" />
+                                    <MenuItem x:Name="RadioTuneMenuItem" IsVisible="{Binding HasStation}" Header="{Binding L[Radio_TunePlaying]}" Command="{Binding TuneRadioCommand}" AutomationProperties.Name="{Binding L[Radio_TunePlaying]}" ToolTip.ShowOnDisabled="True">
                                         <MenuItem.Icon><PathIcon Classes="radio-menu-glyph" Data="{StaticResource Icon.MusicNote}" Width="16" Height="16" /></MenuItem.Icon>
                                     </MenuItem>
-                                    <MenuItem x:Name="RadioEndMenuItem" Header="{Binding L[Radio_End]}" Command="{Binding EndRadioCommand}" AutomationProperties.Name="{Binding L[Radio_End]}">
-                                        <ToolTip.Tip>
-                                            <StackPanel DataContext="{Binding #RadioEndMenuItem.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                                <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                    <PathIcon Data="{StaticResource Icon.RadioOff}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                                    <TextBlock Grid.Column="1" Text="{Binding L[Radio_End]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                                </Grid>
-                                                <TextBlock Text="{Binding L[Radio_EndHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                            </StackPanel>
-                                        </ToolTip.Tip>
+                                    <MenuItem x:Name="RadioEndMenuItem" IsVisible="{Binding HasStation}" Header="{Binding L[Radio_End]}" Command="{Binding EndRadioCommand}" AutomationProperties.Name="{Binding L[Radio_End]}">
                                         <MenuItem.Icon><PathIcon Classes="radio-menu-glyph" Data="{StaticResource Icon.RadioOff}" Width="16" Height="16" /></MenuItem.Icon>
                                     </MenuItem>
                                 </MenuFlyout>
                             </Button.Flyout>
                         </Button>
-                    </StackPanel>
-                <Grid x:Name="SourceReorderHost" Grid.Column="1" Margin="12,0,0,0" ClipToBounds="True">
-                <ScrollViewer x:Name="SourceStrip" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
-                              VerticalAlignment="Stretch" AutomationProperties.Name="{Binding SourceListTooltip}">
-                    <ir:ItemsRepeater x:Name="SourceRepeater" ItemsSource="{Binding RadioSourceDisplays}" HorizontalCacheLength="0.3" VerticalCacheLength="0"
-                                      VerticalAlignment="Center" ElementClearing="OnRadioSourceElementClearing">
-                        <ir:ItemsRepeater.Layout>
-                            <StackLayout Orientation="Horizontal" Spacing="6" EstimatedItemSize="32" />
-                        </ir:ItemsRepeater.Layout>
+                <Grid Grid.Column="1" MaxWidth="813" ColumnDefinitions="64,26,*,26,64" VerticalAlignment="Center">
+                    <Button Classes="header-icon-btn" x:Name="ClearStyles" Width="24" Height="26" MinWidth="0" MinHeight="0"
+                            HorizontalAlignment="Left" VerticalAlignment="Center" IsVisible="{Binding HasSelectedStyles}"
+                            IsEnabled="{Binding CanChooseRadioStyle}" Click="OnResetStyles" Padding="0"
+                            ToolTip.Tip="{Binding L[Radio_Chip_ResetTooltip]}" ToolTip.Placement="Bottom"
+                            AutomationProperties.Name="{Binding L[Radio_Chip_ResetTooltip]}">
+                        <PathIcon Data="{StaticResource Icon.Close}" Width="11" Height="11" />
+                    </Button>
+                    <Button x:Name="StyleCounter" Classes="link-btn" Click="OnStyleCounterClicked" IsEnabled="{Binding CanChooseRadioStyle}"
+                            Height="30" MinWidth="0" Padding="4,0" HorizontalAlignment="Right" Margin="0,0,8,0"
+                            ToolTip.Tip="{Binding L[Radio_StyleHelp]}" ToolTip.ShowDelay="300" ToolTip.Placement="Bottom"
+                            AutomationProperties.Name="{Binding StyleCount}" AutomationProperties.HelpText="{Binding L[Radio_StyleHelp]}">
+                        <TextBlock Classes="style-fraction" Text="{Binding StyleFraction}" FontSize="13" FontWeight="Medium" FontFeatures="tnum" />
+                    </Button>
+                    <Button Grid.Column="1" Classes="header-icon-btn" x:Name="StylePrevious" Click="OnStyleBrowse"
+                            Width="26" Height="28" Padding="0" MinWidth="0" IsEnabled="{Binding #ChipStrip.CanStepLeft}"
+                            ToolTip.Tip="{Binding L[Radio_StylePrevious]}" AutomationProperties.Name="{Binding L[Radio_StylePrevious]}">
+                        <PathIcon Data="{StaticResource Icon.ChevronRight}" Width="13" Height="13" RenderTransform="rotate(180deg)" />
+                    </Button>
+                    <Button Grid.Column="3" Classes="header-icon-btn" Click="OnStyleBrowse"
+                            Width="26" Height="28" Padding="0" MinWidth="0" IsEnabled="{Binding #ChipStrip.CanStepRight}"
+                            ToolTip.Tip="{Binding L[Radio_StyleNext]}" AutomationProperties.Name="{Binding L[Radio_StyleNext]}">
+                        <PathIcon Data="{StaticResource Icon.ChevronRight}" Width="13" Height="13" />
+                    </Button>
+                <controls:RibbonScrollViewer x:Name="ChipStrip" Grid.Column="2" VisibleSlots="3" Classes="radio-chip-strip" Classes.ready="{Binding CanChooseRadioStyle}"
+                              Margin="6,0" HorizontalScrollBarVisibility="Hidden"
+                              VerticalScrollBarVisibility="Disabled" ScrollChanged="OnChipStripScrollChanged"
+                              BringIntoViewOnFocusChange="False">
+                    <ir:ItemsRepeater x:Name="StyleRepeater" HorizontalCacheLength="0.5" ItemsSource="{Binding RadioChipDisplay}" VerticalAlignment="Center">
+                        <ir:ItemsRepeater.Layout><StackLayout Orientation="Horizontal" /></ir:ItemsRepeater.Layout>
                         <ir:ItemsRepeater.ItemTemplate>
-                            <DataTemplate x:DataType="vm:RadioSourceDisplay">
-                                <Button x:Name="SourceAvatar" Classes="header-icon-btn queue-popup-owner radio-avatar"
-                                        Width="32" Height="32" MinWidth="0" MinHeight="0" Padding="0"
-                                        DataContextChanged="OnRadioSourceDataContextChanged" PointerPressed="OnRadioSourcePointerPressed"
-                                        Tag="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext)}"
-                                        AutomationProperties.Name="{Binding Title}" AutomationProperties.HelpText="{Binding Tooltip}">
-                                    <Button.RenderTransform><TranslateTransform /></Button.RenderTransform>
+                            <DataTemplate x:DataType="vm:RadioChipDisplay">
+                                <controls:QueueSurfaceButton Classes="radio-chip" Background="Transparent" Width="{Binding $parent[controls:RibbonScrollViewer].SlotWidth}"
+                                        HorizontalContentAlignment="Stretch"
+                                        GotFocus="OnRadioChipFocused" KeyDown="OnRadioChipKeyDown" Classes.active="{Binding IsActive}" Classes.pending="{Binding IsPending}"
+                                        IsEnabled="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).CanChooseRadioStyle}"
+                                        Command="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).ToggleRadioChipCommand}"
+                                        CommandParameter="{Binding}" x:Name="ChipButton" ToolTip.Placement="Bottom" ToolTip.VerticalOffset="5" ToolTip.ShowDelay="0"
+                                        AutomationProperties.Name="{Binding Label}" AutomationProperties.HelpText="{Binding Tooltip}">
                                     <ToolTip.Tip>
-                                        <StackPanel DataContext="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext)}"
-                                                    x:DataType="vm:RadioSourceDisplay" Spacing="3">
-                                            <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                <Panel Width="13" Height="13" VerticalAlignment="Top">
-                                                    <PathIcon Data="{StaticResource Icon.MusicNote}" IsVisible="{Binding IsTrack}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" />
-                                                    <PathIcon Data="{StaticResource Icon.PlaylistMusic}" IsVisible="{Binding IsPlaylist}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" />
-                                                    <PathIcon Data="{StaticResource Icon.Account}" IsVisible="{Binding IsArtist}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" />
-                                                </Panel>
-                                                <TextBlock Grid.Column="1" Text="{Binding Title}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                            </Grid>
-                                            <TextBlock Text="{Binding Subtitle}" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
-                                            <TextBlock Text="{Binding Help}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                            <TextBlock IsVisible="{Binding #SourceAvatar.((vm:QueueViewModel)Tag).CanReorderRadioSources}"
-                                                       Text="{Binding #SourceAvatar.((vm:QueueViewModel)Tag).L[Radio_SourceReorderHint]}"
-                                                       FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
+                                        <StackPanel DataContext="{Binding #ChipButton.DataContext}" x:DataType="vm:RadioChipDisplay"
+                                                    Spacing="3" Margin="3,2" MaxWidth="280">
+                                            <TextBlock Text="{Binding HintTitle}" Foreground="{DynamicResource AccentTextBrush}" FontWeight="SemiBold" FontSize="13" TextWrapping="Wrap" />
+                                            <TextBlock Text="{Binding HintDetail}" IsVisible="{Binding HasHintDetail}" TextWrapping="Wrap" FontSize="12" />
+                                            <TextBlock Text="{Binding Origin}" IsVisible="{Binding HasOrigin}" TextWrapping="Wrap" FontSize="11"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}" />
                                         </StackPanel>
                                     </ToolTip.Tip>
-                                    <Panel Width="32" Height="32">
-                                        <Panel Width="28" Height="28">
-                                            <Border Classes="source-cover" Classes.artist-avatar="{Binding IsArtist}" ClipToBounds="True"
-                                                    Opacity="{Binding CoverOpacity}" Background="{DynamicResource BgHighlightBrush}">
-                                                <Panel>
-                                                    <PathIcon Data="{StaticResource Icon.MusicNote}" IsVisible="{Binding !IsArtist}"
-                                                              Width="16" Height="16" Foreground="{DynamicResource TextMutedBrush}" />
-                                                    <PathIcon Data="{StaticResource Icon.Account}" IsVisible="{Binding IsArtist}"
-                                                              Width="16" Height="16" Foreground="{DynamicResource TextMutedBrush}" />
-                                                    <Image controls:SmartImage.Source="{Binding Cover}" Stretch="UniformToFill" />
-                                                </Panel>
-                                            </Border>
-                                            <Border IsVisible="{Binding IsPendingAddition}" Background="{DynamicResource BgPrimaryBrush}"
-                                                    CornerRadius="6" Width="12" Height="12" HorizontalAlignment="Right" VerticalAlignment="Top"
-                                                    IsHitTestVisible="False">
-                                                <PathIcon Data="{StaticResource Icon.Plus}" Width="10" Height="10" Foreground="{DynamicResource AccentTextBrush}" />
-                                            </Border>
-                                            <Border IsVisible="{Binding IsPendingRemoval}" Background="{DynamicResource BgPrimaryBrush}"
-                                                    CornerRadius="6" Width="12" Height="12" HorizontalAlignment="Right" VerticalAlignment="Top"
-                                                    IsHitTestVisible="False">
-                                                <PathIcon Data="{StaticResource Icon.Minus}" Width="11" Height="11" Foreground="{DynamicResource SystemWarnOrangeBrush}" />
-                                            </Border>
-                                            <Border IsVisible="{Binding IsPlaylist}" Background="{DynamicResource BgPrimaryBrush}"
-                                                    CornerRadius="3" Padding="1" HorizontalAlignment="Right" VerticalAlignment="Bottom"
-                                                    IsHitTestVisible="False">
-                                                <PathIcon Data="{StaticResource Icon.PlaylistMusic}" Width="11" Height="11" Foreground="{DynamicResource TextPrimaryBrush}" />
-                                            </Border>
-                                        </Panel>
-                                        <Border Classes="source-activity-mark" Width="12" Height="2"
-                                                Background="{DynamicResource AccentBrush}" HorizontalAlignment="Center"
-                                                VerticalAlignment="Bottom" IsHitTestVisible="False" />
-                                    </Panel>
-                                    <Button.Flyout>
-                                        <MenuFlyout Placement="BottomEdgeAlignedLeft" x:DataType="vm:RadioSourceDisplay"
-                                                    Opened="OnRadioFlyoutOpened" Closed="OnRadioFlyoutClosed">
-                                            <MenuItem IsEnabled="False" Focusable="False" Padding="8,3" Opacity="1" Foreground="{DynamicResource TextSecondaryBrush}"
-                                                      ToolTip.ShowOnDisabled="True">
-                                                <ToolTip.Tip>
-                                                    <StackPanel DataContext="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext)}"
-                                                                x:DataType="vm:RadioSourceDisplay" Spacing="3">
-                                                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                            <Panel Width="13" Height="13" VerticalAlignment="Top">
-                                                                <PathIcon Data="{StaticResource Icon.MusicNote}" IsVisible="{Binding IsTrack}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" />
-                                                                <PathIcon Data="{StaticResource Icon.PlaylistMusic}" IsVisible="{Binding IsPlaylist}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" />
-                                                                <PathIcon Data="{StaticResource Icon.Account}" IsVisible="{Binding IsArtist}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" />
-                                                            </Panel>
-                                                            <TextBlock Grid.Column="1" Text="{Binding Title}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                                        </Grid>
-                                                        <TextBlock Text="{Binding Subtitle}" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" TextWrapping="Wrap" />
-                                                        <TextBlock Text="{Binding Help}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                                    </StackPanel>
-                                                </ToolTip.Tip>
-                                                <MenuItem.Icon>
-                                                    <Panel Width="16" Height="16">
-                                                        <PathIcon Classes="radio-menu-glyph" Data="{StaticResource Icon.MusicNote}" Width="16" Height="16"
-                                                                  IsVisible="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext).IsTrack}" />
-                                                        <PathIcon Classes="radio-menu-glyph" Data="{StaticResource Icon.Account}" Width="16" Height="16"
-                                                                  IsVisible="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext).IsArtist}" />
-                                                        <PathIcon Classes="radio-menu-glyph" Data="{StaticResource Icon.PlaylistMusic}" Width="16" Height="16"
-                                                                  IsVisible="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext).IsPlaylist}" />
-                                                    </Panel>
-                                                </MenuItem.Icon>
-                                                <MenuItem.Header>
-                                                    <TextBlock Text="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext).Title}" MaxWidth="260"
-                                                               FontSize="13" FontWeight="Normal" TextTrimming="CharacterEllipsis" />
-                                                </MenuItem.Header>
-                                            </MenuItem>
-                                            <MenuItem x:Name="SourceRemoveMenuItem" Padding="8,5" FontSize="13" FontWeight="Normal"
-                                                      Header="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext).RemoveLabel}"
-                                                      AutomationProperties.HelpText="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext).Help}"
-                                                      IsEnabled="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext).CanRemove}"
-                                                      ToolTip.ShowOnDisabled="True"
-                                                      Command="{Binding #SourceAvatar.((vm:QueueViewModel)Tag).RemoveSourceCommand}">
-                                                <ToolTip.Tip>
-                                                    <StackPanel DataContext="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext)}"
-                                                                x:DataType="vm:RadioSourceDisplay" Spacing="3">
-                                                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                                            <Panel Width="13" Height="13" VerticalAlignment="Top">
-                                                                <PathIcon Data="{StaticResource Icon.Close}" IsVisible="{Binding CanRemove}" Width="13" Height="13" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                                                <PathIcon Data="{StaticResource Icon.Lock}" IsVisible="{Binding !CanRemove}" Width="13" Height="13" Foreground="{DynamicResource SystemWarnOrangeBrush}" />
-                                                            </Panel>
-                                                            <TextBlock Grid.Column="1" Text="{Binding RemoveLabel}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                                        </Grid>
-                                                        <TextBlock Text="{Binding Help}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                                    </StackPanel>
-                                                </ToolTip.Tip>
-                                                <MenuItem.Icon>
-                                                    <Panel Width="16" Height="16">
-                                                        <PathIcon Classes="radio-menu-glyph" Data="{StaticResource Icon.Close}" Width="16" Height="16"
-                                                                  IsVisible="{Binding #SourceAvatar.((vm:RadioSourceDisplay)DataContext).CanRemove}" />
-                                                        <PathIcon Classes="radio-menu-glyph" Data="{StaticResource Icon.Lock}" Width="16" Height="16"
-                                                                  IsVisible="{Binding !#SourceAvatar.((vm:RadioSourceDisplay)DataContext).CanRemove}" />
-                                                    </Panel>
-                                                </MenuItem.Icon>
-                                            </MenuItem>
-                                        </MenuFlyout>
-                                    </Button.Flyout>
-                                </Button>
+                                    <Grid Height="32">
+                                        <Grid ColumnDefinitions="Auto,*" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                            <PathIcon Classes="style-marker" Classes.server="{Binding FromServer}" Classes.frequent="{Binding Frequent}"
+                                                      IsVisible="{Binding HasOrigin}" Width="13" Height="13" Margin="0,0,6,0" />
+                                            <TextBlock Grid.Column="1" Classes="radio-chip-label" Text="{Binding Label}" VerticalAlignment="Center"
+                                                       TextTrimming="CharacterEllipsis" MaxLines="1" />
+                                        </Grid>
+                                        <Border Classes="radio-chip-indicator" Height="2" VerticalAlignment="Bottom" Background="{DynamicResource AccentBrush}" />
+                                    </Grid>
+                                </controls:QueueSurfaceButton>
                             </DataTemplate>
                         </ir:ItemsRepeater.ItemTemplate>
                     </ir:ItemsRepeater>
-                </ScrollViewer>
-                    <!-- A lightweight ghost only replaces a dragged avatar that leaves the realized viewport. -->
-                    <Panel x:Name="SourceDragGhost" x:DataType="vm:RadioSourceDisplay" DataContext="{x:Null}"
-                           Width="32" Height="32" HorizontalAlignment="Left" VerticalAlignment="Center"
-                           IsVisible="False" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw">
-                        <Panel.RenderTransform><TranslateTransform /></Panel.RenderTransform>
-                        <Panel Width="28" Height="28">
-                            <Border Classes="source-cover" Classes.artist-avatar="{Binding IsArtist}" ClipToBounds="True"
-                                    Background="{DynamicResource BgHighlightBrush}">
-                                <Panel>
-                                    <PathIcon Data="{StaticResource Icon.MusicNote}" IsVisible="{Binding !IsArtist}"
-                                              Width="16" Height="16" Foreground="{DynamicResource TextMutedBrush}" />
-                                    <PathIcon Data="{StaticResource Icon.Account}" IsVisible="{Binding IsArtist}"
-                                              Width="16" Height="16" Foreground="{DynamicResource TextMutedBrush}" />
-                                    <Image x:Name="SourceDragGhostImage" Stretch="UniformToFill" />
-                                </Panel>
-                            </Border>
-                            <Border IsVisible="{Binding IsPlaylist}" Background="{DynamicResource BgPrimaryBrush}"
-                                    CornerRadius="3" Padding="1" HorizontalAlignment="Right" VerticalAlignment="Bottom">
-                                <PathIcon Data="{StaticResource Icon.PlaylistMusic}" Width="11" Height="11" Foreground="{DynamicResource TextPrimaryBrush}" />
-                            </Border>
-                        </Panel>
-                        <Border Width="12" Height="2" Background="{DynamicResource AccentBrush}"
-                                HorizontalAlignment="Center" VerticalAlignment="Bottom" />
-                    </Panel>
-                    <!-- Same accent insertion marker as track rows, rotated into the horizontal rail. -->
-                    <Border x:Name="SourceDropIndicator" Width="2" Height="28" CornerRadius="1"
-                            Background="{DynamicResource AccentBrush}" HorizontalAlignment="Left"
-                            VerticalAlignment="Center" IsVisible="False" IsHitTestVisible="False">
-                        <Border.RenderTransform><TranslateTransform /></Border.RenderTransform>
-                    </Border>
+                </controls:RibbonScrollViewer>
                 </Grid>
-
-                <!-- Independent station actions occupy permanently reserved slots, not the source strip. -->
-                <Grid x:Name="RadioMemoryActions" Grid.Column="2" ColumnDefinitions="34,34">
-                    <Button x:Name="RadioMemoryButton" Grid.Column="0" FlyoutBase.AttachedFlyout="{StaticResource RadioMemoryFlyout}" Click="OnRadioMemoryButtonClicked"
-                            Classes="header-icon-btn queue-popup-owner" Padding="0" HorizontalAlignment="Right"
-                            IsVisible="{Binding HasRadioMemory}" VerticalAlignment="Center"
-                            AutomationProperties.Name="{Binding L[Radio_MemoryTitle]}"
-                            AutomationProperties.HelpText="{Binding L[Radio_MemoryHint]}">
-                        <ToolTip.Tip>
-                            <StackPanel DataContext="{Binding #RadioMemoryButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <PathIcon Data="{StaticResource Icon.ClockOutline}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
-                                    <TextBlock Text="{Binding L[Radio_MemoryTitle]}" FontSize="13" TextWrapping="Wrap" />
-                                </StackPanel>
-                                <TextBlock Text="{Binding L[Radio_MemoryHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                            </StackPanel>
-                        </ToolTip.Tip>
-                        <PathIcon Classes="queue-owner-glyph" Data="{StaticResource Icon.ClockOutline}" Width="16" Height="16" />
-                    </Button>
-                    <Button x:Name="RadioExclusionsButton" Grid.Column="1" FlyoutBase.AttachedFlyout="{StaticResource RadioMemoryFlyout}" Click="OnRadioMemoryButtonClicked"
+                <Button x:Name="RadioExclusionsButton" Grid.Column="2" FlyoutBase.AttachedFlyout="{StaticResource RadioMemoryFlyout}" Click="OnRadioMemoryButtonClicked"
                             Classes="header-icon-btn queue-popup-owner" Padding="0" HorizontalAlignment="Right"
                             IsVisible="{Binding HasRadioExclusions}" VerticalAlignment="Center"
                             AutomationProperties.Name="{Binding L[Radio_MemoryExcluded]}"
-                            AutomationProperties.HelpText="{Binding L[Radio_ExclusionsHint]}">
-                        <ToolTip.Tip>
-                            <StackPanel DataContext="{Binding #RadioExclusionsButton.((vm:QueueViewModel)DataContext)}"
-                                        x:DataType="vm:QueueViewModel" Spacing="3">
-                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <PathIcon Data="{StaticResource Icon.ExcludedTracks}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
-                                    <TextBlock Text="{Binding L[Radio_MemoryExcluded]}" FontSize="13" TextWrapping="Wrap" />
-                                </StackPanel>
-                                <TextBlock Text="{Binding L[Radio_ExclusionsHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                            </StackPanel>
-                        </ToolTip.Tip>
+                            AutomationProperties.HelpText="{Binding L[Radio_ExclusionsHint]}" ToolTip.Tip="{Binding L[Radio_ExclusionsHint]}">
                         <PathIcon Classes="queue-owner-glyph" Data="{StaticResource Icon.ExcludedTracks}" Width="17" Height="17" />
                     </Button>
-                </Grid>
             </Grid>
 
-            <!-- One full-width rail: actual elapsed duration plus a normalized moving highlight. -->
+            <!-- Keep the elapsed rail stable; show the unified loading spark smoothly. -->
             <Grid x:Name="QueueTimeline" Grid.Row="2" Height="2" ClipToBounds="True"
                   IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw">
                 <Border Background="{DynamicResource BgHighlightBrush}" />
-                <Border x:Name="QueueProgressFill" Background="{DynamicResource AccentBrush}" RenderTransformOrigin="0%,50%">
+                <Border IsVisible="{Binding !IsEmpty}" x:Name="QueueProgressFill" Background="{DynamicResource AccentBrush}" RenderTransformOrigin="0%,50%">
                     <Border.RenderTransform><ScaleTransform ScaleX="{Binding QueueProgressRatio}" /></Border.RenderTransform>
                 </Border>
-                <Viewbox Stretch="Fill" IsVisible="{Binding QueueActivity}">
-                    <Grid Width="2400" Height="2">
-                        <Border x:Name="RadioActivitySpark" Classes="queue-spark" Classes.busy="{Binding QueueActivity}"
-                                IsVisible="{Binding QueueActivity}" Width="120" Height="2" HorizontalAlignment="Left"
-                                Background="{DynamicResource AccentHoverBrush}">
-                            <Border.RenderTransform><TranslateTransform X="-120" /></Border.RenderTransform>
-                            <Border.OpacityMask>
-                                <LinearGradientBrush StartPoint="0%,50%" EndPoint="100%,50%">
-                                    <GradientStop Offset="0" Color="Transparent" />
-                                    <GradientStop Offset="0.5" Color="White" />
-                                    <GradientStop Offset="1" Color="Transparent" />
-                                </LinearGradientBrush>
-                            </Border.OpacityMask>
-                        </Border>
-                    </Grid>
-                </Viewbox>
+                <controls:LoadingSparkBar Height="2" AccentBrush="{DynamicResource AccentTextBrush}" IsActive="{Binding QueueActivity}" />
             </Grid>
-            <!-- Initial radio: native search skeletons are decoration only, never fake queue items. -->
-            <Grid Grid.Row="3" IsVisible="{Binding ShowEmptyRadioState}" ClipToBounds="True">
-                <StackPanel x:Name="RadioSkeleton" Classes="breathing skeleton-list-container" IsVisible="{Binding RadioBusy}"
-                            Margin="24,12" IsHitTestVisible="False">
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
-                    <ContentControl Classes="track-skeleton-row" />
+            <!-- Smooth full-height shimmering skeleton view for initial radio load and seed-track transition. -->
+            <Grid Grid.Row="3" Classes="radio-skeleton-layer" Classes.busy="{Binding ShowRadioStartingView}"
+                  RowDefinitions="Auto,*"
+                  IsVisible="{Binding ShowRadioStartingView}" IsHitTestVisible="False" ClipToBounds="True">
+                <!-- Pinned seed track card shown while rebuilding queue into radio -->
+                <Border Grid.Row="0" Height="62" Margin="16,10,16,0" Padding="9,0"
+                        IsVisible="{Binding HasPendingRadioSeed}"
+                        Background="{DynamicResource AccentTransparentBrush}"
+                        CornerRadius="8">
+                    <Grid ColumnDefinitions="52,*">
+                        <Border Grid.Column="0" Width="44" Height="44" Margin="8,0,0,0"
+                                CornerRadius="4" ClipToBounds="True"
+                                VerticalAlignment="Center"
+                                Background="{DynamicResource BgSkeletonBrush}">
+                            <Image controls:SmartImage.Source="{Binding PendingRadioSeedCover}" Stretch="UniformToFill" />
+                        </Border>
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="12,0" Spacing="2">
+                            <TextBlock Text="{Binding PendingRadioSeedTitle}" FontSize="14" FontWeight="Medium"
+                                       Foreground="{DynamicResource AccentTextBrush}" TextTrimming="CharacterEllipsis" MaxLines="1" />
+                            <TextBlock Text="{Binding PendingRadioSeedArtist}" FontSize="12"
+                                       Foreground="{DynamicResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" MaxLines="1" />
+                        </StackPanel>
+                    </Grid>
+                </Border>
+                <controls:TrackSkeletonList Grid.Row="1" FillAvailableHeight="True" FadeBottom="True" IsVisible="{Binding ShowRadioStartingView}"
+                                            Margin="16,0" IsHitTestVisible="False" />
+            </Grid>
+            <!-- Keep actions and alternate seeds on the same screen when station startup fails. -->
+            <Grid Grid.Row="3" IsVisible="{Binding ShowEmpty}" Margin="16,4,16,0" RowDefinitions="Auto,*">
+                <StackPanel IsVisible="{Binding SeedsFailed}" Orientation="Horizontal" Spacing="8" Margin="8,4">
+                    <TextBlock Text="{Binding L[Radio_StatsError]}" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}" />
+                    <Button Classes="link-btn" Content="{Binding L[Radio_Retry]}" Command="{Binding ReloadSeedsCommand}" />
                 </StackPanel>
-                <StackPanel x:Name="EmptyRadioState" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="8">
-                    <PathIcon Data="{StaticResource Icon.AlertCircleOutline}" IsVisible="{Binding RadioError}" Width="48" Height="48"
-                              Foreground="{DynamicResource SystemWarnOrangeBrush}" HorizontalAlignment="Center" />
-                    <TextBlock Text="{Binding RadioStatus}" FontSize="14" FontWeight="SemiBold" TextAlignment="Center" />
-
-                    <TextBlock IsVisible="{Binding RadioError}" Text="{Binding RadioStatusHint}" FontSize="13"
-                               Foreground="{DynamicResource TextMutedBrush}" MaxWidth="340" TextWrapping="Wrap" TextAlignment="Center" />
-                    <StackPanel Orientation="Horizontal" Spacing="16" HorizontalAlignment="Center">
-                        <Button x:Name="EmptyRadioRetryButton" Classes="link-btn" Command="{Binding RetryRadioCommand}" IsVisible="{Binding RadioError}" Height="28" AutomationProperties.Name="{Binding L[Radio_Retry]}">
-                            <ToolTip.Tip>
-                                <StackPanel DataContext="{Binding #EmptyRadioRetryButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                    <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                        <PathIcon Data="{StaticResource Icon.Refresh}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                        <TextBlock Grid.Column="1" Text="{Binding L[Radio_Retry]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                    </Grid>
-                                    <TextBlock Text="{Binding RadioStatusHint}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
+                <TextBlock IsVisible="{Binding SeedUnavailable}" Text="{Binding L[Radio_SeedUnavailable]}"
+                           Margin="8,4" Foreground="{DynamicResource TextSecondaryBrush}" />
+                <ItemsControl Grid.Row="1" ItemsSource="{Binding RadioSeeds}" SizeChanged="OnSeedShelvesSizeChanged">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate><UniformGrid Rows="3" Columns="1" /></ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate x:DataType="vm:RadioSeedShelf">
+                            <Grid RowDefinitions="26,*">
+                                <TextBlock Text="{Binding Label}" Margin="8,0" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                <TextBlock Grid.Row="1" Text="{Binding EmptyLabel}" IsVisible="{Binding IsEmpty}" Margin="8,0"
+                                           VerticalAlignment="Center" Foreground="{DynamicResource TextSecondaryBrush}" />
+                                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,4,0"
+                                            IsVisible="{Binding #ShelfStrip.HasOverflow}">
+                                    <Button Classes="header-icon-btn" x:Name="ShelfPrevious" Tag="{Binding #ShelfStrip}" Click="OnShelfBrowse"
+                                            Width="28" Height="26" MinWidth="0" MinHeight="0" Padding="0" IsEnabled="{Binding #ShelfStrip.CanStepLeft}"
+                                            AutomationProperties.Name="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).L[Player_Previous]}">
+                                        <PathIcon Data="{StaticResource Icon.ChevronRight}" Width="12" Height="12" RenderTransform="rotate(180deg)" />
+                                    </Button>
+                                    <Button Classes="header-icon-btn" x:Name="ShelfNext" Tag="{Binding #ShelfStrip}" Click="OnShelfBrowse"
+                                            Width="28" Height="26" MinWidth="0" MinHeight="0" Padding="0" IsEnabled="{Binding #ShelfStrip.CanStepRight}"
+                                            AutomationProperties.Name="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).L[Player_Next]}">
+                                        <PathIcon Data="{StaticResource Icon.ChevronRight}" Width="12" Height="12" />
+                                    </Button>
                                 </StackPanel>
-                            </ToolTip.Tip>
-                            <TextBlock Text="{Binding L[Radio_Retry]}" FontSize="13" Foreground="{DynamicResource AccentTextBrush}" />
-                        </Button>
-                        <Button x:Name="EmptyRadioCancelButton" Classes="link-btn" Command="{Binding CancelRadioCommand}" Height="28" AutomationProperties.Name="{Binding RadioDismissLabel}">
-                            <ToolTip.Tip>
-                                <StackPanel DataContext="{Binding #EmptyRadioCancelButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                    <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                        <PathIcon Data="{StaticResource Icon.Close}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                        <TextBlock Grid.Column="1" Text="{Binding RadioDismissLabel}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                    </Grid>
-                                </StackPanel>
-                            </ToolTip.Tip>
-                            <TextBlock Text="{Binding RadioDismissLabel}" FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" />
-                        </Button>
-                    </StackPanel>
-                </StackPanel>
+                                <controls:RibbonScrollViewer x:Name="ShelfStrip" Grid.Row="1" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled"
+                                              HorizontalAlignment="Center" Width="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).SeedViewportWidth}"
+                                              CardStride="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).SeedStride}">
+                                    <ir:ItemsRepeater ItemsSource="{Binding Cards}" VerticalAlignment="Top">
+                                        <ir:ItemsRepeater.Layout><StackLayout Orientation="Horizontal" /></ir:ItemsRepeater.Layout>
+                                        <ir:ItemsRepeater.ItemTemplate>
+                                            <DataTemplate x:DataType="vm:RadioSeedCard">
+                                                <Grid Width="{Binding $parent[controls:RibbonScrollViewer].CardStride}">
+                                                    <Grid Classes="seed-tile" HorizontalAlignment="Center">
+                                                        <controls:QueueSurfaceButton Classes="seed-card"
+                                                                HorizontalContentAlignment="Center" Command="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).PlaySeedCommand}"
+                                                                CommandParameter="{Binding}" AutomationProperties.Name="{Binding ActionName}" ToolTip.Tip="{Binding Hint}">
+                                                            <Border Width="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).SeedSize}"
+                                                                    Height="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).SeedSize}"
+                                                                    ClipToBounds="True" CornerRadius="8" Background="{DynamicResource BgSkeletonBrush}">
+                                                                <Grid>
+                                                                    <Image controls:SmartImage.Quality="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).SeedQuality}"
+                                                                           controls:SmartImage.Source="{Binding Cover}" Stretch="UniformToFill" />
+                                                                    <Border VerticalAlignment="Bottom" Height="78" Background="{StaticResource SeedCaptionGradient}" />
+                                                                    <Border Classes="seed-hover" Background="#80000000">
+                                                                        <Path Data="{StaticResource Icon.Play}" Width="26" Height="26" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform" Fill="White" />
+                                                                    </Border>
+                                                                    <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto" ColumnSpacing="5"
+                                                                          VerticalAlignment="Bottom" Margin="10,0,10,8">
+                                                                        <TextBlock Grid.ColumnSpan="2" Text="{Binding Title}" FontWeight="SemiBold" Foreground="White"
+                                                                                   FontSize="14" TextTrimming="CharacterEllipsis" MaxLines="1" />
+                                                                        <TextBlock Grid.Row="1" Text="{Binding Artist}" FontSize="12" Foreground="#E0FFFFFF"
+                                                                                   TextTrimming="CharacterEllipsis" MaxLines="1" />
+                                                                        <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Spacing="3" VerticalAlignment="Center">
+                                                                            <Path Data="{StaticResource Icon.Play}" Width="9" Height="9" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform" Fill="White" />
+                                                                            <TextBlock Text="{Binding Plays}" Foreground="White" FontSize="11" FontFeatures="tnum" />
+                                                                        </StackPanel>
+                                                                    </Grid>
+                                                                </Grid>
+                                                            </Border>
+                                                        </controls:QueueSurfaceButton>
+                                                        <controls:QueueSurfaceButton Classes="seed-radio" Background="Transparent" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,12,16,0"
+                                                                Command="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).StartSeedRadioCommand}"
+                                                                CommandParameter="{Binding}" AutomationProperties.HelpText="{Binding Title}"
+                                                                ToolTip.Tip="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).L[Track_StartRadio]}"
+                                                                AutomationProperties.Name="{Binding $parent[UserControl].((vm:QueueViewModel)DataContext).L[Track_StartRadio]}">
+                                                            <Path Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" Stretch="Uniform" Fill="{Binding $parent[controls:QueueSurfaceButton].Foreground}" />
+                                                        </controls:QueueSurfaceButton>
+                                                    </Grid>
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ir:ItemsRepeater.ItemTemplate>
+                                    </ir:ItemsRepeater>
+                                </controls:RibbonScrollViewer>
+                            </Grid>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
             </Grid>
 
             <!-- Filter No Results -->
@@ -858,21 +716,15 @@
                     Foreground="{DynamicResource TextMutedBrush}" TextAlignment="Center" />
                 <Button x:Name="ResetQueueFilterButton" Classes="link-btn" Command="{Binding ResetQueueFilterCommand}"
                         Height="32" HorizontalAlignment="Center" AutomationProperties.Name="{Binding L[Queue_ResetFilter]}">
-                    <ToolTip.Tip>
-                        <StackPanel DataContext="{Binding #ResetQueueFilterButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                            <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                <PathIcon Data="{StaticResource Icon.MagnifyClose}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                <TextBlock Grid.Column="1" Text="{Binding L[Queue_ResetFilter]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                            </Grid>
-                        </StackPanel>
-                    </ToolTip.Tip>
                     <TextBlock Text="{Binding L[Queue_ResetFilter]}" FontSize="14" Foreground="{DynamicResource AccentTextBrush}" />
                 </Button>
             </StackPanel>
 
             <!-- The footer is part of the list extent, not an overlay above the player. -->
             <ScrollViewer x:Name="QueueScrollViewer" Grid.Row="3"
+                Classes="queue-list-layer" Classes.revealed="{Binding ShowQueueTracks}"
                 HorizontalScrollBarVisibility="Disabled"
+                IsHitTestVisible="{Binding ShowQueueTracks}"
                 IsVisible="{Binding ShowQueueTracks}">
                 <StackPanel Classes="queue-scroll-content" Classes.station="{Binding HasStation}">
                     <controls:TrackListControl x:Name="QueueTrackList"
@@ -887,91 +739,45 @@
                         RadioFeedbackRevision="{Binding RadioFeedbackRevision}"
                         EnableReordering="{Binding CanReorderItems}"
                         MoveItemCommand="{Binding MoveItemCommand}" />
-                    <Grid x:Name="RadioFooter" IsVisible="{Binding HasStation}" RowDefinitions="19,5,32" Margin="0,14,0,0"
-                          HorizontalAlignment="Center">
-                        <Panel>
-                            <TextBlock IsVisible="{Binding !ShowRadioStatus}" Text="{Binding L[Radio_WhatNext]}" FontSize="14" FontWeight="SemiBold"
-                                       Foreground="{DynamicResource TextSecondaryBrush}" HorizontalAlignment="Center" />
-                        </Panel>
-                        <Panel Grid.Row="2">
-                        <StackPanel IsVisible="{Binding !ShowRadioStatus}" Orientation="Horizontal" Spacing="20" HorizontalAlignment="Center">
-                            <Button x:Name="FooterRefreshButton" Classes="link-btn" Command="{Binding RefreshRadioCommand}" Height="32"
-                                    IsEnabled="{Binding CanReloadRadio}"  ToolTip.ShowOnDisabled="True">
-                                <ToolTip.Tip>
-                                    <StackPanel DataContext="{Binding #FooterRefreshButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                            <PathIcon Data="{StaticResource Icon.Refresh}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
-                                            <TextBlock Text="{Binding L[Radio_Refresh]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        </StackPanel>
-                                        <TextBlock Text="{Binding L[Radio_RefreshHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                        <TextBlock IsVisible="{Binding !CanReloadRadio}" Text="{Binding L[Radio_MemoryUnavailable]}" FontSize="11" Foreground="{DynamicResource SystemWarnOrangeBrush}" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </ToolTip.Tip>
-                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <PathIcon Data="{StaticResource Icon.Refresh}" Width="16" Height="16" Foreground="{DynamicResource AccentTextBrush}" />
-                                    <TextBlock Text="{Binding L[Radio_RefreshShort]}" FontSize="14" Foreground="{DynamicResource AccentTextBrush}" VerticalAlignment="Center" />
-                                </StackPanel>
-                            </Button>
-                            <Button x:Name="FooterMoreButton" Classes="link-btn" Command="{Binding MoreRadioCommand}" Height="32"
-                                    IsEnabled="{Binding CanReloadRadio}"  ToolTip.ShowOnDisabled="True">
-                                <ToolTip.Tip>
-                                    <StackPanel DataContext="{Binding #FooterMoreButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                            <PathIcon Data="{StaticResource Icon.Plus}" Width="13" Height="13" Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center" />
-                                            <TextBlock Text="{Binding L[Radio_More]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        </StackPanel>
-                                        <TextBlock Text="{Binding L[Radio_MoreHint]}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                        <TextBlock IsVisible="{Binding !CanReloadRadio}" Text="{Binding L[Radio_MemoryUnavailable]}" FontSize="11" Foreground="{DynamicResource SystemWarnOrangeBrush}" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </ToolTip.Tip>
-                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                    <PathIcon Data="{StaticResource Icon.Plus}" Width="16" Height="16" Foreground="{DynamicResource AccentTextBrush}" />
-                                    <TextBlock Text="{Binding L[Radio_MoreShort]}" FontSize="14" Foreground="{DynamicResource AccentTextBrush}" VerticalAlignment="Center" />
-                                </StackPanel>
-                            </Button>
-                        </StackPanel>
-                        <Button x:Name="FooterBusyCancelButton" Classes="link-btn" Command="{Binding CancelRadioCommand}"
-                                IsVisible="{Binding RadioBusy}" Height="32" HorizontalAlignment="Center" AutomationProperties.Name="{Binding RadioDismissLabel}">
-                            <ToolTip.Tip>
-                                <StackPanel DataContext="{Binding #FooterBusyCancelButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                    <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                        <PathIcon Data="{StaticResource Icon.Close}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                        <TextBlock Grid.Column="1" Text="{Binding RadioDismissLabel}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                    </Grid>
-                                </StackPanel>
-                            </ToolTip.Tip>
-                            <TextBlock Text="{Binding RadioDismissLabel}" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}" />
+                    <controls:TrackSkeletonList Count="4" FadeBottom="True" Margin="16,0" IsVisible="{Binding IsRadioAdding}" />
+                    <StackPanel x:Name="RadioFooter" IsVisible="{Binding ShowRadioFooter}" Margin="16,12,16,0"
+                                Orientation="Horizontal" HorizontalAlignment="Center" MinHeight="38">
+                        <Button Classes="header-icon-btn" Command="{Binding MoreRadioCommand}" IsEnabled="{Binding CanReloadRadio}"
+                                ToolTip.Tip="{Binding L[Radio_MoreShort]}" AutomationProperties.Name="{Binding L[Radio_MoreShort]}">
+                            <PathIcon Data="{StaticResource Icon.Plus}" Width="17" Height="17" />
                         </Button>
-                        <StackPanel IsVisible="{Binding RadioError}" Orientation="Horizontal" Spacing="20" HorizontalAlignment="Center">
-                            <Button x:Name="FooterRetryButton" Classes="link-btn" Command="{Binding RetryRadioCommand}" Height="32" AutomationProperties.Name="{Binding L[Radio_Retry]}">
-                                <ToolTip.Tip>
-                                    <StackPanel DataContext="{Binding #FooterRetryButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                            <PathIcon Data="{StaticResource Icon.Refresh}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource AccentBrush}" />
-                                            <TextBlock Grid.Column="1" Text="{Binding L[Radio_Retry]}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        </Grid>
-                                        <TextBlock Text="{Binding RadioStatusHint}" FontSize="11" Foreground="{DynamicResource TextMutedBrush}" TextWrapping="Wrap" />
-                                    </StackPanel>
-                                </ToolTip.Tip>
-                                <TextBlock Text="{Binding L[Radio_Retry]}" FontSize="14" Foreground="{DynamicResource AccentTextBrush}" />
-                            </Button>
-                            <Button x:Name="FooterDismissButton" Classes="link-btn" Command="{Binding CancelRadioCommand}" Height="32" AutomationProperties.Name="{Binding RadioDismissLabel}">
-                                <ToolTip.Tip>
-                                    <StackPanel DataContext="{Binding #FooterDismissButton.((vm:QueueViewModel)DataContext)}" x:DataType="vm:QueueViewModel" Spacing="3">
-                                        <Grid ColumnDefinitions="13,*" ColumnSpacing="6">
-                                            <PathIcon Data="{StaticResource Icon.Close}" Width="13" Height="13" VerticalAlignment="Top" Foreground="{DynamicResource TextSecondaryBrush}" />
-                                            <TextBlock Grid.Column="1" Text="{Binding RadioDismissLabel}" FontSize="13" FontWeight="SemiBold" TextWrapping="Wrap" />
-                                        </Grid>
-                                    </StackPanel>
-                                </ToolTip.Tip>
-                                <TextBlock Text="{Binding RadioDismissLabel}" FontSize="14" Foreground="{DynamicResource TextSecondaryBrush}" />
-                            </Button>
-                        </StackPanel>
-                        </Panel>
-                    </Grid>
-                    <Border Height="1" IsVisible="{Binding !HasStation}"
-                        Background="{DynamicResource BgHighlightBrush}"
-                        Margin="0,8,0,0" />
+                        <Border Width="1" Height="16" Background="{DynamicResource BgHighlightBrush}" VerticalAlignment="Center" />
+                        <Button Classes="header-icon-btn" Command="{Binding RadioRefreshOrRetryCommand}" IsEnabled="{Binding CanReloadRadio}"
+                                AutomationProperties.Name="{Binding RadioRefreshLabel}" ToolTip.Tip="{Binding RadioRefreshTooltip}">
+                            <PathIcon Data="{StaticResource Icon.Refresh}" Width="16" Height="16" />
+                        </Button>
+                    </StackPanel>
+                    <StackPanel x:Name="QueueStartRadioFooter" IsVisible="{Binding ShowStartRadioFooter}" Margin="16,12,16,0"
+                                Orientation="Horizontal" HorizontalAlignment="Center" MinHeight="38">
+                        <Button Classes="radio-pill-main" Command="{Binding StartRadioFromQueueCommand}"
+                                AutomationProperties.Name="{Binding L[Track_StartRadio]}">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <PathIcon Data="{StaticResource Icon.RadioTower}" Width="16" Height="16" />
+                                <TextBlock Text="{Binding L[Track_StartRadio]}" FontSize="13" VerticalAlignment="Center" />
+                                <TextBlock Text="{Binding QueueRadioSeedTitle}" TextTrimming="CharacterEllipsis" MaxWidth="220"
+                                           FontSize="13" Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                        <Border Width="1" Height="16" Background="{DynamicResource BgHighlightBrush}" VerticalAlignment="Center" />
+                        <Button x:Name="QueueStartRadioStyleButton" Classes="radio-pill-chevron" VerticalAlignment="Center"
+                                AutomationProperties.Name="{Binding L[Radio_ChooseStyle]}" ToolTip.Tip="{Binding L[Radio_ChooseStyle]}">
+                            <PathIcon Data="{StaticResource Icon.ChevronDown}" Width="14" Height="14" />
+                            <Button.Flyout>
+                                <MenuFlyout Placement="TopEdgeAlignedRight" x:DataType="vm:QueueViewModel"
+                                            Opened="OnRadioFlyoutOpened" Closed="OnRadioFlyoutClosed">
+                                    <MenuFlyout.ItemsSource>
+                                        <controls:RadioStyleMenuItems Command="{CompiledBinding StartRadioFromQueueWithStyleCommand}" DefaultCommand="{CompiledBinding StartRadioFromQueueCommand}"
+                                            ShowAuthenticated="{CompiledBinding ShowFamiliarRadioStyle}" />
+                                    </MenuFlyout.ItemsSource>
+                                </MenuFlyout>
+                            </Button.Flyout>
+                        </Button>
+                    </StackPanel>
                 </StackPanel>
             </ScrollViewer>
         </Grid>

@@ -526,10 +526,12 @@
                         CornerRadius="6"
                         Padding="{TemplateBinding Padding}">
 
-                        <Grid ColumnDefinitions="24, *, Auto, Auto">
+                        <Grid ColumnDefinitions="Auto, *, Auto, Auto">
                             <ContentPresenter Name="PART_IconPresenter"
                                 Content="{TemplateBinding Icon}"
                                 Width="16" Height="16"
+                                Margin="0,0,8,0"
+                                IsVisible="{TemplateBinding Icon, Converter={x:Static ObjectConverters.IsNotNull}}"
                                 HorizontalAlignment="Left"
                                 VerticalAlignment="Center" />
 
@@ -603,10 +605,12 @@
                     BorderThickness="1"
                     CornerRadius="6"
                     Padding="{TemplateBinding Padding}">
-                    <Grid ColumnDefinitions="24, *, Auto">
+                    <Grid ColumnDefinitions="Auto, *, Auto">
                         <ContentPresenter Name="PART_IconPresenter"
                             Content="{TemplateBinding Icon}"
                             Width="16" Height="16"
+                            Margin="0,0,8,0"
+                            IsVisible="{TemplateBinding Icon, Converter={x:Static ObjectConverters.IsNotNull}}"
                             HorizontalAlignment="Left"
                             VerticalAlignment="Center" />
 

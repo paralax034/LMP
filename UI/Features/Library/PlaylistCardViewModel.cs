@@ -1,8 +1,7 @@
 using Avalonia.Media;
+using LMP.Core.Youtube.Music;
 
 namespace LMP.UI.Features.Library;
-
-public enum PlaylistRadioAction { Start, Add, Remove }
 
 /// <summary>
 /// ViewModel for a playlist card in the library.
@@ -72,7 +71,6 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
     {
         OnPropertyChanged(nameof(FormattedTrackCount));
         RadioCommand?.NotifyCanExecuteChanged();
-        AddRadioSourceCommand?.NotifyCanExecuteChanged();
     }
 
     partial void OnThumbnailUrlChanged(string? value)
@@ -247,33 +245,18 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
 
     /// <summary>Play playlist (smart play/pause).</summary>
     public IAsyncRelayCommand PlayCommand { get; }
-    public bool RadioActive => _playerControl.Station != null;
-    public bool CanRemoveRadioSources => RadioActive && PlaylistIsSource && _playerControl.EditingStation?.Sources.Count > 1;
-    public bool PlaylistIsSource => _playerControl.EditingStation?.Sources.Any(s => s.Key == "playlist:" + Playlist.Id) == true;
-    partial void OnIsMenuOpenChanged(bool value)
+    public IAsyncRelayCommand<string?> RadioCommand { get; }
+    private PlaybackController.RadioIntent? _radioMenuIntent;
+    public string StartRadioMenuLabel => L[_radioMenuIntent?.CommittedStation != null ? "Radio_StartNew" : "Track_StartRadio"];
+    public bool ShowFamiliarRadioStyle => _radioMenuIntent?.Owner.IsAuthenticated == true;
+    internal void PrepareRadioMenu()
     {
-        _playerControl.RadioChanged -= RefreshRadioMenu;
-        _playerControl.QueueChanged -= RefreshRadioMenu;
-        if (!value || _isDisposed) return;
-        _playerControl.RadioChanged += RefreshRadioMenu;
-        _playerControl.QueueChanged += RefreshRadioMenu;
-        RefreshRadioMenu();
+        _radioMenuIntent = _playerControl.CaptureRadioIntent();
+        OnPropertyChanged(nameof(ShowFamiliarRadioStyle));
+        OnPropertyChanged(nameof(StartRadioMenuLabel));
     }
 
-    private void RefreshRadioMenu()
-    {
-        if (_isDisposed || !IsMenuOpen) return;
-        OnPropertyChanged(nameof(RadioActive));
-        OnPropertyChanged(nameof(PlaylistIsSource));
-        OnPropertyChanged(nameof(CanRemoveRadioSources));
-        RadioCommand.NotifyCanExecuteChanged();
-        AddRadioSourceCommand.NotifyCanExecuteChanged();
-        RemoveRadioSourceCommand.NotifyCanExecuteChanged();
-    }
-
-    public IAsyncRelayCommand AddRadioSourceCommand { get; }
-    public IAsyncRelayCommand RemoveRadioSourceCommand { get; }
-    public IAsyncRelayCommand RadioCommand { get; }
+    internal void ReleaseRadioMenu() => _radioMenuIntent = null;
 
     /// <summary>Opens the edit dialog.</summary>
     public IAsyncRelayCommand EditCommand { get; }
@@ -293,7 +276,7 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
         Action<string> onOpen,
         Func<Core.Models.Playlist, Task> addToQueueAction,
         Func<Core.Models.Playlist, Task> playAction,
-        Func<Core.Models.Playlist, PlaylistRadioAction, Task> radioAction,
+        Func<Core.Models.Playlist, PlaybackController.RadioIntent, YtmFilterToken?, Task> radioAction,
         Func<string, Task>? onDelete = null,
         Func<Core.Models.Playlist, Task>? onEdit = null)
     {
@@ -334,17 +317,13 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
             if (!_isDisposed) await _addToQueueAction(Playlist);
         });
 
-        RadioCommand = new AsyncRelayCommand(
-            () => !_isDisposed && TrackCount > 0 ? radioAction(Playlist, PlaylistRadioAction.Start) : Task.CompletedTask,
-            () => !_isDisposed && TrackCount > 0);
-        AddRadioSourceCommand = new AsyncRelayCommand(
-            () => !_isDisposed && TrackCount > 0 && RadioActive && !PlaylistIsSource
-                ? radioAction(Playlist, PlaylistRadioAction.Add) : Task.CompletedTask,
-            () => !_isDisposed && TrackCount > 0 && RadioActive && !PlaylistIsSource);
-        RemoveRadioSourceCommand = new AsyncRelayCommand(
-            () => !_isDisposed && CanRemoveRadioSources
-                ? radioAction(Playlist, PlaylistRadioAction.Remove) : Task.CompletedTask,
-            () => !_isDisposed && CanRemoveRadioSources);
+        RadioCommand = new AsyncRelayCommand<string?>(code =>
+        {
+            if (_isDisposed || TrackCount == 0 || _radioMenuIntent is not { } intent ||
+                intent != _playerControl.CaptureRadioIntent()) return Task.CompletedTask;
+            return YtmRadioFilterCatalog.TryResolveMenuFilter(code, intent.Owner.IsAuthenticated, out var filter)
+                ? radioAction(Playlist, intent, filter) : Task.CompletedTask;
+        }, _ => !_isDisposed && TrackCount > 0);
 
         PlayCommand = new AsyncRelayCommand(async () =>
         {
@@ -572,8 +551,6 @@ public sealed partial class PlaylistCardViewModel : ViewModelBase
             _isDisposed = true;
 
             _playerControl.PlaybackPurityChanged -= OnPlaybackPurityChanged;
-            _playerControl.RadioChanged -= RefreshRadioMenu;
-            _playerControl.QueueChanged -= RefreshRadioMenu;
             _auth.OnAuthStateChanged -= _authChangedHandler;
             LocalizationService.Instance.LanguageChanged -= _languageChangedHandler;
         }

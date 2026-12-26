@@ -54,7 +54,13 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
     private readonly ConcurrentDictionary<string, AudioCacheEntry> _entries = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _trackIndex = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _saveLock = new(1, 1);
-    private readonly SemaphoreSlim _evictLock = new(1, 1);
+    private readonly Lock _disposeGate = new();
+    private Task? _disposeTask;
+#if DEBUG
+    internal Func<Task>? BeforeIndexWriteAsync { get; set; }
+#endif
+    // Clearing and eviction mutate the same index and files. Share one maintenance gate
+    // so shutdown can close admission, drain the active operation and flush its changes.
     private readonly SemaphoreSlim _maintenanceLock = new(1, 1);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _fileLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, CacheFileHandle> _fileHandles = new(StringComparer.Ordinal);
@@ -323,8 +329,8 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
     /// <summary>
     /// Returns the best local cache for fast startup of a partially cached track.
     /// </summary>
-    internal AudioCacheEntry? FindBestStartupCache(string trackId, int minContiguousBytes) =>
-        TryWithIdVariants(trackId, id => FindBestStartupCacheCore(id, minContiguousBytes));
+    internal AudioCacheEntry? FindBestStartupCache(string trackId, int minContiguousBytes, StreamSelectionHint requested = default) =>
+        TryWithIdVariants(trackId, id => FindBestStartupCacheCore(id, minContiguousBytes, requested));
 
     /// <summary>
     /// Returns the best fully cached version of a track.
@@ -404,17 +410,20 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         }
     }
 
-    private AudioCacheEntry? FindBestStartupCacheCore(string trackId, int minContiguousBytes)
+    private AudioCacheEntry? FindBestStartupCacheCore(string trackId, int minContiguousBytes, StreamSelectionHint requested)
     {
         if (string.IsNullOrEmpty(trackId)) return null;
         if (!_trackIndex.TryGetValue(trackId, out var keys)) return null;
 
         AudioCacheEntry? best = null;
         long bestContiguous = long.MinValue;
+        int requestedBitrate = AudioConstants.NormalizeBitrate(requested.BitrateKbps);
 
         foreach (var key in keys.Keys)
         {
-            if (!_entries.TryGetValue(key, out var entry))
+            if (!_entries.TryGetValue(key, out var entry) ||
+                (requested.HasFormat && entry.Format != requested.Format) ||
+                (requested.HasBitrate && AudioConstants.NormalizeBitrate(entry.Bitrate) != requestedBitrate))
                 continue;
 
             string path = GetCachePath(entry);
@@ -586,7 +595,8 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
             LastAccessedAt = DateTime.UtcNow
         });
 
-        entry.OriginalUrl = url;
+        if (!string.IsNullOrEmpty(url))
+            entry.OriginalUrl = url;
         entry.LastAccessedAt = DateTime.UtcNow;
 
         if (!entry.IsComplete && totalSize > 0 && entry.TotalSize > 0 && entry.TotalSize != totalSize)
@@ -607,6 +617,16 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         AddToTrackIndex(trackId, cacheKey);
         MarkDirty();
         return entry;
+    }
+
+    internal static bool HasDifferentStreamItag(string previousUrl, string currentUrl)
+    {
+        if (string.IsNullOrEmpty(previousUrl) || string.IsNullOrEmpty(currentUrl))
+            return false;
+
+        string? previousItag = UrlEx.TryGetQueryParameterValue(previousUrl, "itag");
+        string? currentItag = UrlEx.TryGetQueryParameterValue(currentUrl, "itag");
+        return previousItag != null && currentItag != null && previousItag != currentItag;
     }
 
     /// <summary>
@@ -692,6 +712,19 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         {
             try { fileLock.Release(); } catch (ObjectDisposedException) { }
         }
+    }
+
+    internal void RemoveMismatchedStream(string cacheKey, string url, long contentLength)
+    {
+        if (!_entries.TryGetValue(cacheKey, out var entry)
+            || (!HasDifferentStreamItag(entry.OriginalUrl, url)
+                && (entry.TotalSize <= 0 || contentLength <= 0 || entry.TotalSize == contentLength)))
+            return;
+
+        if (TryGetFileHandle(cacheKey) is { } handle && (handle.LeaseCount > 0 || handle.ActiveIoCount > 0))
+            throw new IOException("Cannot replace a stream cache entry while its previous source is active.");
+
+        RemoveCache(cacheKey);
     }
 
     private void RemoveCache(string cacheKey) => RemoveCacheCore(cacheKey, saveIndex: true);
@@ -1025,28 +1058,19 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         CancellationToken ct = default,
         string? targetDirectory = null)
     {
-        var entry = FindBestCache(trackId);
-        if (entry == null)
-        {
-            Log.Warn($"[AudioCache] Track {trackId} not fully cached, cannot export");
-            return false;
-        }
-
-        return await PromoteCacheToDownloadsAsync(entry, getTrackFunc, updateTrackFunc, ct, targetDirectory).ConfigureAwait(false);
-    }
-
-    private async Task<bool> PromoteCacheToDownloadsAsync(
-        AudioCacheEntry entry,
-        Func<string, Task<TrackInfo?>> getTrackFunc,
-        Func<TrackInfo, Task> updateTrackFunc,
-        CancellationToken ct,
-        string? targetDirectory = null)
-    {
-        if (!await _maintenanceLock.WaitAsync(1000, ct).ConfigureAwait(false))
+        if (_disposed || !await _maintenanceLock.WaitAsync(1000, ct).ConfigureAwait(false))
             return false;
 
         try
         {
+            if (_disposed) return false;
+            var entry = FindBestCache(trackId);
+            if (entry == null)
+            {
+                Log.Warn($"[AudioCache] Track {trackId} not fully cached, cannot export");
+                return false;
+            }
+
             var track = await getTrackFunc(entry.TrackId).ConfigureAwait(false);
             if (track == null)
             {
@@ -1143,9 +1167,10 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         long limit = targetLimitBytes ?? Volatile.Read(ref _maxCacheSize);
         if (limit <= 0) return 0;
 
-        await _evictLock.WaitAsync(ct).ConfigureAwait(false);
+        await _maintenanceLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (_disposed) return 0;
             limit = targetLimitBytes ?? Volatile.Read(ref _maxCacheSize);
             if (limit <= 0) return 0;
 
@@ -1219,12 +1244,13 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         }
         finally
         {
-            _evictLock.Release();
+            _maintenanceLock.Release();
         }
     }
 
     public async Task ClearAllAsync(CancellationToken ct = default)
     {
+        if (_disposed) return;
         if (!await _maintenanceLock.WaitAsync(5000, ct).ConfigureAwait(false))
         {
             Log.Warn("[AudioCache] ClearAllAsync: couldn't acquire lock");
@@ -1234,7 +1260,9 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         bool saveLockAcquired = false;
         try
         {
+            if (_disposed) return;
             saveLockAcquired = await _saveLock.WaitAsync(5000, ct).ConfigureAwait(false);
+            if (!saveLockAcquired || _disposed) return;
             Interlocked.Exchange(ref _dirty, 0);
 
             Log.Info("[AudioCache] Clearing all cache...");
@@ -1248,8 +1276,7 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         }
         finally
         {
-            if (saveLockAcquired)
-                try { _saveLock.Release(); } catch (ObjectDisposedException) { }
+            if (saveLockAcquired) _saveLock.Release();
             _maintenanceLock.Release();
         }
 
@@ -1736,30 +1763,42 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
 
         try
         {
-            if (_disposed || Interlocked.Exchange(ref _dirty, 0) == 0)
-                return;
+            if (!_disposed)
+                await SaveDirtyIndexLockedAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _saveLock.Release();
+        }
+    }
 
+    // The dirty flag describes mutations, not whether an atomic write is still in flight.
+    // The save gate must be held for the entire snapshot and atomic replace.
+    private async Task SaveDirtyIndexLockedAsync()
+    {
+        if (Interlocked.Exchange(ref _dirty, 0) == 0)
+            return;
+
+        try
+        {
             var envelope = BuildIndexEnvelope();
             byte[] bytes = MemoryPackSerializer.Serialize(envelope);
             var binPath = Path.Combine(_cacheDirectory, CacheMetadataBinFileName);
+#if DEBUG
+            if (BeforeIndexWriteAsync is { } beforeWrite)
+                await beforeWrite().ConfigureAwait(false);
+#endif
             await AtomicFile.WriteBytesAsync(binPath, bytes, createBackup: false, ct: CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (ObjectDisposedException) when (_disposed)
-        {
         }
         catch (Exception ex)
         {
             MarkDirty();
             Log.Warn($"[AudioCache] Failed to atomic save index: {ex.Message}");
         }
-        finally
-        {
-            try { _saveLock.Release(); } catch (ObjectDisposedException) { }
-        }
     }
 
     /// <summary>
-    /// Synchronous atomic cache index save for the shutdown path.
+    /// Synchronous atomic cache index save for the initial migration path.
     /// </summary>
     private void SaveIndexSync()
     {
@@ -1908,40 +1947,41 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
 
     #region Dispose
 
-    public void Dispose()
+    public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+    public ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-
-        _timerCts.Cancel();
-        try { _autoSaveTask.Wait(200); } catch { }
-
-        SaveIndexSync();
-
-        _disposed = true;
-        ForceCloseAllHandles();
-
-        foreach (var fileLock in _fileLocks.Values)
-        {
-            try { fileLock.Dispose(); } catch { }
-        }
-
-        _timerCts.Dispose();
-        _maintenanceLock.Dispose();
-        _evictLock.Dispose();
-        _saveLock.Dispose();
+        lock (_disposeGate)
+            return new ValueTask(_disposeTask ??= DisposeCoreAsync());
     }
 
-    public async ValueTask DisposeAsync()
+    private async Task DisposeCoreAsync()
     {
-        if (_disposed) return;
-
+        // Stop new index writes before waiting for the timer and any fire-and-forget writer.
+        _disposed = true;
         _timerCts.Cancel();
-
         try { await _autoSaveTask.ConfigureAwait(false); } catch { }
 
-        await SaveIndexAsync().ConfigureAwait(false);
+        // The lock order matches ClearAll/EnforceLimits: maintenance then save. A clean
+        // index may still have a writer in flight, and an admitted eviction may dirty it.
+        await _maintenanceLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await _saveLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await SaveDirtyIndexLockedAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                _saveLock.Release();
+            }
+        }
+        finally
+        {
+            _maintenanceLock.Release();
+        }
 
-        _disposed = true;
         ForceCloseAllHandles();
 
         foreach (var fileLock in _fileLocks.Values)
@@ -1950,9 +1990,8 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         }
 
         _timerCts.Dispose();
-        _maintenanceLock.Dispose();
-        _evictLock.Dispose();
-        _saveLock.Dispose();
+        // Both managed-only gates remain usable by previously queued callers. They
+        // see the closed admission under the gate and leave without touching files.
     }
 
     #endregion

@@ -40,6 +40,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
     public event NotifyCollectionChangedEventHandler? CollectionChanged;
     public event Action? SelectionChanged;
     internal event Action? FilterMembershipChanged;
+    internal event Action? FilterApplied;
 
     public int TotalCount => _index.Count;
     public int FilteredCount => _filteredCount;
@@ -56,7 +57,7 @@ public sealed class VirtualTrackList : IVirtualTrackList
     public bool IsQueueContext { get; set; }
     public string? SourceContextId { get; set; }
     public Action<IReadOnlyList<TrackInfo>>? RemoveFromPlaylistAction { get; set; }
-    public Action<IReadOnlyList<TrackInfo>>? StartRadioAction { get; set; }
+    public Action<TrackInfo, PlaybackController.RadioIntent, Core.Youtube.Music.YtmFilterToken?>? StartRadioAction { get; set; }
     internal bool DispatchCollectionChangedSynchronously { get; set; }
 
     public VirtualTrackList(TrackViewModelFactory vmFactory, Action<TrackInfo>? onPlay = null)
@@ -197,6 +198,11 @@ public sealed class VirtualTrackList : IVirtualTrackList
             return;
         }
 
+        bool trimmedChanged = !string.Equals(
+            _currentFilterQuery.Trim(),
+            normalized.Trim(),
+            StringComparison.Ordinal);
+
         _currentFilterQuery = normalized;
         RebuildFilteredIndices(_currentFilterQuery);
         bool selectionPruned = PruneHiddenSelections();
@@ -204,6 +210,8 @@ public sealed class VirtualTrackList : IVirtualTrackList
         RaiseReset();
         if (selectionPruned)
             NotifySelectionChanged();
+        if (trimmedChanged)
+            RaiseFilterApplied();
     }
 
     private void HandleSearchTextChanged(TrackInfo track, bool isPublication)
@@ -767,38 +775,53 @@ public sealed class VirtualTrackList : IVirtualTrackList
         NotifySelectionChanged();
     }
 
+    private bool TryGetSingleSelectedIndex(out int index)
+    {
+        index = -1;
+        if (_selectedTrackIds.Count != 1 || _index.HasDuplicateIds) return false;
+        using var ids = _selectedTrackIds.GetEnumerator();
+        if (ids.MoveNext()) index = IndexOfTrackId(ids.Current);
+        return index >= 0;
+    }
+
     public List<TrackInfo> GetSelectedTracks()
     {
         if (_selectedTrackIds.Count == 0) return [];
-
+        if (TryGetSingleSelectedIndex(out int index))
+            return [_index.GetTrack(_filteredIndices[index])];
         var list = new List<TrackInfo>(_selectedTrackIds.Count);
-        for (int i = 0; i < _filteredCount; i++)
-        {
-            var track = _index.GetTrack(_filteredIndices[i]);
-            if (track != null && _selectedTrackIds.Contains(track.Id))
-            {
-                list.Add(track);
-            }
-        }
-
+        foreach (int i in EnumerateSelectedIndices())
+            list.Add(_index.GetTrack(_filteredIndices[i]));
         return list;
     }
 
-    public List<TrackItemViewModel> GetSelectedViewModelsOrdered()
+    public IEnumerable<int> EnumerateSelectedIndices()
     {
-        var list = new List<TrackItemViewModel>(_activeVms.Count);
-        for (int i = 0; i < _filteredCount; i++)
+        int count = _selectedTrackIds.Count;
+        if (count == 0) yield break;
+
+        // A context click usually selects one track. Avoid scanning the entire list.
+        // Repeated IDs require the full projection to include every matching row.
+        if (TryGetSingleSelectedIndex(out int single))
         {
-            int masterIndex = _filteredIndices[i];
-            var track = _index.GetTrack(masterIndex);
-            if (track != null && _selectedTrackIds.Contains(track.Id))
+            yield return single;
+            yield break;
+        }
+        if (!_index.HasDuplicateIds && count <= _filteredCount / 16)
+        {
+            var indices = new List<int>(count);
+            foreach (var id in _selectedTrackIds)
             {
-                if (_activeVms.TryGetValue(masterIndex, out var vm))
-                    list.Add(vm);
+                int index = IndexOfTrackId(id);
+                if (index >= 0) indices.Add(index);
             }
+            indices.Sort();
+            foreach (int index in indices) yield return index;
+            yield break;
         }
 
-        return list;
+        for (int i = 0; i < _filteredCount; i++)
+            if (IsIndexSelected(i)) yield return i;
     }
 
     public void UpdatePlaybackState(TrackInfo? currentTrack, bool isPlaying)
@@ -931,13 +954,11 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
         foreach (var kvp in _activeVms)
         {
-            if (_realizedVms.Contains(kvp.Value))
+            // Selection lives in _selectedTrackIds, independently of row lifetime.
+            if (_realizedVms.Contains(kvp.Value) || kvp.Value.IsMenuOpen)
                 continue;
 
             int masterIdx = kvp.Key;
-            var track = _index.GetTrack(masterIdx);
-            if (track != null && _selectedTrackIds.Contains(track.Id))
-                continue;
 
             bool isVisible = isUnfiltered
                 ? masterIdx >= minVisual && masterIdx <= maxVisual
@@ -999,6 +1020,14 @@ public sealed class VirtualTrackList : IVirtualTrackList
 
     private void NotifySelectionChanged() => SelectionChanged?.Invoke();
 
+    private void RaiseFilterApplied()
+    {
+        if (DispatchCollectionChangedSynchronously || Dispatcher.UIThread.CheckAccess())
+            FilterApplied?.Invoke();
+        else
+            Dispatcher.UIThread.Post(() => FilterApplied?.Invoke());
+    }
+
     private void RaiseReset()
     {
         RaiseCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
@@ -1037,5 +1066,6 @@ public sealed class VirtualTrackList : IVirtualTrackList
         CollectionChanged = null;
         SelectionChanged = null;
         FilterMembershipChanged = null;
+        FilterApplied = null;
     }
 }

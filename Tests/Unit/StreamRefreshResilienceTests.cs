@@ -289,8 +289,9 @@ public static class StreamRefreshResilienceTests
         TestAssert.Null(PlaybackEngine.SelectContinuationVariantFromEntry(variants, webmHint, 1_234_567));
         TestAssert.Null(PlaybackEngine.SelectContinuationVariantFromEntry(
             variants, new StreamSelectionHint(AudioFormat.Mp4, 128), WebmLength));
-        TestAssert.Equal(AudioFormat.WebM,
-            PlaybackEngine.SelectContinuationVariantFromEntry(variants, webmHint, 0)?.Format ?? AudioFormat.Unknown);
+        TestAssert.Equal(251,
+            PlaybackEngine.SelectContinuationVariantFromEntry(variants, webmHint, 0)?.Itag ?? 0,
+            "Without a known size, the nearest bitrate must win within the source container");
 
         var entry = new AudioCacheEntry
         {
@@ -304,6 +305,81 @@ public static class StreamRefreshResilienceTests
         TestAssert.True(PlaybackEngine.IsContinuationVariantCompatible(entry, AudioFormat.WebM, 142, 6_511_915));
 
         return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Quality selection skips expired URLs and preserves exact continuation", Group = TestGroups.Network, Order = 38)]
+    public static Task TestQualitySelectionAndExpiryAsync()
+    {
+        const long size = 2_000_000;
+        var requested = new StreamSelectionHint(AudioFormat.WebM, 135);
+        var expired = MakeQualityStream(251, "webm", 135_000, size, BuildVariantUrl(251) + "&expire=1");
+        var webm = MakeQualityStream(250, "webm", 102_000, size, BuildVariantUrl(250));
+        var mp4 = MakeQualityStream(140, "mp4", 126_000, size, BuildVariantUrl(140));
+        var manifest = new Core.Youtube.Videos.Streams.StreamManifest([expired, mp4, webm]);
+        var streams = manifest.GetAudioOnlyStreams();
+
+        TestAssert.True(YoutubeProvider.HasStaleStreamOptions(manifest));
+        TestAssert.Equal(3, YoutubeProvider.MapManifestToOptions(manifest).Count, "Keep known qualities visible during refresh");
+        TestAssert.Equal(2, YoutubeProvider.MapManifestToOptions(manifest, requireFreshUrls: true).Count);
+        TestAssert.Equal(250, YoutubeProvider.SelectBestStream(streams, requested, AudioQualityPreference.Standard)?.Itag ?? 0);
+        TestAssert.Equal(140, YoutubeProvider.SelectBestStream(streams, default, AudioQualityPreference.Standard)?.Itag ?? 0);
+        TestAssert.Null(YoutubeProvider.SelectBestStream(streams, requested, AudioQualityPreference.Standard,
+            requireExactFormat: true, expectedContentLength: size, expectedItag: 251), "An equal-sized neighboring itag is not a continuation");
+
+        var exact = MakeQualityStream(251, "webm", 100_000, size, BuildVariantUrl(251));
+        TestAssert.Equal(251, YoutubeProvider.SelectBestStream([webm, exact], requested, AudioQualityPreference.Standard,
+            requireExactFormat: true, expectedContentLength: size, expectedItag: 251)?.Itag ?? 0);
+
+        var request = new StreamUrlRequest(StreamUrlRequestKind.Refresh, "yt_quality", AudioFormat.WebM, 135, size, expired.Url, false);
+        var replacement = new ResolvedStreamDescriptor
+        {
+            TrackId = request.TrackId, Url = webm.Url, Itag = 250, Format = AudioFormat.WebM,
+            Codec = AudioCodec.Opus, BitrateKbps = 118, ContentLengthBytes = size, Origin = StreamSource.YouTubeApi
+        };
+        TestAssert.False(PlaybackEngine.MatchesSourceVariant(request, replacement));
+        TestAssert.False(PlaybackEngine.MatchesSourceVariant(request, replacement with { Itag = 251, ContentLengthBytes = size + 1 }));
+        TestAssert.True(PlaybackEngine.MatchesSourceVariant(request, replacement with { Itag = 251, Url = exact.Url }));
+        return Task.CompletedTask;
+    }
+
+    private static Core.Youtube.Videos.Streams.AudioOnlyStreamInfo MakeQualityStream(
+        int itag, string container, int bitrate, long size, string url) =>
+        new(itag, url, new(container), new(size), new(bitrate), container == "webm" ? "opus" : "mp4a.40.2", null, true, false);
+
+    [TestMethod(TestCategory.Unit, "Reopening Changed Quality Waits For Cache Lease", Group = TestGroups.Network, Order = 39)]
+    public static async Task TestQualityRecoveryCacheIsolationAsync()
+    {
+        using var temp = new TempCacheManager();
+        var cache = temp.Manager;
+        const string trackId = "yt_reopen_test";
+        const long size = 4096;
+        var key = AudioSourceFactory.BuildCacheKey(trackId, AudioFormat.WebM, 135);
+        var originalUrl = BuildVariantUrl(251);
+        var replacementUrl = BuildVariantUrl(250);
+        _ = cache.CreateOrUpdate(key, trackId, originalUrl, size, AudioFormat.WebM, AudioCodec.Opus, 135);
+        await cache.WriteRangeAsync(key, 0, new byte[(int)size]).ConfigureAwait(false);
+        TestAssert.NotNull(cache.GetCompleteEntry(key));
+
+        cache.AcquireLease(key);
+        try
+        {
+            cache.RemoveMismatchedStream(key, originalUrl + "&expire=123456", size);
+            bool rejected = false;
+            try { cache.RemoveMismatchedStream(key, replacementUrl, size); }
+            catch (IOException) { rejected = true; }
+            TestAssert.True(rejected);
+            TestAssert.NotNull(cache.GetCompleteEntry(key));
+        }
+        finally
+        {
+            cache.ReleaseLease(key);
+        }
+
+        cache.RemoveMismatchedStream(key, replacementUrl, size);
+        TestAssert.Null(cache.GetCacheInfo(key));
+        TestAssert.False(File.Exists(cache.GetCachePath(key)));
+        var newEntry = cache.CreateOrUpdate(key, trackId, replacementUrl, size, AudioFormat.WebM, AudioCodec.Opus, 135);
+        TestAssert.Equal(0L, newEntry.DownloadedBytes);
     }
 
     [TestMethod(TestCategory.Unit, "Concurrent Refresh Waiter Cancels Without Exceptions", Group = TestGroups.Network, Order = 34)]

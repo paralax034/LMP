@@ -38,6 +38,7 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     private readonly Lock _hydrationLock = new();
     private int _disposed;
 
+    internal RadioStyleHistory RadioStyles { get; }
     public AppSettings Settings { get; private set; } = new();
     public bool IsInitialized { get; private set; }
 
@@ -64,6 +65,7 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
         _readMemberships = playlists.GetPlaylistsForTracksAsync;
         _settings = settings;
         _connectionFactory = connectionFactory;
+        RadioStyles = new(connectionFactory);
         _auth = auth;
         _migration = migration;
 

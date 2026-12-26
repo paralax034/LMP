@@ -68,6 +68,7 @@ internal static class ServiceRegistration
         services.AddSingleton<LocalAuthServer>();
         services.AddSingleton<YoutubeUserDataService>();
         services.AddSingleton<YoutubeProvider>();
+        services.AddSingleton<IRadioMetadataProvider>(sp => new YoutubeRadioMetadataProvider(sp.GetRequiredService<YoutubeProvider>()));
         services.AddTransient(sp => new Lazy<YoutubeProvider>(sp.GetRequiredService<YoutubeProvider>));
 
         services.AddSingleton<DialogHostViewModel>();
@@ -142,7 +143,7 @@ internal static class ServiceRegistration
         services.AddSingleton(sp => new PlaybackController(
             sp.GetRequiredService<PlaybackEngine>(),
             sp.GetRequiredService<LibraryService>(),
-            sp.GetService<YoutubeProvider>(),
+            sp.GetRequiredService<IRadioMetadataProvider>(),
             sp.GetService<CookieAuthService>(),
             sp.GetService<TrackRegistry>(),
             sp.GetService<PlaylistSyncService>(),

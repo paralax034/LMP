@@ -10,24 +10,35 @@ public partial class MainWindow
     private const int CopyHintFadeDurationMs = 150;
 
     private Canvas? _copyHintCanvas;
+    private Border? _copyHintPlayerBar;
     private Border? _copyHintOverlay;
     private TextBlock? _copyHintText;
     private PathIcon? _copyHintIcon;
     private CancellationTokenSource? _copyHintCts;
+    private CopyHintKind _hintKind;
 
     private void InitializeCopyHint()
     {
         _copyHintCanvas = this.FindControl<Canvas>("CopyHintCanvas");
+        _copyHintPlayerBar = this.FindControl<Border>("PlayerBarHost");
         _copyHintOverlay = this.FindControl<Border>("CopyHintOverlay");
         _copyHintText = this.FindControl<TextBlock>("CopyHintText");
         _copyHintIcon = this.FindControl<PathIcon>("CopyHintIcon");
 
         CopyHintService.Instance.HintRequested += OnCopyHintRequested;
+        CopyHintService.Instance.DismissRequested += DismissCopyHint;
     }
 
     private void CleanupCopyHint()
     {
         CopyHintService.Instance.HintRequested -= OnCopyHintRequested;
+        CopyHintService.Instance.DismissRequested -= DismissCopyHint;
+        DismissCopyHint(_hintKind);
+    }
+
+    private void DismissCopyHint(CopyHintKind kind)
+    {
+        if (_hintKind != kind) return;
 
         var cts = _copyHintCts;
         _copyHintCts = null;
@@ -58,6 +69,7 @@ public partial class MainWindow
         if (_copyHintOverlay is null || _copyHintText is null || _copyHintCanvas is null)
             return;
 
+        _hintKind = kind;
         var prevCts = _copyHintCts;
         var cts = new CancellationTokenSource();
         _copyHintCts = cts;
@@ -112,21 +124,20 @@ public partial class MainWindow
 
         const double margin = 8.0;
 
-        if (cursorPosition is not { } cursor)
-        {
-            Canvas.SetLeft(_copyHintOverlay, Math.Max(margin, (canvasW - hintW) * 0.5));
-            Canvas.SetTop(_copyHintOverlay, Math.Max(margin, canvasH - hintH - 40));
-            return;
-        }
-
-        double x = cursor.X - hintW / 2.0;
-        double y = cursor.Y - hintH - 12;
-
-        if (y < margin)
-            y = cursor.Y + 24;
+        double contentBottom = canvasH;
+        if (_copyHintPlayerBar is { Bounds.Height: > 0 } bar && bar.TranslatePoint(default, _copyHintCanvas) is { } barTop)
+            contentBottom = Math.Clamp(barTop.Y, 0, canvasH);
 
         double maxX = Math.Max(margin, canvasW - hintW - margin);
-        double maxY = Math.Max(margin, canvasH - hintH - margin);
+        double maxY = Math.Max(margin, contentBottom - hintH - margin);
+        double x = (cursorPosition?.X ?? canvasW * 0.5) - hintW * 0.5;
+        double y = maxY;
+        if (cursorPosition is { } cursor)
+        {
+            y = cursor.Y - hintH - 12;
+            if (y < margin)
+                y = cursor.Y + 24;
+        }
 
         x = Math.Clamp(x, margin, maxX);
         y = Math.Clamp(y, margin, maxY);
@@ -139,8 +150,10 @@ public partial class MainWindow
     {
         if (_copyHintIcon is null || _copyHintOverlay is null) return;
 
+        _copyHintIcon.IsVisible = kind != CopyHintKind.RadioStatus;
         var (iconKey, brushKey) = kind switch
         {
+            CopyHintKind.RadioStatus => (null, "BgHighlightBrush"),
             CopyHintKind.Warning => ("Icon.InformationOutline", "SystemWarnOrangeBrush"),
             CopyHintKind.Error => ("Icon.Close", "SystemErrorBrush"),
             _ => ("Icon.CheckCircle", "AccentBrush")
@@ -148,7 +161,7 @@ public partial class MainWindow
 
         var theme = Application.Current?.ActualThemeVariant;
 
-        if (Application.Current?.Resources.TryGetResource(iconKey, theme, out var geo) == true
+        if (iconKey != null && Application.Current?.Resources.TryGetResource(iconKey, theme, out var geo) == true
             && geo is StreamGeometry geometry)
             _copyHintIcon.Data = geometry;
 

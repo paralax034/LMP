@@ -1721,13 +1721,16 @@ public static class AudioLogicTests
             var farVm = (UI.Features.Shared.TrackItemViewModel)RuntimeHelpers.GetUninitializedObject(
                 typeof(UI.Features.Shared.TrackItemViewModel));
 
+            vtl.SelectAll();
             activeVms[219] = lastVm;
             activeVms[180] = farVm;
             vtl.PinRealizedVm(lastVm);
 
             CallVirtualTrackListEvict(vtl, currentVisualIndex: 0);
             TestAssert.True(activeVms.ContainsKey(219), "Pinned realized VM at index 219 must not be evicted/disposed");
-            TestAssert.False(activeVms.ContainsKey(180), "Unpinned distant VM at index 180 must be evicted");
+            TestAssert.False(activeVms.ContainsKey(180), "Offscreen selection must not retain its VM");
+            TestAssert.True(vtl.EnumerateSelectedIndices().SequenceEqual(Enumerable.Range(0, bigList.Count)));
+            TestAssert.Equal(bigList.Count, vtl.GetSelectedTracks().Count);
 
             vtl.UnpinRealizedVm(lastVm);
             CallVirtualTrackListEvict(vtl, currentVisualIndex: 0);
@@ -1738,6 +1741,31 @@ public static class AudioLogicTests
             activeVms.Clear();
         }
 
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "Virtual selection: sparse, filtered and duplicate IDs preserve visual order", Group = TestGroups.Audio)]
+    public static Task TestVirtualSelectionOrderAsync()
+    {
+        var tracks = Enumerable.Range(0, 1000).Select(i => new TrackInfo
+        {
+            Id = $"yt_{i}", Title = i % 2 == 0 ? "Visible" : "Other", Author = "Artist"
+        }).ToList();
+        var factory = new TrackViewModelFactory(null!, null!, null!, null!, null!, new TrackRegistry());
+        using var list = new VirtualTrackList(factory) { DispatchCollectionChangedSynchronously = true };
+        list.SetTracks(tracks);
+        list.SetIndexSelected(900, true);
+        TestAssert.True(list.GetSelectedTracks().SequenceEqual([tracks[900]]));
+        list.SetIndexSelected(120, true);
+        list.SetIndexSelected(201, true);
+        TestAssert.True(list.EnumerateSelectedIndices().SequenceEqual([120, 201, 900]));
+        list.ApplyFilter("Visible");
+        TestAssert.True(list.EnumerateSelectedIndices().SequenceEqual([60, 450]));
+        TestAssert.True(list.GetSelectedTracks().SequenceEqual([tracks[120], tracks[900]]));
+        tracks.Add(tracks[120]);
+        list.SetTracks(tracks, preserveSelection: true, explicitOrder: null, filterQuery: "Visible");
+        TestAssert.True(list.EnumerateSelectedIndices().SequenceEqual([60, 450, 500]));
+        TestAssert.Equal(0, VirtualTrackListActiveVms(list).Count);
         return Task.CompletedTask;
     }
 

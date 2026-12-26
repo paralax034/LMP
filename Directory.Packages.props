@@ -7,7 +7,7 @@
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
     <!-- Avalonia packages must only be updated synchronously -->
-    <AvaloniaVersion>12.2.1</AvaloniaVersion>
+    <AvaloniaVersion>12.2.2</AvaloniaVersion>
   </PropertyGroup>
 
   <ItemGroup Label="Avalonia">
@@ -16,7 +16,7 @@
     <PackageVersion Include="Avalonia.Fonts.Inter" Version="$(AvaloniaVersion)" />
     <PackageVersion Include="Avalonia.Skia" Version="$(AvaloniaVersion)" />
     <PackageVersion Include="Avalonia.Themes.Fluent" Version="$(AvaloniaVersion)" />
-    <PackageVersion Include="AsyncImageLoader.Avalonia" Version="3.8.0" />
+    <PackageVersion Include="AsyncImageLoader.Avalonia" Version="4.0.0" />
     <PackageVersion Include="Xaml.Behaviors.Avalonia" Version="12.2.0" />
   </ItemGroup>
 
@@ -34,7 +34,7 @@
   <ItemGroup Label="Audio &amp; Scripting">
     <PackageVersion Include="Concentus" Version="2.2.3" />
     <PackageVersion Include="Concentus.Native" Version="1.5.2" />
-    <PackageVersion Include="Acornima" Version="1.9.4" />
+    <PackageVersion Include="Acornima" Version="1.9.6" />
   </ItemGroup>
 
   <ItemGroup Label="Platform Interop">

@@ -13,6 +13,11 @@ public sealed class PlayStatsRepository : IPlayStatsRepository
 {
     private static readonly string[] ParameterNames500 = GenerateParameterNames(500);
 
+    // .NET char.IsWhiteSpace characters; SQLite's default trim removes only ASCII spaces.
+    // These are also the characters trimmed by YoutubeIdHelper.ExtractRawIdSpan.
+    private const string RadioWhitespace = "\u0009\u000a\u000b\u000c\u000d\u0020\u0085\u00a0\u1680" +
+        "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
+
     private const string OwnerMatchUnqualifiedSql =
         "((@isGuest = 1 AND (OwnerId = '' OR OwnerId = 'guest')) OR (@isGuest = 0 AND OwnerId = @ownerId))";
 
@@ -706,12 +711,25 @@ public sealed class PlayStatsRepository : IPlayStatsRepository
     }
 
     /// <inheritdoc />
-    public async Task<List<PeriodTrackAggregate>> GetPeriodTrackAggregatesAsync(
+    public Task<List<PeriodTrackAggregate>> GetPeriodTrackAggregatesAsync(
         string ownerId,
         long fromUtcMs,
         long toUtcMs,
         bool includeExcluded = false,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        ReadPeriodTrackAggregatesAsync(ownerId, fromUtcMs, toUtcMs, includeExcluded, null, ct);
+
+    /// <inheritdoc />
+    public Task<List<PeriodTrackAggregate>> GetTopRadioSeedsAsync(
+        string ownerId, long fromUtcMs, long toUtcMs, int limit, CancellationToken ct = default) =>
+        limit <= 0 ? Task.FromResult(new List<PeriodTrackAggregate>()) :
+            ReadPeriodTrackAggregatesAsync(ownerId, fromUtcMs, toUtcMs, false, limit, ct);
+
+    // Keep the existing period aggregates and exclusion semantics. Apply the radio-specific
+    // eligibility, ordering and limit at the database boundary instead of materializing a shelf's
+    // entire listening history into managed TrackInfo metadata first.
+    private async Task<List<PeriodTrackAggregate>> ReadPeriodTrackAggregatesAsync(
+        string ownerId, long fromUtcMs, long toUtcMs, bool includeExcluded, int? radioLimit, CancellationToken ct)
     {
         await using var connection = await _factory.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = connection.CreateCommand();
@@ -725,12 +743,12 @@ public sealed class PlayStatsRepository : IPlayStatsRepository
                 COALESCE(t.DurationTicks, 0),
                 COALESCE(SUM(ps.PlayedMs), 0),
                 COUNT(*),
-                COALESCE(SUM(CASE WHEN ps.Outcome = {(int)PlayOutcome.Completed} THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN ps.Outcome = {(int)PlayOutcome.Completed} THEN 1 ELSE 0 END), 0) AS CompletedCount,
                 COALESCE(SUM(CASE
                     WHEN ps.Outcome = {(int)PlayOutcome.Completed}
                         AND ps.StartReason = {(int)PlayStartReason.ManualClick} THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(ps.SeekBackCount), 0),
-                COALESCE(MAX(ps.EndedAtUnixMs), 0),
+                COALESCE(MAX(ps.EndedAtUnixMs), 0) AS LastPlayedUtcMs,
                 EXISTS(
                     SELECT 1 FROM TrackStats ts
                     WHERE ts.TrackId = ps.TrackId
@@ -749,15 +767,37 @@ public sealed class PlayStatsRepository : IPlayStatsRepository
                       AND ts.IsExcludedFromStats = 1
                   ))
             GROUP BY ps.TrackId
-            ORDER BY SUM(ps.PlayedMs) DESC;
+            """;
+
+        // Native predicates mirror RadioAnchor.IsUsableSeedId and IsNullOrWhiteSpace.
+        // No managed SQLite function: filters must not marshal the full history to .NET.
+        // Valid IDs are ASCII (with optional legacy trailing whitespace), so BINARY ordering
+        // preserves the ordinal tie-break independently of language and OS.
+        cmd.CommandText += radioLimit == null ? "\nORDER BY SUM(ps.PlayedMs) DESC;" : """
+
+            HAVING CompletedCount > 0
+                AND trim(t.Title, @radioWhitespace) <> ''
+                AND substr(ps.TrackId, 1, 3) COLLATE BINARY = 'yt_'
+                AND substr(ps.TrackId, 1, 6) COLLATE BINARY <> 'yt_pl_'
+                AND instr(ps.TrackId, char(0)) = 0
+                AND length(rtrim(ps.TrackId, @radioWhitespace)) = 14
+                AND substr(rtrim(ps.TrackId, @radioWhitespace), 4) NOT GLOB '*[^0-9A-Za-z_-]*'
+            ORDER BY CompletedCount DESC, LastPlayedUtcMs DESC, ps.TrackId COLLATE BINARY
+            LIMIT @radioLimit;
             """;
 
         BindOwnerParameters(cmd, ownerId);
         AddParameter(cmd, "@fromUtcMs", fromUtcMs);
         AddParameter(cmd, "@toUtcMs", toUtcMs);
         AddParameter(cmd, "@includeExcluded", includeExcluded ? 1 : 0);
+        if (radioLimit is { } limit)
+        {
+            AddParameter(cmd, "@radioLimit", limit);
+            AddParameter(cmd, "@radioWhitespace", RadioWhitespace);
+        }
 
-        var result = new List<PeriodTrackAggregate>();
+        var result = radioLimit is { } capacity
+            ? new List<PeriodTrackAggregate>(Math.Min(capacity, 256)) : new List<PeriodTrackAggregate>();
         await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
         {

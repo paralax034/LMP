@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using Avalonia.Media.Imaging;
 
@@ -14,7 +13,7 @@ public enum ImageQuality
 
 /// <summary>
 /// Ultra-optimized image caching service.
-/// Direct-to-Disk + atomic operations + Lock-Free LRU.
+/// Direct-to-disk with atomic writes and an O(1) LRU.
 ///
 /// <para><b>Memory Architecture:</b></para>
 /// <list type="bullet">
@@ -23,7 +22,7 @@ public enum ImageQuality
 ///   <item>ConcurrentDictionary removed: all access to it was under _lruLock
 ///     (double synchronization = pure overhead).</item>
 ///   <item>Disk cache: direct write via FileStream without MemoryStream.</item>
-///   <item>Deduplication: Lazy&lt;Task&gt; with a fix for the AddRef bug.</item>
+///   <item>Deduplication: exact-owner single flight for downloads and decodes.</item>
 /// </list>
 /// </summary>
 public sealed class ImageCacheService : IDisposable
@@ -33,8 +32,7 @@ public sealed class ImageCacheService : IDisposable
     private readonly SemaphoreSlim _downloadSemaphore = new(6);
 
     // App-level CTS: manages background download lifecycle.
-    // Control-level CTs are used as decode-gate only,
-    // but do NOT interrupt writing the file to disk.
+    // Control-level tokens cancel only the caller's wait, never shared downloads or decodes.
     private readonly CancellationTokenSource _appCts = new();
 
     /// <summary>
@@ -49,16 +47,14 @@ public sealed class ImageCacheService : IDisposable
     private readonly Lock _lruLock = new();
 
     /// <summary>
-    /// Deduplication of parallel downloads for the same URL.
-    /// Lazy guarantees the factory is invoked exactly once during concurrent access.
-    /// Key is ulong hash.
+    /// One shared decode for each URL and normalized width; callers own only their wait.
     /// </summary>
-    private readonly ConcurrentDictionary<ulong, Lazy<Task<Bitmap?>>> _pendingLoads = [];
+    private readonly ImageLoadFlights<ulong, Bitmap?> _pendingLoads = new();
 
     /// <summary>
     /// Deduplication of parallel network downloads to disk by file hash (independent of decodeWidth).
     /// </summary>
-    private readonly ConcurrentDictionary<ulong, Task> _pendingDiskDownloads = [];
+    private readonly ImageLoadFlights<ulong, bool> _pendingDiskDownloads = new();
 
     private long _currentDiskCacheBytes;
     private int _currentDiskFileCount;
@@ -146,7 +142,7 @@ public sealed class ImageCacheService : IDisposable
     /// </summary>
     public async Task<Bitmap?> GetImageAsync(string url, int decodeWidth, CancellationToken ct = default)
     {
-        if (_isDisposed || string.IsNullOrEmpty(url)) return null;
+        if (_isDisposed || ct.IsCancellationRequested || string.IsNullOrEmpty(url)) return null;
 
         // Normalization in ONE place: cache key and actual decode use the same value.
         // Without this: width=44 → key=120, decode=44 → cache contains 44px bitmap under key 120.
@@ -167,48 +163,65 @@ public sealed class ImageCacheService : IDisposable
 
         // 2. Cold path: deduplication
         if (!TryGetAppToken(out var appToken)) return null;
-        var lazyTask = _pendingLoads.GetOrAdd(
-            memKey,
-            static (k, state) => new Lazy<Task<Bitmap?>>(() =>
-                state.self.LoadImageInternalAsync(state.url, k, state.normalizedWidth, state.appToken)),
-            (self: this, url, normalizedWidth, appToken));  // ← normalizedWidth, not decodeWidth
+        var waiter = _pendingLoads.GetOrStartAsync(memKey,
+            // The winning flight starts with synchronous filesystem checks. Run only
+            // that cold owner on the pool; hot RAM and joined waiters stay allocation-light.
+            () => Task.Run(() => LoadSharedImageAsync(url, memKey, normalizedWidth, appToken)), ct);
+        // Task.WaitAsync detaches a recycled control promptly from the shared load.
+        // Suppress throwing here: cancellation is expected during rapid scrolling.
+        await ((Task)waiter).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        if (!waiter.IsCompletedSuccessfully || ct.IsCancellationRequested) return null;
+        return await waiter.ConfigureAwait(false);
+    }
 
-        Bitmap? bitmap;
+    private async Task<Bitmap?> LoadSharedImageAsync(string url, ulong memKey, int width, CancellationToken ct)
+    {
         try
         {
-            bitmap = await lazyTask.Value.ConfigureAwait(false);
+            // A preceding flight may have finished between the caller's cache check and
+            // publication of the new owner. Re-check the cache to avoid a second decode.
+            lock (_lruLock)
+            {
+                if (_memoryCache.TryGetValue(memKey, out var cached))
+                {
+                    TouchLruUnsafe(memKey);
+                    return cached.Bitmap;
+                }
+            }
+
+            return await LoadImageInternalAsync(url, memKey, width, ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) { return null; }
-        catch { return null; }
         finally
         {
-            _pendingLoads.TryRemove(KeyValuePair.Create(memKey, lazyTask));
-
+            // Maintenance is tied to work, not the number of cancelled or joined waiters.
             if (Interlocked.Increment(ref _loadCounter) % CleanupInterval == 0)
                 _ = Task.Run(PerformMaintenanceAsync, CancellationToken.None);
         }
-
-        if (ct.IsCancellationRequested) return null;
-        return bitmap;
     }
 
     /// <summary>
     /// Prefetches images to disk without decoding into RAM.
     /// Useful for pre-caching cover art (e.g., top-10 search results).
     /// </summary>
-    public async Task PrefetchAsync(IEnumerable<string> urls, CancellationToken ct = default)
+    public Task PrefetchAsync(IEnumerable<string> urls, CancellationToken ct = default)
     {
-        if (_isDisposed) return;
+        if (_isDisposed || ct.IsCancellationRequested) return Task.CompletedTask;
 
-        // "Already on disk" filtering occurs inside EnsureDiskCachedAsync with double-check.
+        // Snapshot the bounded caller sequence before handing off; its iterator may
+        // close over UI-owned collection state. Disk existence checks run on the pool.
         var candidates = urls
             .Where(static u => !string.IsNullOrEmpty(u))
             .Distinct(StringComparer.Ordinal)
             .Take(8)
-            .Select(u => EnsureDiskCachedAsync(u, ct));
+            .ToArray();
+        if (candidates.Length == 0) return Task.CompletedTask;
 
-        try { await Task.WhenAll(candidates).ConfigureAwait(false); }
-        catch { /* Prefetch errors are silently ignored — this is a background optimization */ }
+        return Task.Run(async () =>
+        {
+            if (_isDisposed || ct.IsCancellationRequested) return;
+            try { await Task.WhenAll(candidates.Select(u => EnsureDiskCachedAsync(u, ct))).ConfigureAwait(false); }
+            catch { /* Prefetch errors are silently ignored; this is a background optimization. */ }
+        });
     }
 
     /// <summary>
@@ -234,10 +247,14 @@ public sealed class ImageCacheService : IDisposable
     {
         if (File.Exists(diskPath)) return Task.CompletedTask;
 
-        return _pendingDiskDownloads.GetOrAdd(diskHash, _ => DownloadThrottledAsync(url, diskHash, diskPath));
+        return _pendingDiskDownloads.GetOrStartAsync(diskHash, async () =>
+        {
+            await DownloadThrottledAsync(url, diskPath).ConfigureAwait(false);
+            return true;
+        });
     }
 
-    private async Task DownloadThrottledAsync(string url, ulong diskHash, string diskPath)
+    private async Task DownloadThrottledAsync(string url, string diskPath)
     {
         bool acquired = false;
         try
@@ -263,8 +280,6 @@ public sealed class ImageCacheService : IDisposable
                 try { _downloadSemaphore.Release(); }
                 catch (ObjectDisposedException) { }
             }
-
-            _pendingDiskDownloads.TryRemove(diskHash, out _);
         }
     }
 

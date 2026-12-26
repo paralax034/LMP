@@ -102,6 +102,71 @@
         <Setter Property="Foreground" Value="{DynamicResource AccentHoverBrush}" />
     </Style>
 
+    <Style Selector="Button.style-row">
+        <Setter Property="BorderBrush" Value="{DynamicResource AccentTransparentBrush}" />
+    </Style>
+    <!-- One pointer/keyboard target covers a text-only capsule and its reserved trailing action. -->
+    <Style Selector="Button.style-pill, Button.style-pill:pointerover, Button.style-pill:pressed">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="0" />
+    </Style>
+    <Style Selector="Button.style-pill Border.style-pill-surface">
+        <Setter Property="Background"><SolidColorBrush Color="{DynamicResource BgHover}" Opacity="0.32" /></Setter>
+        <Setter Property="BorderBrush"><SolidColorBrush Color="{DynamicResource Accent}" Opacity="0.40" /></Setter>
+        <Setter Property="Transitions">
+            <Transitions><BrushTransition Property="BorderBrush" Duration="0:0:0.12" /></Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="Button.style-pill:focus-visible Border.style-pill-surface">
+        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    </Style>
+    <Style Selector="Button.style-pill">
+        <Style.Animations>
+            <Animation Duration="0:0:0.14" Easing="CubicEaseOut">
+                <KeyFrame Cue="0%"><Setter Property="Opacity" Value="0" /></KeyFrame>
+                <KeyFrame Cue="100%"><Setter Property="Opacity" Value="1" /></KeyFrame>
+            </Animation>
+        </Style.Animations>
+    </Style>
+    <Style Selector="Border.style-pill-slot">
+        <Setter Property="Height" Value="33" />
+        <Setter Property="Transitions">
+            <Transitions>
+                <DoubleTransition Property="Opacity" Duration="0:0:0.10" />
+                <DoubleTransition Property="Height" Duration="0:0:0.14" Easing="CubicEaseOut" />
+            </Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="Border.style-pill-slot.leaving">
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="Height" Value="0" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+    </Style>
+    <Style Selector="Button.style-pill TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        <Setter Property="Transitions">
+            <Transitions><BrushTransition Property="Foreground" Duration="0:0:0.12" /></Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="Button.style-pill PathIcon.style-pill-remove">
+        <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+        <Setter Property="Opacity" Value="0" />
+        <Setter Property="Transitions">
+            <Transitions><DoubleTransition Property="Opacity" Duration="0:0:0.12" /></Transitions>
+        </Setter>
+    </Style>
+    <Style Selector="Button.style-pill:pointerover TextBlock, Button.style-pill:focus-visible TextBlock">
+        <Setter Property="Foreground" Value="{DynamicResource AccentTextBrush}" />
+    </Style>
+    <Style Selector="Button.style-pill:pointerover PathIcon.style-pill-remove, Button.style-pill:focus-visible PathIcon.style-pill-remove">
+        <Setter Property="Opacity" Value="1" />
+    </Style>
+    <Style Selector="Button.style-row:pointerover, Button.style-row:focus-visible">
+        <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}" />
+    </Style>
+
     <!-- BORDERLESS LINK BUTTON (Zero chrome, zero layout shift, pure foreground transition) -->
     <Style Selector="Button.link-btn">
         <Setter Property="Background" Value="Transparent" />

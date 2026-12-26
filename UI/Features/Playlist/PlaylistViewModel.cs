@@ -2,6 +2,7 @@ using System.Globalization;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Threading;
+using LMP.Core.Youtube.Music;
 using LMP.UI.Dialogs;
 using LMP.UI.Features.Shell;
 using Microsoft.Extensions.DependencyInjection;
@@ -68,6 +69,8 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         DownloadAllCommand.NotifyCanExecuteChanged();
         AddToQueueCommand.NotifyCanExecuteChanged();
         PlaylistRadioCommand.NotifyCanExecuteChanged();
+        PlaylistRadioStyleCommand.NotifyCanExecuteChanged();
+        OnPropertyChanged(nameof(HasRadioTracks));
     }
 
     #endregion
@@ -160,6 +163,26 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     public IAsyncRelayCommand DownloadAllCommand { get; }
     public IAsyncRelayCommand RefreshPlaylistCommand { get; }
     public IAsyncRelayCommand PlaylistRadioCommand { get; }
+    public IAsyncRelayCommand<string?> PlaylistRadioStyleCommand { get; }
+    private PlaybackController.RadioIntent? _styleMenuIntent;
+    private Core.Models.Playlist? _styleMenuPlaylist;
+    public bool ShowFamiliarRadioStyle => _styleMenuIntent?.Owner.IsAuthenticated == true;
+    public string StartRadioMenuLabel => L[PlayerControl.RadioTitle != null ? "Radio_StartNew" : "Track_StartRadio"];
+    private void RefreshRadioLabel() => OnPropertyChanged(nameof(StartRadioMenuLabel));
+    public bool HasRadioTracks => TrackCount > 0;
+
+    internal void PrepareRadioMenu()
+    {
+        _styleMenuPlaylist = _currentPlaylist;
+        _styleMenuIntent = PlayerControl.CaptureRadioIntent();
+        OnPropertyChanged(nameof(ShowFamiliarRadioStyle));
+    }
+
+    internal void ReleaseRadioMenu()
+    {
+        _styleMenuPlaylist = null;
+        _styleMenuIntent = null;
+    }
     public IRelayCommand AddToQueueCommand { get; }
     public IAsyncRelayCommand EditPlaylistCommand { get; }
     public IRelayCommand OpenAuthorCommand { get; }
@@ -194,7 +217,11 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
         _items.RemoveFromPlaylistAction = HandleRemoveFromPlaylistAction;
 
-        _languageChangedHandler = (_, _) => OnPropertyChanged(nameof(FormattedTrackCount));
+        _languageChangedHandler = (_, _) =>
+        {
+            OnPropertyChanged(nameof(FormattedTrackCount));
+            RefreshRadioLabel();
+        };
         LocalizationService.Instance.LanguageChanged += _languageChangedHandler;
 
         _headerHeight = new GridLength(Math.Clamp(
@@ -209,10 +236,17 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
         ShufflePlayCommand = new AsyncRelayCommand(ShufflePlayAsync, () => TrackCount > 0);
         DownloadAllCommand = new AsyncRelayCommand(DownloadAllAsync, () => TrackCount > 0);
-        PlaylistRadioCommand = new AsyncRelayCommand(StartPlaylistRadioAsync, () => TrackCount > 0);
-        _items.StartRadioAction = tracks =>
+        PlaylistRadioCommand = new AsyncRelayCommand(() => StartPlaylistRadioAsync(PlayerControl.CaptureRadioIntent(), null), () => HasRadioTracks);
+        PlaylistRadioStyleCommand = new AsyncRelayCommand<string?>(code =>
         {
-            if (HasCurrentPlaylistScope()) _ = RequestRadioAsync(tracks);
+            if (!ReferenceEquals(_styleMenuPlaylist, _currentPlaylist) || _styleMenuIntent is not { } intent ||
+                intent != PlayerControl.CaptureRadioIntent()) return Task.CompletedTask;
+            return YtmRadioFilterCatalog.TryResolveMenuFilter(code, intent.Owner.IsAuthenticated, out var filter)
+                ? StartPlaylistRadioAsync(intent, filter) : Task.CompletedTask;
+        }, _ => HasRadioTracks);
+        _items.StartRadioAction = (track, intent, filter) =>
+        {
+            if (HasCurrentPlaylistScope()) _ = RequestRadioAsync(track, intent, filter);
         };
         AddToQueueCommand = new RelayCommand(EnqueueUniquePlaylistTracks, () => TrackCount > 0);
 
@@ -288,6 +322,11 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     public override Task OnNavigatedToAsync()
     {
         var baseTask = base.OnNavigatedToAsync();
+        PlayerControl.RadioChanged -= RefreshRadioLabel;
+        PlayerControl.RadioChanged += RefreshRadioLabel;
+        PlayerControl.QueueChanged -= RefreshRadioLabel;
+        PlayerControl.QueueChanged += RefreshRadioLabel;
+        RefreshRadioLabel();
         IsPageActive = true;
         if (IsLikedPlaylist)
             AmbientColor = ResolvePlaylistAccentColor(isLikedPlaylist: true, colorHex: null);
@@ -301,6 +340,8 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     public override void OnNavigatedFrom()
     {
+        PlayerControl.RadioChanged -= RefreshRadioLabel;
+        PlayerControl.QueueChanged -= RefreshRadioLabel;
         IsPageActive = false;
         OnPropertyChanged(nameof(IsPlayingBarsActive));
         base.OnNavigatedFrom();
@@ -607,11 +648,11 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     private List<TrackInfo> GetPlaylistTracksSnapshot() => HasCurrentPlaylistScope() ? GetItemsSnapshot() : [];
 
-    private Task StartPlaylistRadioAsync()
+    private Task StartPlaylistRadioAsync(PlaybackController.RadioIntent intent, YtmFilterToken? filter)
     {
         var tracks = GetPlaylistTracksSnapshot();
-        return tracks.Count == 0 ? Task.CompletedTask :
-            PlayerControl.StartRadioAsync(tracks, PlaylistName, true, _currentPlaylistId);
+        return tracks.Count == 0 || _currentPlaylist is not { } playlist ? Task.CompletedTask :
+            PlayerControl.StartPlaylistRadioAsync(playlist.Id, playlist.YoutubeId, PlaylistName, tracks, intent, filter);
     }
 
     private async Task PlayAllAsync()
@@ -985,6 +1026,8 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
             Interlocked.Exchange(ref _playlistLoadCts, null)?.Cancel();
 
             _items.RemoveFromPlaylistAction = null;
+            PlayerControl.RadioChanged -= RefreshRadioLabel;
+            PlayerControl.QueueChanged -= RefreshRadioLabel;
             _items.StartRadioAction = null;
             ScrollToTopRequested = null;
         }

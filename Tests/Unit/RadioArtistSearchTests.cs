@@ -46,43 +46,13 @@ public static class RadioArtistSearchTests
         return Task.CompletedTask;
     }
 
-    [TestMethod(TestCategory.Unit, "Radio: tune controls and admission share the same usable seed rule", Group = TestGroups.Playlists)]
-    public static Task TestRadioTuneSeedEligibilityAsync()
+    [TestMethod(TestCategory.Unit, "Radio: anchor eligibility accepts only valid video seeds", Group = TestGroups.Playlists)]
+    public static Task TestRadioAnchorSeedEligibilityAsync()
     {
-        TestAssert.False(RadioSource.IsUsableSeed(null));
-        TestAssert.False(RadioSource.IsUsableSeed(new() { Id = "local_aaaaaaaaaaa" }));
-        TestAssert.False(RadioSource.IsUsableSeed(new() { Id = "bad-id" }));
-        TestAssert.True(RadioSource.IsUsableSeed(new() { Id = "aaaaaaaaaaa" }));
-        return Task.CompletedTask;
-    }
-
-    private static TrackInfo Song(string id, string channel, bool credited = true) => new()
-    {
-        Id = id, Title = id, Author = "Same name", ChannelId = channel, IsMusic = true, IsOfficialArtist = true,
-        ArtistEvidence = credited ? new("Same name", channel) : RadioArtistEvidence.Unverified
-    };
-
-    [TestMethod(TestCategory.Unit, "Radio: artist sources admit only matching typed songs, never a matching uploader name", Group = TestGroups.Playlists)]
-    public static Task TestRadioArtistSearchIdentityAsync()
-    {
-        var other = Song("aaaaaaaaaaa", Second);
-        var unverified = Song("bbbbbbbbbbb", First, credited: false);
-        var matching = Song("ccccccccccc", First);
-        var another = Song("ddddddddddd", First);
-        var duplicate = Song("ddddddddddd", First);
-
-        var source = RadioSource.Artist(matching) ?? throw new InvalidOperationException("Verified artist source was rejected.");
-        TestAssert.True(source is { Kind: RadioSourceKind.Artist, ArtistSeedsResolved: false } &&
-            source.Key == "artist:" + First);
-        TestAssert.True(RadioSource.Artist(unverified) == null);
-        TestAssert.True(RadioSource.Artist(other)?.Key == "artist:" + Second);
-
-        var unchanged = source.ResolveArtistSeeds([other, unverified]);
-        TestAssert.True(unchanged.ArtistSeedsResolved && unchanged.Tracks.SequenceEqual([matching]));
-
-        var resolved = source.ResolveArtistSeeds([other, unverified, matching, another, duplicate]);
-        TestAssert.True(resolved.ArtistSeedsResolved && resolved.Key == source.Key);
-        TestAssert.True(resolved.Tracks.SequenceEqual([matching, another]));
+        TestAssert.False(RadioAnchor.IsUsableSeed(null));
+        TestAssert.False(RadioAnchor.IsUsableSeed(new() { Id = "local_aaaaaaaaaaa" }));
+        TestAssert.False(RadioAnchor.IsUsableSeed(new() { Id = "bad-id" }));
+        TestAssert.True(RadioAnchor.IsUsableSeed(new() { Id = "aaaaaaaaaaa" }));
         return Task.CompletedTask;
     }
 }

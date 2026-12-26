@@ -93,7 +93,10 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
     [ObservableProperty] public partial bool IsLiked { get; private set; }
     [ObservableProperty] public partial bool IsNavigating { get; private set; }
     [ObservableProperty] public partial bool IsTrackResetting { get; private set; }
-    [ObservableProperty] public partial bool IsFormatsLoading { get; private set; }
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(FormatsRefreshTooltip))]
+    public partial bool IsFormatsLoading { get; private set; }
+
+    public string FormatsRefreshTooltip => IsFormatsLoading ? SL["Nav_PleaseWait"] : SL["Stream_RefreshFormats"];
 
     public string? CurrentTrackUrl => CurrentTrack?.Url;
 
@@ -468,9 +471,10 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
         SwitchFormatCommand = new AsyncRelayCommand<StreamOption>(async option =>
         {
             if (option == null || option.IsActive) return;
-            UpdateActiveFormat(option.Format, (int)option.Bitrate);
+            int targetBitrate = (int)Math.Round(option.Bitrate);
+            UpdateActiveFormat(option.Format, targetBitrate);
             BeginTrackReset();
-            await _audio.SwitchQualityAsync(option.Format, (int)option.Bitrate);
+            await _audio.SwitchQualityAsync(option.Format, targetBitrate);
         });
     }
 
@@ -584,8 +588,8 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
             EndTrackReset();
             if (string.IsNullOrEmpty(_lastValidStreamInfo))
             {
-                ShowStreamInfo = false;
-                StreamInfo = "";
+                ShowStreamInfo = CurrentTrack != null;
+                StreamInfo = ShowStreamInfo ? SL["Stream_SelectQuality"] : "";
             }
         }
     }
@@ -1181,6 +1185,9 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
 
         if (info.IsValid)
         {
+            if (!string.IsNullOrEmpty(info.TrackId) && info.TrackId != CurrentTrack.Id)
+                return;
+
             _lastValidStreamInfo = info.FormatDisplay;
             StreamInfo = info.FormatDisplay;
 
@@ -1188,9 +1195,13 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
             DurationSeconds = Duration.TotalSeconds > 0 ? Duration.TotalSeconds : 1;
             OnPropertyChanged(nameof(DurationTooltip));
 
-            UpdateActiveFormat(info.Format, info.Bitrate);
-
-            SyncFormatDownloadStatus();
+            if (_isFormatsFlyoutOpen && !IsFormatsLoading && info.TrackId == CurrentTrack.Id)
+                ApplyStreamOptions(_youtube.GetCachedStreamOptions(info.TrackId));
+            else
+            {
+                UpdateActiveFormat(info.Format, info.Bitrate);
+                SyncFormatDownloadStatus();
+            }
 
             if (IsTrackResetting)
             {
@@ -1531,7 +1542,10 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
 
         try
         {
-            formats = await _youtube.GetStreamOptionsAsync(videoId, token, forceRefresh);
+            if (AvailableFormats.Count == 0)
+                ApplyStreamOptions(_youtube.GetCachedStreamOptions(trackId));
+
+            formats = await _youtube.GetStreamOptionsAsync(trackId, token, forceRefresh);
         }
         catch (OperationCanceledException)
         {
@@ -1569,13 +1583,6 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
             hasError = true;
             errorMessage = ex.Message;
 
-            if (!_youtube.AuthService.IsAuthenticated &&
-                (ex.Message.Contains("LoginRequired", StringComparison.OrdinalIgnoreCase) ||
-                 ex.Message.Contains("403")))
-            {
-                _restrictedTracks[trackId] = LoginRequiredReason.Unknown;
-            }
-
             formats = [];
         }
         finally
@@ -1588,20 +1595,8 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
 
         if (token.IsCancellationRequested || CurrentTrack?.Id != trackId) return;
 
-        var (currentFormat, currentBitrate, _) = _audio.GetCurrentStreamInfo();
-
-        AvailableFormats.Clear();
-
-        foreach (var f in formats)
-        {
-            AvailableFormats.Add(f);
-        }
-
-        // Single source of truth for IsActive
-        UpdateActiveFormat(currentFormat, currentBitrate);
-
-        // Additively sets IsDownloaded=true for cached items
-        SyncFormatDownloadStatus();
+        if (!hasError)
+            ApplyStreamOptions(formats);
 
         // Check for physical formats presence (allocation-free, without LINQ)
         bool hasValidPhysicalFormats = false;
@@ -1614,17 +1609,36 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
             }
         }
 
-        if (hasError || !hasValidPhysicalFormats)
-        {
-            if (!_youtube.AuthService.IsAuthenticated && caughtException is not YoutubeNetworkException)
-            {
-                _restrictedTracks.TryAdd(trackId, LoginRequiredReason.Unknown);
-            }
-
+        if (hasError || (!hasValidPhysicalFormats && AvailableFormats.Count == 0))
             await HandleMissingFormatsNotificationAsync(caughtException, errorMessage);
-        }
 
         Log.Debug($"Loaded {AvailableFormats.Count} formats");
+    }
+
+    private void ApplyStreamOptions(List<StreamOption> options)
+    {
+        var info = _audio.StreamInfo;
+        // Do not surface a degraded muxed fallback (itag=18) alongside real audio-only options.
+        bool isMuxedFallback = info.Itag == 18 && options.Count > 0;
+        if (!isMuxedFallback && info.IsValid && info.TrackId == CurrentTrack?.Id && !options.Exists(f =>
+                f.Format == info.Format && AudioConstants.NormalizeBitrate((int)f.Bitrate) == AudioConstants.NormalizeBitrate(info.Bitrate)))
+        {
+            options.Add(new StreamOption
+            {
+                Format = info.Format,
+                CodecType = info.CodecType,
+                Bitrate = info.Bitrate,
+                IsDownloaded = info.IsFromCache
+            });
+        }
+
+        AvailableFormats.Clear();
+        foreach (var option in options)
+            AvailableFormats.Add(option);
+
+        if (info.IsValid && info.TrackId == CurrentTrack?.Id)
+            UpdateActiveFormat(info.Format, info.Bitrate);
+        SyncFormatDownloadStatus();
     }
 
     private async Task HandleMissingFormatsNotificationAsync(Exception? exception, string? errorMessage)
@@ -1729,6 +1743,7 @@ public sealed partial class PlayerBarViewModel : ViewModelBase
         OnPropertyChanged(nameof(LikeTooltip));
         OnPropertyChanged(nameof(TrackNumberTooltip));
         OnPropertyChanged(nameof(DurationTooltip));
+        OnPropertyChanged(nameof(FormatsRefreshTooltip));
         OnPropertyChanged(nameof(L));
         OnPropertyChanged(nameof(IsRepeatNone));
         OnPropertyChanged(nameof(IsRepeatOne));

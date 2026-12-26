@@ -102,9 +102,9 @@ public interface IVirtualTrackList : IList<TrackItemViewModel>, IReadOnlyList<Tr
     TrackInfo? GetMasterTrackAt(int masterIndex);
 
     /// <summary>
-    /// Returns an ordered list of selected ViewModels for the viewport.
+    /// Enumerates selected visual indices in display order, including offscreen rows.
     /// </summary>
-    List<TrackItemViewModel> GetSelectedViewModelsOrdered();
+    IEnumerable<int> EnumerateSelectedIndices();
 
     /// <summary>
     /// Retrieves the domain model of a track by its visual index without creating a ViewModel.
