@@ -16,17 +16,19 @@ public sealed partial class NetworkManager : IDisposable
 
     private readonly Lock _rebuildLock = new();
     private readonly Lock _stateLock = new();
+    private readonly OperationLifetime _notificationUsers = new();
     private static uint _cachedBestIfIndex;
     private static IPAddress? _cachedOutboundIp;
     private static string? _cachedOutboundIpStr;
     private static bool _cachedVpnStatus;
     private static readonly Lock _routeCacheLock = new();
 
-    private volatile HttpClient _audioClient;
-    private volatile HttpClient _apiClient;
-    private volatile HttpClient _imageClient;
-    private volatile HttpClient _probeClient;
-    private volatile HttpClient _updateClient;
+    // A rebuild publishes one complete generation, never a partially replaced cluster.
+    internal sealed record ClientCluster(HttpClient Audio, HttpClient Api, HttpClient Image,
+        HttpClient Probe, HttpClient Update);
+
+    private ClientCluster _clients;
+    internal ClientCluster CurrentClients => Volatile.Read(ref _clients);
 
     private ProxySettings? _currentProxy;
     private static NetworkManager? _activeInstance;
@@ -72,17 +74,18 @@ public sealed partial class NetworkManager : IDisposable
 
     private readonly CancellationTokenSource _cts = new();
     private readonly Timer _addressDebounceTimer;
-    private readonly WeakAddressChangedSubscription _addressSubscription;
+    private readonly WeakAddressChangedSubscription? _addressSubscription;
+    private readonly bool _publishGlobals;
     private readonly Task _watchdogTask;
-    public HttpClient AudioClient => _audioClient;
-    public HttpClient ApiClient => _apiClient;
-    public HttpClient ImageClient => _imageClient;
-    public HttpClient ProbeClient => _probeClient;
+    public HttpClient AudioClient => CurrentClients.Audio;
+    public HttpClient ApiClient => CurrentClients.Api;
+    public HttpClient ImageClient => CurrentClients.Image;
+    public HttpClient ProbeClient => CurrentClients.Probe;
 
     /// <summary>
     /// Client for checking and downloading updates with redirect support (GitHub Releases / S3 CDN).
     /// </summary>
-    public HttpClient UpdateClient => _updateClient;
+    public HttpClient UpdateClient => CurrentClients.Update;
 
     public ProxySettings? CurrentProxy
     {
@@ -144,32 +147,44 @@ public sealed partial class NetworkManager : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Debug($"[NetworkManager] Error querying system proxy: {ex.Message}");
+            Log.Debug($"[NetworkManager] Error querying system proxy: {NetworkErrorHelper.DescribeTransportFailure(ex)}");
         }
 
         return (false, string.Empty, 0, false);
     }
 
+    /// <summary>
+    /// Subscribers admitted before shutdown may finish using the current clients.
+    /// No new subscriber is admitted after shutdown, including during reentrant disposal.
+    /// </summary>
     public event Action? NetworkRebuilt;
 
     /// <summary>
     /// Initializes NetworkManager with initial network parameters.
     /// </summary>
     public NetworkManager(ProxySettings? initialProxy = null, InternetProfile initialProfile = InternetProfile.Medium)
+        : this(initialProxy, initialProfile, publishGlobals: true) { }
+
+    internal NetworkManager(ProxySettings? initialProxy, InternetProfile initialProfile, bool publishGlobals)
     {
+        _publishGlobals = publishGlobals;
         _currentProxy = initialProxy;
         _currentProfile = initialProfile;
 
-        var (outboundIp, isVpn) = EvaluateOutboundRoute();
+        var (outboundIp, isVpn) = publishGlobals ? EvaluateOutboundRoute() : (null, false);
         _lastOutboundIp = outboundIp;
         _isVpnActive = isVpn;
 
-        (_audioClient, _apiClient, _imageClient, _probeClient, _updateClient) = CreateClientCluster(_currentProxy);
+        _clients = CreateClientCluster(_currentProxy);
 
         _addressDebounceTimer = new Timer(OnAddressDebounceTimerCallback, this, Timeout.Infinite, Timeout.Infinite);
-        _addressSubscription = new WeakAddressChangedSubscription(this);
-        Volatile.Write(ref _activeInstance, this);
-        _watchdogTask = Task.Run(NetworkWatchdogLoopAsync);
+        if (publishGlobals)
+        {
+            _addressSubscription = new WeakAddressChangedSubscription(this);
+            Volatile.Write(ref _activeInstance, this);
+        }
+        var token = _cts.Token;
+        _watchdogTask = Task.Run(() => NetworkWatchdogLoopAsync(token));
 
         Log.Info($"[NetworkManager] Initialized. Outbound IP: {_lastOutboundIp ?? "(none)"}, VPN: {_isVpnActive}");
     }
@@ -223,10 +238,11 @@ public sealed partial class NetworkManager : IDisposable
             }
         }
 
-        HttpClient oldAudio, oldApi, oldImage, oldProbe, oldUpdate;
+        ClientCluster oldClients;
 
         lock (_rebuildLock)
         {
+            if (_disposed) return;
             if (!force)
             {
                 long elapsed = Environment.TickCount64 - Volatile.Read(ref _lastRebuildTick);
@@ -246,29 +262,39 @@ public sealed partial class NetworkManager : IDisposable
                 proxy = _currentProxy;
             }
 
-            var (newAudio, newApi, newImage, newProbe, newUpdate) = CreateClientCluster(proxy);
-
-            oldAudio = Interlocked.Exchange(ref _audioClient, newAudio);
-            oldApi = Interlocked.Exchange(ref _apiClient, newApi);
-            oldImage = Interlocked.Exchange(ref _imageClient, newImage);
-            oldProbe = Interlocked.Exchange(ref _probeClient, newProbe);
-            oldUpdate = Interlocked.Exchange(ref _updateClient, newUpdate);
+            oldClients = Interlocked.Exchange(ref _clients, CreateClientCluster(proxy));
         }
 
-        DohResolver.InvalidateCache();
-        AudioSourceFactory.CdnBlacklist.Clear();
-
-        ScheduleDrainDisposal(oldAudio, oldApi, oldImage, oldProbe, oldUpdate);
+        try
+        {
+            if (_publishGlobals)
+            {
+                DohResolver.InvalidateCache();
+                AudioSourceFactory.CdnBlacklist.Clear();
+                Audio.Sources.CachingStreamSource.ResetSessionNetworkPriors();
+            }
+        }
+        finally
+        {
+            ScheduleDrainDisposal(oldClients);
+        }
 
         Log.Info($"[NetworkManager] Network cluster rebuilt. Reason: {reason}, Force: {force}");
 
         try
         {
-            NetworkRebuilt?.Invoke();
+            // Call external code without holding the rebuild/state locks. A subscriber may itself
+            // dispose the manager; its lease keeps clients alive until it returns.
+            foreach (var subscriber in Delegate.EnumerateInvocationList(NetworkRebuilt))
+            {
+                using var owner = _notificationUsers.Enter();
+                if (!owner.IsHeld || Volatile.Read(ref _disposed)) return;
+                subscriber();
+            }
         }
         catch (Exception ex)
         {
-            Log.Warn($"[NetworkManager] NetworkRebuilt event handler error: {ex.Message}");
+            Log.Warn($"[NetworkManager] NetworkRebuilt event handler error: {NetworkErrorHelper.DescribeTransportFailure(ex)}");
         }
     }
 
@@ -284,10 +310,9 @@ public sealed partial class NetworkManager : IDisposable
             ConnectTimeout = connectTimeout
         };
 
-    private static (HttpClient Audio, HttpClient Api, HttpClient Image, HttpClient Probe, HttpClient Update)
-        CreateClientCluster(ProxySettings? proxy)
+    private ClientCluster CreateClientCluster(ProxySettings? proxy)
     {
-        AudioSourceFactory.CurrentProxySettings = proxy;
+        if (_publishGlobals) AudioSourceFactory.CurrentProxySettings = proxy;
         var customProxy = ProxyHelper.CreateWebProxy(proxy);
         bool hasExplicitProxy = customProxy is not null;
 
@@ -371,12 +396,12 @@ public sealed partial class NetworkManager : IDisposable
 
         var updateClient = new HttpClient(updateHandler) { Timeout = TimeSpan.FromSeconds(30) };
 
-        return (audioClient, apiClient, imageClient, probeClient, updateClient);
+        return new ClientCluster(audioClient, apiClient, imageClient, probeClient, updateClient);
     }
 
-    private sealed class DrainDisposalState(HttpClient[] clients)
+    private sealed class DrainDisposalState(ClientCluster clients)
     {
-        public readonly HttpClient[] Clients = clients;
+        public readonly ClientCluster Clients = clients;
         public Timer? Timer;
     }
 
@@ -384,31 +409,38 @@ public sealed partial class NetworkManager : IDisposable
     /// Non-blocking graceful disposal of old pools. Using a Timer instead of Task.Delay
     /// avoids unnecessary State Machine allocations.
     /// </summary>
-    private static void ScheduleDrainDisposal(params HttpClient[] oldClients)
+    private static void ScheduleDrainDisposal(ClientCluster oldClients)
     {
         var state = new DrainDisposalState(oldClients);
         state.Timer = new Timer(static s =>
         {
             var drain = (DrainDisposalState)s!;
-            for (int i = 0; i < drain.Clients.Length; i++)
+            try { DisposeCluster(drain.Clients, cancelPending: true); }
+            finally { drain.Timer?.Dispose(); }
+        }, state, TimeSpan.FromSeconds(ClientDrainTimeoutSeconds), Timeout.InfiniteTimeSpan);
+    }
+
+    private static void DisposeCluster(ClientCluster clients, bool cancelPending)
+    {
+        foreach (var client in new[] { clients.Audio, clients.Api, clients.Image, clients.Probe, clients.Update })
+        {
+            try
             {
                 try
                 {
-                    drain.Clients[i].CancelPendingRequests();
-                    drain.Clients[i].Dispose();
+                    if (cancelPending) client.CancelPendingRequests();
                 }
-                catch (ObjectDisposedException)
+                finally
                 {
-                    /* Ignore normal disposal */
-                }
-                catch (Exception ex)
-                {
-                    Log.Debug($"[NetworkManager] Silent exception during graceful client disposal: {ex.Message}");
+                    client.Dispose();
                 }
             }
-
-            drain.Timer?.Dispose();
-        }, state, TimeSpan.FromSeconds(ClientDrainTimeoutSeconds), Timeout.InfiniteTimeSpan);
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
+            {
+                Log.Debug($"[NetworkManager] Client disposal error: {NetworkErrorHelper.DescribeTransportFailure(ex)}");
+            }
+        }
     }
 
     #region Network Watchdog & Address Monitoring
@@ -477,7 +509,7 @@ public sealed partial class NetworkManager : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Warn($"[NetworkManager] Route evaluation failed: {ex.Message}");
+            Log.Warn($"[NetworkManager] Route evaluation failed: {NetworkErrorHelper.DescribeTransportFailure(ex)}");
         }
         finally
         {
@@ -485,16 +517,16 @@ public sealed partial class NetworkManager : IDisposable
         }
     }
 
-    private async Task NetworkWatchdogLoopAsync()
+    private async Task NetworkWatchdogLoopAsync(CancellationToken token)
     {
         try
         {
-            if (!await _cts.Token.DelayNoThrowAsync(30_000, continueOnCapturedContext: false).ConfigureAwait(false))
+            if (!await token.DelayNoThrowAsync(30_000, continueOnCapturedContext: false).ConfigureAwait(false))
                 return;
 
-            while (!_cts.Token.IsCancellationRequested)
+            while (!token.IsCancellationRequested)
             {
-                if (!await _cts.Token.DelayNoThrowAsync(300_000, continueOnCapturedContext: false).ConfigureAwait(false))
+                if (!await token.DelayNoThrowAsync(300_000, continueOnCapturedContext: false).ConfigureAwait(false))
                     break;
 
                 EvaluateAndRebuildIfRouteChanged(fromWatchdog: true);
@@ -502,7 +534,7 @@ public sealed partial class NetworkManager : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Warn($"[NetworkManager] Watchdog error: {ex.Message}");
+            Log.Warn($"[NetworkManager] Watchdog error: {NetworkErrorHelper.DescribeTransportFailure(ex)}");
         }
     }
 
@@ -623,7 +655,7 @@ public sealed partial class NetworkManager : IDisposable
         }
         catch (Exception ex)
         {
-            Log.Debug($"[NetworkManager] Failed to query network interfaces: {ex.Message}");
+            Log.Debug($"[NetworkManager] Failed to query network interfaces: {NetworkErrorHelper.DescribeTransportFailure(ex)}");
         }
 
         return null;
@@ -716,27 +748,28 @@ public sealed partial class NetworkManager : IDisposable
 
     public void Dispose()
     {
-        if (Volatile.Read(ref _disposed)) return;
-        Volatile.Write(ref _disposed, true);
+        lock (_rebuildLock)
+        {
+            if (_disposed) return;
+            Volatile.Write(ref _disposed, true);
+        }
+        // No subsequent rebuild can publish a client once admission is closed.
         Interlocked.CompareExchange(ref _activeInstance, null, this);
-
-        _addressSubscription.Unsubscribe();
+        _addressSubscription?.Unsubscribe();
         _addressDebounceTimer.Dispose();
-        _cts.Cancel();
-        _cts.Dispose();
-
-        try
+        try { _cts.Cancel(); }
+        finally
         {
-            _watchdogTask.Wait(TimeSpan.FromMilliseconds(200));
+            _ = ReleaseWatchdogSourceAsync();
+            _notificationUsers.Close(DisposeClients);
         }
-        catch
-        {
-        }
-
-        _audioClient.Dispose();
-        _apiClient.Dispose();
-        _imageClient.Dispose();
-        _probeClient.Dispose();
-        _updateClient.Dispose();
     }
+
+    private void DisposeClients() => DisposeCluster(CurrentClients, cancelPending: false);
+    private async Task ReleaseWatchdogSourceAsync()
+    {
+        try { await _watchdogTask.ConfigureAwait(false); }
+        finally { _cts.Dispose(); }
+    }
+
 }

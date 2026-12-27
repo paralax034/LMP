@@ -182,10 +182,12 @@ public static class PlayerResponseTests
         return scenario switch
         {
           // Scenario 0 (Case jNQXAC9IVRw from log):
-          // WEB_REMIX -> Video unavailable; ANDROID_VR -> BotDetection (quarantined); WEB -> muxed itag=18 (success!)
+          // WEB_REMIX / TVHTML5 / VISIONOS -> unavailable; ANDROID_VR -> BotDetection (quarantined); WEB -> muxed itag=18 (success!)
           0 => clientName switch
           {
             "WEB_REMIX" => CreateJsonResponse("""{"playabilityStatus":{"status":"ERROR","reason":"Video unavailable"}}"""),
+            "TVHTML5" => CreateJsonResponse("""{"playabilityStatus":{"status":"ERROR","reason":"Video unavailable"}}"""),
+            "VISIONOS" => CreateJsonResponse("""{"playabilityStatus":{"status":"ERROR","reason":"Video unavailable"}}"""),
             "ANDROID_VR" => CreateJsonResponse("""{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}"""),
             "WEB" => CreateJsonResponse("""
             {
@@ -207,8 +209,30 @@ public static class PlayerResponseTests
             _ => CreateJsonResponse("""{"playabilityStatus":{"status":"ERROR","reason":"Unknown client"}}""")
           },
 
-          // Scenario 1: Retry request after ANDROID_VR quarantine + forceMobilePriority check
-          1 => CreateJsonResponse("""
+          // Scenario 1: TVHTML5 / VISIONOS unavailable so fallback reaches ANDROID_VR (quarantine test)
+          1 => clientName switch
+          {
+            "TVHTML5" => CreateJsonResponse("""{"playabilityStatus":{"status":"ERROR","reason":"Video unavailable"}}"""),
+            "VISIONOS" => CreateJsonResponse("""{"playabilityStatus":{"status":"ERROR","reason":"Video unavailable"}}"""),
+            _ => CreateJsonResponse("""
+            {
+              "playabilityStatus": { "status": "OK" },
+              "streamingData": {
+                "adaptiveFormats": [
+                  {
+                    "itag": 251,
+                    "url": "https://rr1.googlevideo.test/videoplayback?itag=251",
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "bitrate": 160000
+                  }
+                ]
+              }
+            }
+            """)
+          },
+
+          // Scenario 4: All clients playable (verifies TVHTML5 is first by default)
+          4 => CreateJsonResponse("""
           {
             "playabilityStatus": { "status": "OK" },
             "streamingData": {
@@ -255,10 +279,12 @@ public static class PlayerResponseTests
 
       TestAssert.Equal("WEB", client0);
       TestAssert.True(resp0.IsPlayable);
-      TestAssert.Equal(3, calledClients.Count);
+      TestAssert.Equal(5, calledClients.Count);
       TestAssert.Equal("WEB_REMIX", calledClients[0]);
-      TestAssert.Equal("ANDROID_VR", calledClients[1]);
-      TestAssert.Equal("WEB", calledClients[2]);
+      TestAssert.Equal("TVHTML5", calledClients[1]);
+      TestAssert.Equal("VISIONOS", calledClients[2]);
+      TestAssert.Equal("ANDROID_VR", calledClients[3]);
+      TestAssert.Equal("WEB", calledClients[4]);
 
       // --- Scenario 1A Verification: ANDROID_VR must be skipped due to BotDetection quarantine ---
       scenario = 1;
@@ -269,15 +295,25 @@ public static class PlayerResponseTests
       TestAssert.Equal("WEB_REMIX", client1A);
       TestAssert.False(calledClients.Contains("ANDROID_VR"), "ANDROID_VR must be skipped while in BotDetection cooldown");
 
-      // --- Scenario 1B Verification: After resetting quarantine, forceMobilePriority puts ANDROID_VR first ---
+      // --- Scenario 1B Verification: After resetting quarantine, ANDROID_VR succeeds when TVHTML5/VISIONOS fail ---
       Core.Youtube.Videos.VideoController.ResetBotDetectionState();
       calledClients.Clear();
       var (_, client1B) = await controller.GetPlayerResponseWithFallbackAsync(
           videoId, CancellationToken.None, isAuthenticated: true, preferWebRemix: true, forceMobilePriority: true).ConfigureAwait(false);
 
       TestAssert.Equal("ANDROID_VR", client1B);
+      TestAssert.Equal(3, calledClients.Count);
+      TestAssert.Equal("TVHTML5", calledClients[0]);
+      TestAssert.Equal("VISIONOS", calledClients[1]);
+      TestAssert.Equal("ANDROID_VR", calledClients[2]);
+
+      // --- Scenario 4 Verification: Default priority puts TVHTML5 first when all succeed ---
+      scenario = 4;
+      calledClients.Clear();
+      var (_, client4) = await controller.GetPlayerResponseWithFallbackAsync(
+          videoId, CancellationToken.None, isAuthenticated: true, preferWebRemix: false).ConfigureAwait(false);
+      TestAssert.Equal("TVHTML5", client4);
       TestAssert.Equal(1, calledClients.Count);
-      TestAssert.Equal("ANDROID_VR", calledClients[0]);
 
       // --- Scenario 2 Verification: Fast-Fail on CopyrightBlocked ---
       scenario = 2;
@@ -339,6 +375,8 @@ public static class PlayerResponseTests
 
       string clientName = "UNKNOWN";
       if (body.Contains("\"WEB_REMIX\"", StringComparison.Ordinal)) clientName = "WEB_REMIX";
+      else if (body.Contains("\"TVHTML5\"", StringComparison.Ordinal)) clientName = "TVHTML5";
+      else if (body.Contains("\"VISIONOS\"", StringComparison.Ordinal)) clientName = "VISIONOS";
       else if (body.Contains("\"ANDROID_VR\"", StringComparison.Ordinal)) clientName = "ANDROID_VR";
       else if (body.Contains("\"WEB\"", StringComparison.Ordinal)) clientName = "WEB";
 

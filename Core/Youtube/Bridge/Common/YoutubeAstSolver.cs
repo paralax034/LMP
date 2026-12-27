@@ -14,8 +14,9 @@ namespace LMP.Core.Youtube.Bridge.Common;
 /// <b>YouTube deobfuscation architecture:</b>
 /// <list type="bullet">
 ///   <item>
-///     <b>URL constructor (<c>expressionCode</c>):</b> Located via the AST template <see cref="AsdasdTemplate"/> 
-///     (call marker <c>url.set("alr", "yes")</c>). Returns a <c>goog.Uri</c> instance.
+///     <b>URL constructor (<c>expressionCode</c>):</b> Located via direct C# AST pattern matching
+///     (call marker <c>url.set("alr", "yes")</c>, including nested blocks and string-table constants).
+///     Returns a <c>goog.Uri</c> instance.
 ///   </item>
 ///   <item>
 ///     <b>Signature (Sig) decryption:</b> Executed synchronously right inside the constructor call 
@@ -32,86 +33,21 @@ namespace LMP.Core.Youtube.Bridge.Common;
 /// </remarks>
 public static partial class YoutubeAstSolver
 {
-    private static readonly MatchTemplate IdentifierTemplate = new()
-    {
-        Or = [
-            new()
-            {
-                NodeType = typeof(ExpressionStatement),
-                Expression = new()
-                {
-                    NodeType = typeof(AssignmentExpression),
-                    Operator = "=",
-                    Left = new()
-                    {
-                        Or = [
-                            new() { NodeType = typeof(Identifier) },
-                            new() { NodeType = typeof(MemberExpression) }
-                        ]
-                    },
-                    Right = new()
-                    {
-                        NodeType = typeof(FunctionExpression),
-                        Async = false
-                    }
-                }
-            },
-            new()
-            {
-                NodeType = typeof(FunctionDeclaration),
-                Async = false,
-                Id = new() { NodeType = typeof(Identifier) }
-            },
-            new()
-            {
-                NodeType = typeof(VariableDeclaration),
-                AnyKey = [
-                    new()
-                    {
-                        NodeType = typeof(VariableDeclarator),
-                        Init = new()
-                        {
-                            NodeType = typeof(FunctionExpression),
-                            Async = false
-                        }
-                    }
-                ]
-            }
-        ]
-    };
-
-    private static readonly MatchTemplate AsdasdTemplate = new()
-    {
-        NodeType = typeof(ExpressionStatement),
-        Expression = new()
-        {
-            NodeType = typeof(CallExpression),
-            Callee = new()
-            {
-                NodeType = typeof(MemberExpression),
-                Object = new() { NodeType = typeof(Identifier) },
-                Optional = false
-            },
-            Arguments = [
-                new() { NodeType = typeof(Literal), Value = "alr" },
-                new() { NodeType = typeof(Literal), Value = "yes" }
-            ],
-            Optional = false
-        }
-    };
-
     private const string SetupScript = """
     if (typeof globalThis.__log === "undefined") {
         globalThis.__log = function() {};
     }
+    if (typeof globalThis.setTimeout === "undefined") { globalThis.setTimeout = function() { return 0; }; }
+    if (typeof globalThis.clearTimeout === "undefined") { globalThis.clearTimeout = function() {}; }
+    if (typeof globalThis.setInterval === "undefined") { globalThis.setInterval = function() { return 0; }; }
+    if (typeof globalThis.clearInterval === "undefined") { globalThis.clearInterval = function() {}; }
+    if (typeof globalThis.performance === "undefined") { globalThis.performance = { now: function() { return Date.now(); } }; }
     globalThis._result = globalThis._result || {};
 
     globalThis._yt_player = globalThis._yt_player || {};
     (function() {
-        var stsVal = typeof globalThis.__sts !== "undefined" ? globalThis.__sts : 20590;
+        var stsVal = typeof globalThis.__sts !== "undefined" ? globalThis.__sts : 0;
         globalThis._yt_player.sts = stsVal;
-        globalThis._yt_player.qj = stsVal;
-        globalThis._yt_player.Mo = stsVal;
         globalThis._yt_player.signatureTimestamp = stsVal;
     })();
 
@@ -272,7 +208,8 @@ public static partial class YoutubeAstSolver
 
             if (node is ExpressionStatement exprEs)
             {
-                if (exprEs.Expression is AssignmentExpression or Literal)
+                if (exprEs.Expression is AssignmentExpression or Literal
+                    || IsPrototypeInheritanceCall(exprEs.Expression, out _))
                 {
                     plainStatements.Add(node);
                 }
@@ -283,12 +220,19 @@ public static partial class YoutubeAstSolver
             }
         }
 
-        // --- SCOPE-AWARE TREE SHAKING ---
+        var globalStringTables = CollectStringTables(plainStatements);
+
+        // --- SCOPE-AWARE TREE SHAKING + SINGLE-PASS SOLVER EXTRACTION ---
         var declaredToStmt = new Dictionary<string, List<Statement>>(plainStatements.Count, StringComparer.Ordinal);
         var tempDeclared = new HashSet<string>(16, StringComparer.Ordinal);
+        var requiredIdentifiers = new HashSet<string>(32, StringComparer.Ordinal);
+        var nSolvers = new List<string>(2);
+        var sigSolvers = new List<string>(2);
+        int solverCount = 0;
 
-        foreach (var stmt in plainStatements)
+        for (int i = 0; i < plainStatements.Count; i++)
         {
+            var stmt = plainStatements[i];
             tempDeclared.Clear();
             CollectDeclaredIdentifiers(stmt, tempDeclared);
 
@@ -301,34 +245,21 @@ public static partial class YoutubeAstSolver
                 }
                 list.Add(stmt);
             }
-        }
 
-        // #if DEBUG
-        //         // Temporary
-        //         var hubs = declaredToStmt
-        //             .Where(kvp => kvp.Value.Count > 2)
-        //             .OrderByDescending(kvp => kvp.Value.Count);
-
-        //         foreach (var hub in hubs)
-        //             Log.Warn($"[AstSolver] Hub-node: '{hub.Key}' → {hub.Value.Count} statements");
-        // #endif
-
-        var requiredIdentifiers = new HashSet<string>(32, StringComparer.Ordinal);
-        var solverStatements = new List<Statement>(2);
-
-        for (int i = 0; i < plainStatements.Count; i++)
-        {
-            var stmt = plainStatements[i];
-            var solver = Extract(stmt, baseJs);
+            var solver = TryExtractSolver(stmt, baseJs, globalStringTables);
             if (solver is not null)
             {
-                solverStatements.Add(stmt);
-                CollectDeclaredIdentifiers(stmt, requiredIdentifiers);
+                solverCount++;
+                nSolvers.Add(MakeSolver(solver, "n"));
+                sigSolvers.Add(MakeSolver(solver, "sig"));
+                foreach (var name in tempDeclared)
+                    requiredIdentifiers.Add(name);
+                Log.Info($"[AstSolver] Successfully extracted solver at statement index {i}");
             }
         }
 
         List<Statement> shakenStatements;
-        if (solverStatements.Count > 0)
+        if (solverCount > 0)
         {
             var topLevelNames = new HashSet<string>(declaredToStmt.Keys, StringComparer.Ordinal);
             var includedStatements = new HashSet<Statement>(plainStatements.Count);
@@ -376,8 +307,6 @@ public static partial class YoutubeAstSolver
             Log.Warn("[AstSolver] No solver statements found! Falling back to full player code.");
             shakenStatements = plainStatements;
         }
-
-        var (nSolvers, sigSolvers) = GetSolutions(shakenStatements, baseJs);
 
         // 32 KB (64 KB in bytes) is guaranteed to fit in SOH (< 85,000 bytes),
         // avoiding direct allocation of a 1 MB buffer in LOH when building a 15 KB script.
@@ -465,19 +394,28 @@ public static partial class YoutubeAstSolver
             case ExpressionStatement es:
                 if (es.Expression is AssignmentExpression ae && ae.Operator == Operator.Assignment)
                 {
-                    // Previously: CollectDeclaredIdentifiers(ae.Left, declared);
-                    // This also reduced g.abc → "g" via the MemberExpression case
-
                     if (ae.Left is MemberExpression me && !me.Computed)
                     {
                         var path = GetMemberPath(me);
                         if (path is not null)
                         {
                             declared.Add(path);
+                            // Bind prototype assignments (e.g. Base.prototype.addOnDisposeCallback = ...)
+                            // to their owning constructor so tree-shaking retains them with Base/Sub.
+                            const string protoSuffix = ".prototype";
+                            int protoIdx = path.IndexOf(protoSuffix, StringComparison.Ordinal);
+                            if (protoIdx > 0 && (protoIdx + protoSuffix.Length == path.Length || path[protoIdx + protoSuffix.Length] == '.'))
+                            {
+                                declared.Add(path[..protoIdx]);
+                            }
                             break;
                         }
                     }
                     CollectDeclaredIdentifiers(ae.Left, declared);
+                }
+                else if (IsPrototypeInheritanceCall(es.Expression, out var inheritedTarget) && inheritedTarget is not null)
+                {
+                    declared.Add(inheritedTarget);
                 }
                 break;
             case AssignmentExpression aee when aee.Operator == Operator.Assignment:
@@ -707,86 +645,258 @@ public static partial class YoutubeAstSolver
         }
     }
 
-    private static (List<string> N, List<string> Sig) GetSolutions(List<Statement> statements, string baseJs)
+    /// <summary>
+    /// Recognizes top-level prototype inheritance helper calls like <c>g.z(Sub, Base);</c>
+    /// (yt-dlp/ejs#79/#81) where callee and both arguments are non-computed identifiers/member paths.
+    /// </summary>
+    private static bool IsPrototypeInheritanceCall(Expression expr, out string? subTarget)
     {
-        var nList = new List<string>(2);
-        var sigList = new List<string>(2);
-
-        Log.Debug($"[AstSolver] Scanning {statements.Count} plain statements for solver extraction...");
-
-        for (int i = 0; i < statements.Count; i++)
+        subTarget = null;
+        if (expr is CallExpression { Optional: false } ce
+            && ce.Arguments.Count == 2
+            && GetMemberPath(ce.Callee) is not null
+            && ce.Arguments[0] is Expression subArg
+            && GetMemberPath(subArg) is { } subPath
+            && ce.Arguments[1] is Expression baseArg
+            && GetMemberPath(baseArg) is not null)
         {
-            var solver = Extract(statements[i], baseJs);
-            if (solver is not null)
-            {
-                nList.Add(MakeSolver(solver, "n"));
-                sigList.Add(MakeSolver(solver, "sig"));
-                Log.Info($"[AstSolver] Successfully extracted solver at statement index {i}");
-            }
+            subTarget = subPath;
+            return true;
         }
-
-        return (nList, sigList);
+        return false;
     }
 
-    private static string? Extract(Node node, string baseJs)
+    private static Dictionary<string, string?[]> CollectStringTables(List<Statement> statements)
     {
-        var matchedId = AstMatcher.Matches(node, IdentifierTemplate);
-        if (!matchedId) return null;
-
-        Node? targetName = null;
-        NodeList<Statement> bodyStatements = default;
-
-        if (node is FunctionDeclaration fd)
+        var tables = new Dictionary<string, string?[]>(StringComparer.Ordinal);
+        for (int i = 0; i < statements.Count; i++)
         {
-            if (fd.Id is not null && fd.Body is not null)
-            {
-                targetName = fd.Id;
-                bodyStatements = fd.Body.Body;
-            }
+            TryRecordStringTable(statements[i], tables);
         }
-        else if (node is ExpressionStatement es)
-        {
-            if (es.Expression is AssignmentExpression ae && ae.Right is FunctionExpression fe && fe.Body is not null)
-            {
-                if (ae.Left is Identifier or MemberExpression)
-                {
-                    targetName = ae.Left;
-                    bodyStatements = fe.Body.Body;
-                }
-            }
-        }
-        else if (node is VariableDeclaration vd)
+        return tables;
+    }
+
+    private static void TryRecordStringTable(Statement stmt, Dictionary<string, string?[]> tables)
+    {
+        if (stmt is VariableDeclaration vd)
         {
             for (int i = 0; i < vd.Declarations.Count; i++)
             {
                 var decl = vd.Declarations[i];
-                if (decl.Id is Identifier && decl.Init is FunctionExpression fe && fe.Body is not null)
+                if (decl.Id is Identifier id && TryExtractStringArray(decl.Init) is { } arr)
                 {
-                    targetName = decl.Id;
-                    bodyStatements = fe.Body.Body;
-                    break;
+                    tables[id.Name] = arr;
+                }
+            }
+        }
+        else if (stmt is ExpressionStatement
+        {
+            Expression: AssignmentExpression { Operator: Operator.Assignment, Left: Identifier leftId } ae
+        })
+        {
+            if (TryExtractStringArray(ae.Right) is { } arr)
+            {
+                tables[leftId.Name] = arr;
+            }
+        }
+    }
+
+    private static string?[]? TryExtractStringArray(Expression? expr)
+    {
+        if (expr is CallExpression
+        {
+            Optional: false,
+            Callee: MemberExpression
+            {
+                Computed: false,
+                Optional: false,
+                Object: Literal { Value: string source },
+                Property: Identifier { Name: "split" }
+            }
+        } ce && ce.Arguments.Count == 1 && ce.Arguments[0] is Literal { Value: string sep })
+        {
+            return source.Split(sep);
+        }
+
+        if (expr is ArrayExpression ae && ae.Elements.Count > 0)
+        {
+            var result = new string?[ae.Elements.Count];
+            bool anyString = false;
+            for (int i = 0; i < ae.Elements.Count; i++)
+            {
+                if (ae.Elements[i] is Literal { Value: string s })
+                {
+                    result[i] = s;
+                    anyString = true;
+                }
+            }
+            return anyString ? result : null;
+        }
+
+        return null;
+    }
+
+    private static string? TryExtractSolver(
+        Statement node,
+        string baseJs,
+        Dictionary<string, string?[]> globalStringTables)
+    {
+        if (node is FunctionDeclaration { Async: false, Id: not null, Body: not null } fd)
+        {
+            if (BodyHasAlrYesMarker(fd.Body, globalStringTables))
+                return CreateSolver(baseJs[fd.Id.Start..fd.Id.End]);
+            return null;
+        }
+
+        if (node is ExpressionStatement
+        {
+            Expression: AssignmentExpression
+            {
+                Operator: Operator.Assignment,
+                Left: Identifier or MemberExpression,
+                Right: FunctionExpression { Async: false, Body: not null } fe
+            } ae
+        })
+        {
+            if (BodyHasAlrYesMarker(fe.Body, globalStringTables))
+                return CreateSolver(baseJs[ae.Left.Start..ae.Left.End]);
+            return null;
+        }
+
+        if (node is VariableDeclaration vd)
+        {
+            for (int i = 0; i < vd.Declarations.Count; i++)
+            {
+                var decl = vd.Declarations[i];
+                if (decl.Id is Identifier && decl.Init is FunctionExpression { Async: false, Body: not null } varFe
+                    && BodyHasAlrYesMarker(varFe.Body, globalStringTables))
+                {
+                    return CreateSolver(baseJs[decl.Id.Start..decl.Id.End]);
                 }
             }
         }
 
-        if (targetName is not null)
+        return null;
+    }
+
+    private static bool BodyHasAlrYesMarker(
+        BlockStatement body,
+        Dictionary<string, string?[]> globalStringTables)
+    {
+        Dictionary<string, string?[]>? localStringTables = null;
+        var stmts = body.Body;
+
+        for (int i = 0; i < stmts.Count; i++)
         {
-            bool hasAsdasd = false;
-            for (int i = 0; i < bodyStatements.Count; i++)
+            var stmt = stmts[i];
+            if (stmt is VariableDeclaration)
             {
-                if (AstMatcher.Matches(bodyStatements[i], AsdasdTemplate))
-                {
-                    hasAsdasd = true;
-                    break;
-                }
+                localStringTables ??= new Dictionary<string, string?[]>(StringComparer.Ordinal);
+                TryRecordStringTable(stmt, localStringTables);
             }
 
-            if (hasAsdasd)
+            if (ContainsAlrYesSetCall(stmt, globalStringTables, localStringTables))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool ContainsAlrYesSetCall(
+        Statement stmt,
+        Dictionary<string, string?[]> globalStringTables,
+        Dictionary<string, string?[]>? localStringTables)
+    {
+        switch (stmt)
+        {
+            case ExpressionStatement es:
+                // Only match standalone ExpressionStatement calls; never descend into LogicalExpression
+                // (e.g. `d.get("alr") || d.set("alr","yes")` in player helpers like g.GI).
+                return IsAlrYesSetCall(es.Expression, globalStringTables, localStringTables);
+
+            case BlockStatement bs:
+                for (int i = 0; i < bs.Body.Count; i++)
+                {
+                    if (ContainsAlrYesSetCall(bs.Body[i], globalStringTables, localStringTables))
+                        return true;
+                }
+                return false;
+
+            case IfStatement ifs:
+                return ContainsAlrYesSetCall(ifs.Consequent, globalStringTables, localStringTables)
+                    || (ifs.Alternate is not null && ContainsAlrYesSetCall(ifs.Alternate, globalStringTables, localStringTables));
+
+            case TryStatement ts:
+                return ContainsAlrYesSetCall(ts.Block, globalStringTables, localStringTables)
+                    || (ts.Handler?.Body is not null && ContainsAlrYesSetCall(ts.Handler.Body, globalStringTables, localStringTables))
+                    || (ts.Finalizer is not null && ContainsAlrYesSetCall(ts.Finalizer, globalStringTables, localStringTables));
+
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsAlrYesSetCall(
+        Expression expr,
+        Dictionary<string, string?[]> globalStringTables,
+        Dictionary<string, string?[]>? localStringTables)
+    {
+        if (expr is not CallExpression
+        {
+            Optional: false,
+            Callee: MemberExpression { Optional: false, Object: Identifier }
+        } ce || ce.Arguments.Count != 2)
+        {
+            return false;
+        }
+
+        return string.Equals(
+                   TryResolveStringConstant(ce.Arguments[0], globalStringTables, localStringTables),
+                   "alr",
+                   StringComparison.Ordinal)
+            && string.Equals(
+                   TryResolveStringConstant(ce.Arguments[1], globalStringTables, localStringTables),
+                   "yes",
+                   StringComparison.Ordinal);
+    }
+
+    private static string? TryResolveStringConstant(
+        Node arg,
+        Dictionary<string, string?[]> globalStringTables,
+        Dictionary<string, string?[]>? localStringTables)
+    {
+        if (arg is Literal { Value: string s })
+            return s;
+
+        if (arg is MemberExpression
+        {
+            Computed: true,
+            Optional: false,
+            Object: Identifier arrId,
+            Property: Literal numLit
+        })
+        {
+            int idx = numLit.Value switch
             {
-                int start = targetName.Start;
-                int end = targetName.End;
-                var expressionCode = baseJs[start..end];
-                return CreateSolver(expressionCode);
+                int i => i,
+                long l when l is >= 0 and <= int.MaxValue => (int)l,
+                double d when d is >= 0 and <= int.MaxValue && Math.Truncate(d) == d => (int)d,
+                _ => -1
+            };
+
+            if (idx < 0) return null;
+
+            if (localStringTables is not null
+                && localStringTables.TryGetValue(arrId.Name, out var localArr)
+                && (uint)idx < (uint)localArr.Length)
+            {
+                return localArr[idx];
+            }
+
+            if (globalStringTables.TryGetValue(arrId.Name, out var globalArr)
+                && (uint)idx < (uint)globalArr.Length)
+            {
+                return globalArr[idx];
             }
         }
 
@@ -794,70 +904,92 @@ public static partial class YoutubeAstSolver
     }
 
     /// <summary>
-    /// Creates an anonymous JS function for bypass deobfuscation.
-    /// The method guarantees an immediate exit (break) on the first successful decryption, 
-    /// preventing re-corruption of decoded tokens.
+    /// Creates a cached JS solver factory for bypass deobfuscation.
+    /// Caches the discovered prototype method key for <c>n</c>/<c>sig</c> after the first call,
+    /// avoiding repeated prototype-chain traversal on every track.
     /// </summary>
     /// <param name="expressionCode">Signature of the extracted method.</param>
-    /// <returns>JS code of the solver.</returns>
+    /// <returns>JS factory expression returning the solver function.</returns>
     private static string CreateSolver(string expressionCode)
     {
         return $$"""
-        ({sig, n}) => {
-          const decodedSig = sig ? (sig.indexOf('%') >= 0 ? decodeURIComponent(sig) : sig) : undefined;
-          const url = ({{expressionCode}})("https://www.youtube.com/watch?v=bMD38TVNUF8", "s", decodedSig);
-          if (n) {
-            url.set("n", n);
-          }
-          
-          let keys = [];
-          let curr = url;
-          while (curr && curr !== Object.prototype) {
-              keys = keys.concat(Object.getOwnPropertyNames(curr));
-              curr = Object.getPrototypeOf(curr);
-          }
-          
-          const prevS = url.get("s");
-          const prevN = url.get("n");
-          
-          if ((decodedSig !== undefined && prevS !== decodedSig) || (n !== undefined && prevN !== n)) {
-              // Constructor already decrypted the parameters
-          } else {
-              const ignored = { constructor: 1, set: 1, get: 1, clone: 1, toString: 1, toJSON: 1 };
-              for (let i = 0; i < keys.length; i++) {
-                const key = keys[i];
-                if (ignored[key]) continue;
+        (() => {
+          let cachedNKey = null;
+          let cachedSigKey = null;
+          const ignored = { constructor: 1, set: 1, get: 1, clone: 1, toString: 1, toJSON: 1 };
+          return ({sig, n}) => {
+            const decodedSig = sig ? (sig.indexOf('%') >= 0 ? decodeURIComponent(sig) : sig) : undefined;
+            const url = ({{expressionCode}})("https://www.youtube.com/watch?v=bMD38TVNUF8", "s", decodedSig);
+            if (n) {
+              url.set("n", n);
+            }
+
+            const prevS = url.get("s");
+            const prevN = url.get("n");
+            const needS = decodedSig !== undefined && prevS === decodedSig;
+            const needN = n !== undefined && prevN === n;
+
+            if (needS || needN) {
+              let solved = false;
+              const hintKey = needN ? cachedNKey : cachedSigKey;
+              if (hintKey !== null) {
                 try {
-                  if (typeof url[key] === "function") {
-                    url[key](); 
-                    
-                    const sAfter = url.get("s");
-                    const nAfter = url.get("n");
-                    if ((decodedSig !== undefined && sAfter !== decodedSig) || (n !== undefined && nAfter !== n)) {
-                        break; // CRITICAL: Stop calling subsequent functions to avoid re-scrambling!
+                  if (typeof url[hintKey] === "function") {
+                    url[hintKey]();
+                    const sOk = !needS || url.get("s") !== decodedSig;
+                    const nOk = !needN || url.get("n") !== n;
+                    if (sOk && nOk) {
+                      solved = true;
                     }
                   }
                 } catch (e) {}
               }
-          }
-          
-          const s = url.get("s");
-          return {
-            sig: s ? (s.indexOf('%') >= 0 ? decodeURIComponent(s) : s) : null,
-            n: url.get("n") ?? null
+
+              if (!solved) {
+                let curr = url;
+                while (curr && curr !== Object.prototype && !solved) {
+                  const keys = Object.getOwnPropertyNames(curr);
+                  for (let i = 0; i < keys.length; i++) {
+                    const key = keys[i];
+                    if (ignored[key]) continue;
+                    try {
+                      if (typeof url[key] === "function") {
+                        url[key]();
+                        const sChanged = decodedSig !== undefined && url.get("s") !== decodedSig;
+                        const nChanged = n !== undefined && url.get("n") !== n;
+                        if (sChanged || nChanged) {
+                          if (nChanged) cachedNKey = key;
+                          if (sChanged) cachedSigKey = key;
+                          solved = true;
+                          break; // CRITICAL: Stop calling subsequent functions to avoid re-scrambling!
+                        }
+                      }
+                    } catch (e) {}
+                  }
+                  curr = Object.getPrototypeOf(curr);
+                }
+              }
+            }
+
+            const s = url.get("s");
+            return {
+              sig: s ? (s.indexOf('%') >= 0 ? decodeURIComponent(s) : s) : null,
+              n: url.get("n") ?? null
+            };
           };
-        }
+        })()
         """;
     }
 
-    private static string MakeSolver(string resultArrowFunc, string identName)
+    private static string MakeSolver(string solverFactoryCode, string identName)
     {
         return $$"""
-        ({{identName}}) => {
-          return ({{resultArrowFunc}})({
+        (() => {
+          const _solver = {{solverFactoryCode}};
+          return ({{identName}}) => _solver({
             {{identName}}: {{identName}}
           }).{{identName}};
-        }
+        })()
         """;
     }
 
@@ -869,9 +1001,7 @@ public static partial class YoutubeAstSolver
             return;
         }
 
-        sb.Append("globalThis._result.").Append(resultKey).AppendLine(" = (_input) => {");
-        sb.AppendLine("  const _results = new Set();");
-        sb.AppendLine("  const errors = [];");
+        sb.Append("globalThis._result.").Append(resultKey).AppendLine(" = (() => {");
         sb.AppendLine("  const _generators = [");
         for (int i = 0; i < solvers.Count; i++)
         {
@@ -880,22 +1010,26 @@ public static partial class YoutubeAstSolver
             sb.AppendLine();
         }
         sb.AppendLine("  ];");
-        sb.AppendLine("  for (var i = 0; i < _generators.length; i++) {");
-        sb.AppendLine("    try {");
-        sb.AppendLine("      var res = _generators[i](_input);");
-        sb.AppendLine("      _results.add(res);");
-        sb.AppendLine("    } catch (e) {");
-        sb.AppendLine("      errors.push(e);");
+        sb.AppendLine("  return (_input) => {");
+        sb.AppendLine("    const _results = new Set();");
+        sb.AppendLine("    const errors = [];");
+        sb.AppendLine("    for (var i = 0; i < _generators.length; i++) {");
+        sb.AppendLine("      try {");
+        sb.AppendLine("        var res = _generators[i](_input);");
+        sb.AppendLine("        _results.add(res);");
+        sb.AppendLine("      } catch (e) {");
+        sb.AppendLine("        errors.push(e);");
+        sb.AppendLine("      }");
         sb.AppendLine("    }");
-        sb.AppendLine("  }");
-        sb.AppendLine("  if (!_results.size) {");
-        sb.AppendLine("    throw `no solutions: ${errors.join(', ')}`;");
-        sb.AppendLine("  }");
-        sb.AppendLine("  if (_results.size !== 1) {");
-        sb.AppendLine("    throw `invalid solutions: ${[..._results].map(x => JSON.stringify(x)).join(', ')}`;");
-        sb.AppendLine("  }");
-        sb.AppendLine("  return _results.values().next().value;");
-        sb.AppendLine("};");
+        sb.AppendLine("    if (!_results.size) {");
+        sb.AppendLine("      throw `no solutions: ${errors.join(', ')}`;");
+        sb.AppendLine("    }");
+        sb.AppendLine("    if (_results.size !== 1) {");
+        sb.AppendLine("      throw `invalid solutions: ${[..._results].map(x => JSON.stringify(x)).join(', ')}`;");
+        sb.AppendLine("    }");
+        sb.AppendLine("    return _results.values().next().value;");
+        sb.AppendLine("  };");
+        sb.AppendLine("})();");
     }
 
     /// <summary>
@@ -907,6 +1041,6 @@ public static partial class YoutubeAstSolver
         return stsMatch.Success ? stsMatch.Groups[1].Value : "1337";
     }
 
-    [GeneratedRegex(@"(?:signatureTimestamp|sts)\s*[:=]\s*(\d+)", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    [GeneratedRegex(@"(?:signatureTimestamp|sts)\s*[:=]\s*(\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex StsRegex();
 }

@@ -1,28 +1,36 @@
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using LMP.Core.Youtube.Utils;
 
 namespace LMP.Core.Youtube.Account;
 
-public partial class CookieAuthService
+public class CookieAuthService
 {
     // Two independent semaphores: auth.json and cookies.txt can be saved in parallel
     private readonly SemaphoreSlim _authSaveSemaphore = new(1, 1);
     private readonly SemaphoreSlim _cookieSaveSemaphore = new(1, 1);
     private CancellationTokenSource? _validateCts;
+    private long _validationGeneration;
     private readonly Lock _validateLock = new();
 
     private readonly Lock _lock = new();
     private readonly Dictionary<string, string> _cookieMap = new(32, StringComparer.Ordinal);
     private string _cachedHeaderString = "";
-    private readonly string _authDataPath = G.FilePath.AuthData;
+    private readonly string _authDataPath;
+    private readonly string _cookiePath;
 
     private string? _profileLoadError;
     public bool HasProfileLoadError => _profileLoadError != null;
 
-    public AuthState State { get; private set; } = new();
+    private volatile AuthState _state = new();
+    private bool _deleteProfileFile;
+    private bool _deleteCookieFile;
+    private long _cookieRevocations;
+    private long _sessionGeneration;
+    internal long SessionGeneration => Volatile.Read(ref _sessionGeneration);
+    private long _persistedRevocations;
+    public AuthState State => _state;
 
     public bool IsAuthenticated
     {
@@ -38,7 +46,13 @@ public partial class CookieAuthService
     /// Initializes the service without file I/O.
     /// File operations are performed in <see cref="InitializeAsync"/>.
     /// </summary>
-    public CookieAuthService() { }
+    public CookieAuthService() : this(G.FilePath.Cookie, G.FilePath.AuthData) { }
+
+    internal CookieAuthService(string cookiePath, string authDataPath)
+    {
+        _cookiePath = cookiePath;
+        _authDataPath = authDataPath;
+    }
 
     /// <summary>
     /// Performs startup file I/O: loading cookies, profile, and one-time migration.
@@ -56,7 +70,7 @@ public partial class CookieAuthService
     {
         try
         {
-            var (raw, recovered) = await AtomicFile.ReadTextWithFallbackAsync(G.FilePath.Cookie).ConfigureAwait(false);
+            var (raw, recovered) = await AtomicFile.ReadTextWithFallbackAsync(_cookiePath).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(raw))
             {
                 if (recovered)
@@ -84,7 +98,7 @@ public partial class CookieAuthService
                 var loadedState = JsonSerializer.Deserialize(text, AppJsonContext.DefaultPretty.AuthState);
                 if (loadedState != null)
                 {
-                    State = loadedState;
+                    lock (_lock) _state = loadedState;
                     Log.Info($"[Auth] Profile restored from cache: {State.UserName}");
                     return;
                 }
@@ -132,53 +146,67 @@ public partial class CookieAuthService
         string email,
         string avatarUrl,
         string activeGaiaId,
-        bool forceNotify = false)
+        bool forceNotify = false) =>
+        TryPublishProfile(null, new(name, email, avatarUrl, activeGaiaId), forceNotify: forceNotify);
+
+    internal readonly record struct ProfileFields(string Name, string Email, string AvatarUrl, string OwnerId);
+
+    /// <summary>Publish all fields of one response only while its session is current.</summary>
+    internal bool TryPublishProfile(long? expectedGeneration, ProfileFields? profile,
+        List<YoutubeAccountItem>? accounts = null, string? selectedAuthUser = null, bool forceNotify = false)
     {
-        bool currentAuth = IsAuthenticated;
-
-        bool previousAuth = State.IsAuthenticated;
-        string previousUserName = previousAuth ? State.UserName : string.Empty;
-        string previousEmail = State.UserEmail;
-        string previousAvatarUrl = State.AvatarUrl;
-        string previousGaiaId = State.ActiveGaiaId;
-
-        State.UserName = name;
-        State.UserEmail = email;
-        State.AvatarUrl = avatarUrl;
-        State.LastUpdated = DateTime.UtcNow;
-        State.IsAuthenticated = currentAuth;
-        State.ActiveGaiaId = activeGaiaId;
-
-        SaveAuthData();
-
-        bool changed =
-            previousAuth != currentAuth ||
-            !string.Equals(previousUserName, name, StringComparison.Ordinal) ||
-            !string.Equals(previousEmail, email, StringComparison.Ordinal) ||
-            !string.Equals(previousAvatarUrl, avatarUrl, StringComparison.Ordinal) ||
-            !string.Equals(previousGaiaId, activeGaiaId, StringComparison.Ordinal);
-
-        if (changed || forceNotify)
-            OnAuthStateChanged?.Invoke();
-    }
-
-    private void UpdateCachedAccounts(List<YoutubeAccountItem> accounts)
-    {
+        bool changed = false;
         lock (_lock)
         {
-            State.CachedAccounts = accounts;
+            if (expectedGeneration is { } generation && generation != _sessionGeneration) return false;
+            bool authenticated = _cookieMap.ContainsKey("SAPISID");
+            if (!authenticated && _deleteProfileFile) return false;
+
+            var previous = _state;
+            var next = previous.Copy();
+            if (selectedAuthUser != null && (!string.Equals(previous.AuthUser, selectedAuthUser, StringComparison.Ordinal)
+                || (profile is { } selected && !string.Equals(previous.ActiveGaiaId, selected.OwnerId, StringComparison.Ordinal))))
+            {
+                _sessionGeneration++;
+                next.AuthUser = selectedAuthUser;
+                changed = true;
+            }
+            if (accounts != null) next.CachedAccounts = accounts;
+            if (profile is { } fields)
+            {
+                changed |= previous.IsAuthenticated != authenticated
+                    || !string.Equals(previous.IsAuthenticated ? previous.UserName : string.Empty, fields.Name, StringComparison.Ordinal)
+                    || !string.Equals(previous.UserEmail, fields.Email, StringComparison.Ordinal)
+                    || !string.Equals(previous.AvatarUrl, fields.AvatarUrl, StringComparison.Ordinal)
+                    || !string.Equals(previous.ActiveGaiaId, fields.OwnerId, StringComparison.Ordinal);
+                next.IsAuthenticated = authenticated;
+                next.UserName = fields.Name;
+                next.UserEmail = fields.Email;
+                next.AvatarUrl = fields.AvatarUrl;
+                next.ActiveGaiaId = fields.OwnerId;
+                next.LastUpdated = DateTime.UtcNow;
+                _deleteProfileFile = false;
+                if (authenticated) _profileLoadError = null;
+            }
+            _state = next;
         }
         SaveAuthData();
+        if (changed || forceNotify) OnAuthStateChanged?.Invoke();
+        return true;
     }
 
     private void UpdateStateAuthStatus()
     {
-        bool currentAuth = IsAuthenticated;
-        if (State.IsAuthenticated != currentAuth)
+        lock (_lock)
         {
-            State.IsAuthenticated = currentAuth;
-            if (!HasProfileLoadError) SaveAuthData();
+            bool currentAuth = _cookieMap.ContainsKey("SAPISID");
+            if (_state.IsAuthenticated == currentAuth) return;
+            var next = _state.Copy();
+            next.IsAuthenticated = currentAuth;
+            _state = next;
+            if (currentAuth) _deleteProfileFile = false;
         }
+        if (!HasProfileLoadError) SaveAuthData();
     }
 
     /// <summary>
@@ -219,8 +247,10 @@ public partial class CookieAuthService
     /// <returns>A tuple containing session validity flag, error string, and network error flag in case of failure.</returns>
     public async Task<(bool IsValid, string? Error, bool IsNetworkError)> ValidateSessionAsync(
         CancellationToken ct = default,
-        bool applyProfile = true)
+        bool applyProfile = true, long? expectedGeneration = null)
     {
+        long generation = expectedGeneration ?? SessionGeneration;
+        if (generation != SessionGeneration) return (false, "Session changed", false);
         if (!IsAuthenticated)
             return (false, "Not authenticated", false);
 
@@ -253,14 +283,14 @@ public partial class CookieAuthService
             if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
             {
                 Log.Warn("[Auth] 401 Unauthorized received during session validation. Session expired. Automatically logging out...");
-                Logout();
+                await LogoutCoreAsync(generation).ConfigureAwait(false);
                 return (false, "Unauthorized", false);
             }
 
             if (response.StatusCode == System.Net.HttpStatusCode.OK)
             {
                 if (response.Headers.TryGetValues("Set-Cookie", out var setCookies))
-                    UpdateCookies(setCookies);
+                    UpdateCookies(setCookies, generation, out _);
 
                 var rawJson = await response.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
 
@@ -408,18 +438,20 @@ public partial class CookieAuthService
                     }
                 }
 
+                if (generation != SessionGeneration) return (false, "Session changed", false);
                 if (hasActiveAccount)
                 {
-                    UpdateCachedAccounts(results);
-                    if (applyProfile)
-                        UpdateUserProfile(activeName ?? "User", activeEmail ?? "", activeAvatar ?? "", activeGaiaId ?? "");
-                    return (true, null, false);
+                    ProfileFields? profile = applyProfile
+                        ? new(activeName ?? "User", activeEmail ?? "", activeAvatar ?? "", activeGaiaId ?? "")
+                        : null;
+                    return TryPublishProfile(generation, profile, accounts: results)
+                        ? (true, null, false) : (false, "Session changed", false);
                 }
 
                 // Google successfully returned 200 OK, but it contains no active account (guest menu).
                 // This means the session was invalidated by the server. Force logout!
                 Log.Warn("[Auth] Validation returned guest configuration. Session expired. Automatically logging out...");
-                Logout();
+                await LogoutCoreAsync(generation).ConfigureAwait(false);
                 return (false, "Session expired or returned guest menu configuration.", false);
             }
 
@@ -450,21 +482,25 @@ public partial class CookieAuthService
     /// The change event is published only when the value actually changes.
     /// </summary>
     /// <param name="authUser">Active authuser index.</param>
-    public void SetAuthUser(string authUser, bool notify = true)
+    public void SetAuthUser(string authUser, bool notify = true) => TrySetAuthUser(authUser, null, notify);
+
+    internal long? TrySetAuthUser(string authUser, long? expectedGeneration, bool notify = false)
     {
-        bool changed;
+        long generation;
         lock (_lock)
         {
-            changed = !string.Equals(State.AuthUser, authUser, StringComparison.Ordinal);
-            if (!changed)
-                return;
-
-            State.AuthUser = authUser;
+            if (expectedGeneration is { } expected && _sessionGeneration != expected) return null;
+            if (string.Equals(_state.AuthUser, authUser, StringComparison.Ordinal)) return _sessionGeneration;
+            generation = ++_sessionGeneration;
+            var next = _state.Copy();
+            next.AuthUser = authUser;
+            _state = next;
         }
 
         SaveAuthData();
         if (notify)
             OnAuthStateChanged?.Invoke();
+        return generation;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -489,18 +525,22 @@ public partial class CookieAuthService
     /// and fires <see cref="OnAuthStateChanged"/> with the correct owner context.
     /// </para>
     /// </summary>
-    public void SaveCookies(string cookies, bool validateInBackground = true)
+    public void SaveCookies(string cookies, bool validateInBackground = true) =>
+        SaveCookiesAndGetGeneration(cookies, validateInBackground);
+
+    internal long? SaveCookiesAndGetGeneration(string cookies, bool validateInBackground)
     {
-        if (string.IsNullOrWhiteSpace(cookies)) return;
+        if (string.IsNullOrWhiteSpace(cookies)) return null;
 
         var span = cookies.AsSpan().Trim().Trim('"');
+        if (span.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase))
+            span = span[7..].TrimStart();
         var clean = span.ToString().Replace("\r", "").Replace("\n", "");
-        clean = FindCookieTextRegex().Replace(clean, "");
 
         if (!clean.Contains("SAPISID", StringComparison.Ordinal))
         {
             Log.Warn("[Auth] Attempt to save cookies without SAPISID. Ignoring.");
-            return;
+            return null;
         }
 
         bool wasAuthenticated;
@@ -509,7 +549,7 @@ public partial class CookieAuthService
             wasAuthenticated = _cookieMap.ContainsKey("SAPISID");
         }
 
-        ParseAndSetCookies(clean);
+        long generation = ParseAndSetCookies(clean);
         SaveCookiesToFile();
         UpdateStateAuthStatus();
 
@@ -523,7 +563,7 @@ public partial class CookieAuthService
                 // Do NOT fire OnAuthStateChanged — otherwise LibraryService hydrates for "guest".
                 // Launch background validation → UpdateUserProfile → OnAuthStateChanged with correct GaiaId.
                 Log.Info("[Auth] Fresh authentication detected. Deferring auth state notification until profile is validated.");
-                _ = ValidateAndNotifyAsync();
+                _ = ValidateAndNotifyAsync(generation);
             }
         }
         else if (validateInBackground)
@@ -532,7 +572,8 @@ public partial class CookieAuthService
             OnAuthStateChanged?.Invoke();
         }
 
-        Log.Info($"[Auth] Cookies saved. Fresh login: {isFreshLogin}. Total keys: {_cookieMap.Count}");
+        Log.Info($"[Auth] Cookies saved. Fresh login: {isFreshLogin}.");
+        return generation;
     }
 
     /// <summary>
@@ -540,134 +581,176 @@ public partial class CookieAuthService
     /// Previous pending call is canceled via <see cref="_validateCts"/>.
     /// On network error, displays an informative notification to the user.
     /// </summary>
-    private async Task ValidateAndNotifyAsync()
+    private async Task ValidateAndNotifyAsync(long generation)
     {
-        CancellationTokenSource cts;
-        lock (_validateLock)
-        {
-            _validateCts?.Cancel();
-            _validateCts?.Dispose();
-            cts = _validateCts = new CancellationTokenSource();
-        }
+        var cts = TryBeginValidation(generation);
+        if (cts is null) return;
 
         try
         {
-            var (_, error, isNetworkError) = await ValidateSessionAsync(cts.Token).ConfigureAwait(false);
-
-            if (cts.IsCancellationRequested) return;
-
-            if (isNetworkError)
-            {
-                Log.Warn($"[Auth] Post-login validation failed due to network: {error}. Firing fallback auth state change.");
-                _profileLoadError = error;
-                OnAuthStateChanged?.Invoke();
-            }
-            // Success → UpdateUserProfile already raised OnAuthStateChanged
-            // 401     → Logout() already raised OnAuthStateChanged
+            var (_, error, isNetworkError) = await ValidateSessionAsync(cts.Token, expectedGeneration: generation).ConfigureAwait(false);
+            if (isNetworkError && !cts.IsCancellationRequested)
+                PublishValidationFailure(generation, error);
+            // Successful profile publication and confirmed logout already raise OnAuthStateChanged.
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             if (!cts.IsCancellationRequested)
-            {
-                Log.Warn($"[Auth] Deferred session validation failed: {ex.Message}. Firing fallback auth state change.");
-                _profileLoadError = ex.Message;
-                OnAuthStateChanged?.Invoke();
-            }
+                PublishValidationFailure(generation, ex.Message);
         }
-        finally
+        finally { FinishValidation(cts); }
+    }
+
+    private CancellationTokenSource? TryBeginValidation(long generation)
+    {
+        lock (_validateLock)
         {
-            lock (_validateLock)
-            {
-                if (_validateCts == cts)
-                {
-                    cts.Dispose();
-                    _validateCts = null;
-                }
-            }
+            if (generation != SessionGeneration) return null;
+            _validateCts?.Cancel();
+            _validationGeneration = generation;
+            return _validateCts = new CancellationTokenSource();
         }
     }
 
-    public bool UpdateCookies(IEnumerable<string> setCookieHeaders)
+    private void FinishValidation(CancellationTokenSource cts)
     {
-        bool criticalCookieUpdated = false;
+        lock (_validateLock)
+        {
+            if (ReferenceEquals(_validateCts, cts)) _validateCts = null;
+            cts.Dispose();
+        }
+    }
+
+    private bool PublishValidationFailure(long generation, string? error)
+    {
         lock (_lock)
         {
+            if (generation != _sessionGeneration) return false;
+            _profileLoadError = error;
+        }
+        Log.Warn("[Auth] Deferred session validation failed. Firing fallback auth state change.");
+        OnAuthStateChanged?.Invoke();
+        return true;
+    }
+
+    public bool UpdateCookies(IEnumerable<string> setCookieHeaders) => UpdateCookies(setCookieHeaders, null, out _);
+
+    internal bool UpdateCookies(IEnumerable<string> setCookieHeaders, long? expectedGeneration, out bool receivedNewValue)
+    {
+        receivedNewValue = false;
+        bool changed = false;
+        bool revokedSession;
+        long invalidationGeneration = 0;
+        lock (_lock)
+        {
+            if (expectedGeneration is { } expected && expected != _sessionGeneration) return false;
+            bool authenticated = _cookieMap.ContainsKey("SAPISID");
+            var map = _cookieMap.GetAlternateLookup<ReadOnlySpan<char>>();
             foreach (var header in setCookieHeaders)
             {
-                var headerSpan = header.AsSpan();
-                int semicolonIdx = headerSpan.IndexOf(';');
-                var firstPart = semicolonIdx >= 0 ? headerSpan[..semicolonIdx] : headerSpan;
+                var field = header.AsSpan();
+                int separator = field.IndexOf(';');
+                if (separator >= 0) field = field[..separator];
+                int equals = field.IndexOf('=');
+                if (equals <= 0) continue;
 
-                int equalIdx = firstPart.IndexOf('=');
-                if (equalIdx <= 0) continue;
-
-                var key = firstPart[..equalIdx].Trim().ToString();
-                var value = firstPart[(equalIdx + 1)..].Trim().ToString();
-
-                if (string.IsNullOrEmpty(value) ||
-                    value.Equals("deleted", StringComparison.OrdinalIgnoreCase) ||
-                    value.Equals("expired", StringComparison.OrdinalIgnoreCase))
+                var key = field[..equals].Trim();
+                if (key.IsEmpty) continue;
+                var value = field[(equals + 1)..].Trim();
+                if (value.IsEmpty || value.Equals("deleted", StringComparison.OrdinalIgnoreCase)
+                    || value.Equals("expired", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (_cookieMap.Remove(key))
+                    if (map.Remove(key))
                     {
-                        Log.Debug($"[Auth] Cookie '{key}' deleted by server request.");
+                        _cookieRevocations++;
+                        if (key.SequenceEqual("SAPISID")) _deleteCookieFile = true;
+                        changed = true;
                     }
-                    continue;
                 }
-
-                if (!_cookieMap.TryGetValue(key, out var existingVal) || existingVal != value)
+                else if (!map.TryGetValue(key, out var existing) || !value.SequenceEqual(existing))
                 {
-                    _cookieMap[key] = value;
-                    criticalCookieUpdated = true;
+                    map[key] = value.ToString();
+                    if (key.SequenceEqual("SAPISID")) _deleteCookieFile = false;
+                    receivedNewValue = true;
+                    changed = true;
                 }
             }
 
-            if (criticalCookieUpdated || _cookieMap.Count > 0)
-                RebuildHeaderString();
+            revokedSession = authenticated && !_cookieMap.ContainsKey("SAPISID");
+            if (revokedSession)
+            {
+                ClearSessionLocked();
+                invalidationGeneration = _sessionGeneration;
+                receivedNewValue = false;
+            }
+            else if (changed) RebuildHeaderString();
         }
 
-        if (criticalCookieUpdated)
+        if (revokedSession)
+        {
+            CancelValidationBefore(invalidationGeneration);
+            SaveCookiesToFile();
+            SaveAuthData();
+            OnAuthStateChanged?.Invoke();
+        }
+        else if (changed)
         {
             SaveCookiesToFile();
             UpdateStateAuthStatus();
         }
-
-        return criticalCookieUpdated;
+        return changed;
     }
 
-    public void Logout()
+    /// <summary>Synchronous compatibility for startup / recovery code outside the UI.</summary>
+    public void Logout() => LogoutAsync().GetAwaiter().GetResult();
+
+    /// <summary>Closes the session immediately, then waits for serialized removal of persisted state.</summary>
+    public Task LogoutAsync() => LogoutCoreAsync(null);
+
+    internal Task LogoutIfCurrentAsync(long generation) => LogoutCoreAsync(generation);
+
+    private async Task LogoutCoreAsync(long? expectedGeneration)
     {
-        // Cancel before OnAuthStateChanged — guarantee validate won't fire after logout
+        long invalidationGeneration;
+        lock (_lock)
+        {
+            if (expectedGeneration is { } expected && expected != _sessionGeneration) return;
+            ClearSessionLocked();
+            invalidationGeneration = _sessionGeneration;
+        }
+        CancelValidationBefore(invalidationGeneration);
+        var removal = Task.WhenAll(WriteCookiesToFileAsync(throwOnFailure: true), WriteAuthDataAsync(throwOnFailure: true));
+        try { OnAuthStateChanged?.Invoke(); }
+        finally { await removal.ConfigureAwait(false); }
+    }
+
+    private void ClearSessionLocked()
+    {
+        _sessionGeneration++;
+        _cookieMap.Clear();
+        _cachedHeaderString = "";
+        _cookieRevocations++;
+        _deleteCookieFile = true;
+        _state = new AuthState();
+        _deleteProfileFile = true;
+    }
+
+    private void CancelValidationBefore(long generation)
+    {
         lock (_validateLock)
         {
+            if (_validationGeneration >= generation) return;
             _validateCts?.Cancel();
-            _validateCts?.Dispose();
             _validateCts = null;
         }
-
-        lock (_lock)
-        {
-            _cookieMap.Clear();
-            _cachedHeaderString = "";
-        }
-
-        if (File.Exists(G.FilePath.Cookie)) File.Delete(G.FilePath.Cookie);
-        var cookieBak = string.Concat(G.FilePath.Cookie, ".bak");
-        if (File.Exists(cookieBak)) File.Delete(cookieBak);
-
-        State = new AuthState();
-        if (File.Exists(_authDataPath)) File.Delete(_authDataPath);
-        var authBak = string.Concat(_authDataPath, ".bak");
-        if (File.Exists(authBak)) File.Delete(authBak);
-
-        OnAuthStateChanged?.Invoke();
     }
 
-    private void ParseAndSetCookies(string raw)
+    private long ParseAndSetCookies(string raw)
     {
         lock (_lock)
         {
+            _sessionGeneration++;
             _cookieMap.Clear();
             var remaining = raw.AsSpan();
 
@@ -697,7 +780,9 @@ public partial class CookieAuthService
                     _cookieMap[key.ToString()] = value.ToString();
             }
 
+            if (_cookieMap.ContainsKey("SAPISID")) _deleteCookieFile = false;
             RebuildHeaderString();
+            return _sessionGeneration;
         }
     }
 
@@ -725,35 +810,27 @@ public partial class CookieAuthService
 
     // --- Non-blocking Save ---
 
-    /// <summary>
-    /// Serializes the profile synchronously (CPU-bound, ~0.1 ms);
-    /// disk write is fire-and-forget via <see cref="_authSaveSemaphore"/>.
-    /// </summary>
-    private void SaveAuthData()
-    {
-        string json;
-        try
-        {
-            json = JsonSerializer.Serialize(State, AppJsonContext.DefaultPretty.AuthState);
-        }
-        catch (Exception ex)
-        {
-            Log.Error($"[Auth] Failed to serialize auth data: {ex.Message}");
-            return;
-        }
-        _ = WriteAuthDataAsync(json);
-    }
+    private void SaveAuthData() => _ = WriteAuthDataAsync();
 
-    private async Task WriteAuthDataAsync(string json)
+    private async Task WriteAuthDataAsync(bool throwOnFailure = false)
     {
         await _authSaveSemaphore.WaitAsync().ConfigureAwait(false);
         try
         {
+            AuthState? snapshot;
+            lock (_lock) snapshot = _deleteProfileFile ? null : _state;
+            if (snapshot is null)
+            {
+                DeleteSessionFile(_authDataPath);
+                return;
+            }
+            string json = JsonSerializer.Serialize(snapshot, AppJsonContext.DefaultPretty.AuthState);
             await AtomicFile.WriteTextAsync(_authDataPath, json, createBackup: false).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             Log.Error($"[Auth] Failed to save auth data: {ex.Message}");
+            if (throwOnFailure) throw;
         }
         finally
         {
@@ -761,27 +838,38 @@ public partial class CookieAuthService
         }
     }
 
-    private void SaveCookiesToFile()
-    {
-        string? content;
-        lock (_lock)
-        {
-            if (!_cookieMap.ContainsKey("SAPISID")) return;
-            content = _cachedHeaderString;
-        }
-        _ = WriteCookiesToFileAsync(content);
-    }
+    private void SaveCookiesToFile() => _ = WriteCookiesToFileAsync();
 
-    private async Task WriteCookiesToFileAsync(string content)
+    private async Task WriteCookiesToFileAsync(bool throwOnFailure = false)
     {
         await _cookieSaveSemaphore.WaitAsync().ConfigureAwait(false);
         try
         {
-            await AtomicFile.WriteTextAsync(G.FilePath.Cookie, content, createBackup: true).ConfigureAwait(false);
+            // Snapshot only after entering the writer. An older queued save can never resurrect a revoked value.
+            string? content;
+            long revocations;
+            lock (_lock)
+            {
+                content = _cookieMap.ContainsKey("SAPISID") ? _cachedHeaderString : null;
+                if (content is null && !_deleteCookieFile) return;
+                revocations = _cookieRevocations;
+            }
+            if (content is null)
+            {
+                DeleteSessionFile(_cookiePath);
+            }
+            else
+            {
+                bool revoked = revocations != _persistedRevocations;
+                if (revoked) DeleteIfPresent(_cookiePath + ".bak");
+                await AtomicFile.WriteTextAsync(_cookiePath, content, createBackup: !revoked).ConfigureAwait(false);
+            }
+            _persistedRevocations = revocations;
         }
         catch (Exception ex)
         {
             Log.Error($"[Auth] Failed to save updated cookies: {ex.Message}");
+            if (throwOnFailure) throw;
         }
         finally
         {
@@ -789,6 +877,17 @@ public partial class CookieAuthService
         }
     }
 
-    [GeneratedRegex(@"^Cookie:\s*", RegexOptions.IgnoreCase, "ru-RU")]
-    private static partial Regex FindCookieTextRegex();
+    private static void DeleteSessionFile(string path)
+    {
+        // Remove the fallback first, so a restart cannot restore stale credentials from it.
+        DeleteIfPresent(path + ".bak");
+        DeleteIfPresent(path);
+    }
+
+    private static void DeleteIfPresent(string path)
+    {
+        try { File.Delete(path); }
+        catch (DirectoryNotFoundException) { }
+        catch (FileNotFoundException) { }
+    }
 }

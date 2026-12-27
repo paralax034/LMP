@@ -92,6 +92,7 @@ internal sealed class AudioPipeline : IAsyncDisposable
 
     private ClockOrigin _clockOrigin;
     private int _activeCallbackDepth;
+    private readonly TaskCompletionSource _callbacksDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Spectrum analysis paused due to lack of readers; mutated only by audio callback.</summary>
     private bool _spectrumSuspended;
@@ -1423,7 +1424,8 @@ internal sealed class AudioPipeline : IAsyncDisposable
         }
         finally
         {
-            Interlocked.Decrement(ref _activeCallbackDepth);
+            if (Interlocked.Decrement(ref _activeCallbackDepth) == 0 && _disposed)
+                _callbacksDrained.TrySetResult();
         }
     }
 
@@ -1545,13 +1547,30 @@ internal sealed class AudioPipeline : IAsyncDisposable
 
         if (decoderCompleted)
         {
-            await _source.DisposeAsync().ConfigureAwait(false);
-            CleanupOwnedDecoderAndBuffers();
+            var cleanup = DisposeOwnedResourcesAsync();
+            if (cleanup.IsCompleted)
+                await cleanup.ConfigureAwait(false);
+            else
+            {
+                // Source disposal or an already admitted render callback may be slow. The owner
+                // retains every buffer until it leaves; do not spin or hold playback teardown open.
+                try { await cleanup.WaitAsync(TimeSpan.FromMilliseconds(DecoderStopTimeoutMs)).ConfigureAwait(false); }
+                catch (TimeoutException)
+                {
+                    if (cleanup.IsCompleted)
+                        await cleanup.ConfigureAwait(false);
+                    else
+                    {
+                        Log.Warn("[AudioPipeline] Resource drain timed out; deferring release until exit.");
+                        _ = ObserveDeferredCleanupAsync(cleanup);
+                    }
+                }
+            }
         }
         else
         {
             Log.Warn("[AudioPipeline] Decoder task did not stop within DisposeAsync timeout; deferring buffer/decoder release until exit.");
-            _ = FinishHungDisposeAsync(decoderTask!);
+            _ = ObserveDeferredCleanupAsync(FinishHungDisposeAsync(decoderTask!));
         }
 
 #if AUDIO_SPLICE_AUDIT
@@ -1561,26 +1580,47 @@ internal sealed class AudioPipeline : IAsyncDisposable
 #endif
     }
 
+    private async Task DisposeOwnedResourcesAsync()
+    {
+        try { await _source.DisposeAsync().ConfigureAwait(false); }
+        finally
+        {
+            // Callbacks enter before checking _disposed. Once the count reaches zero after
+            // closing admission, later callbacks only emit silence and cannot use owned buffers.
+            if (Volatile.Read(ref _activeCallbackDepth) > 0)
+                await _callbacksDrained.Task.ConfigureAwait(false);
+            CleanupOwnedDecoderAndBuffers();
+        }
+    }
+
     private void CleanupOwnedDecoderAndBuffers()
     {
-        var spin = new SpinWait();
-        while (Volatile.Read(ref _activeCallbackDepth) > 0)
-            spin.SpinOnce();
-
-        _decoder.Dispose();
-        _pcmBuffer.Dispose();
-        ArrayPool<float>.Shared.Return(_decodeBuffer);
-
-        try { _decoderCts?.Dispose(); } catch (ObjectDisposedException) { }
-        try { _lifetimeCts.Dispose(); } catch (ObjectDisposedException) { }
+        try { _decoder.Dispose(); }
+        finally
+        {
+            try { _pcmBuffer.Dispose(); }
+            finally
+            {
+                ArrayPool<float>.Shared.Return(_decodeBuffer);
+                try { _decoderCts?.Dispose(); } catch (ObjectDisposedException) { }
+                finally
+                {
+                    try { _lifetimeCts.Dispose(); } catch (ObjectDisposedException) { }
+                }
+            }
+        }
     }
 
     private async Task FinishHungDisposeAsync(Task decoderTask)
     {
         await decoderTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await DisposeOwnedResourcesAsync().ConfigureAwait(false);
+    }
 
-        try { await _source.DisposeAsync().ConfigureAwait(false); } catch { }
-        CleanupOwnedDecoderAndBuffers();
+    private static async Task ObserveDeferredCleanupAsync(Task cleanup)
+    {
+        try { await cleanup.ConfigureAwait(false); }
+        catch (Exception ex) { Log.Warn($"[AudioPipeline] Deferred cleanup failed: {ex.Message}"); }
     }
 
     #endregion

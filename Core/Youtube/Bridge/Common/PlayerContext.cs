@@ -126,6 +126,15 @@ public sealed partial class PlayerContext
         {
             if (!string.IsNullOrEmpty(PreprocessedJs)) return PreprocessedJs;
 
+            TryHydrateScriptsFromDiskLocked();
+            if (!string.IsNullOrEmpty(PreprocessedJs)) return PreprocessedJs;
+
+            // Metadata alone is not parser input. The original source may have been
+            // released or the cache may be incomplete; report the missing data explicitly.
+            if (string.IsNullOrWhiteSpace(BaseJs))
+                throw new InvalidOperationException(
+                    "Cached player script source is unavailable. The context contains metadata only.");
+
             string js = preprocessor();
             PreprocessedJs = js;
 
@@ -134,6 +143,62 @@ public sealed partial class PlayerContext
 
             return js;
         }
+    }
+
+    /// <summary>
+    /// Lazily hydrates <see cref="PreprocessedJs"/> or <see cref="BaseJs"/> from disk
+    /// when a metadata-only cache context is forced onto the slow path (e.g., ABI change).
+    /// </summary>
+    internal bool TryHydrateScriptsFromDisk()
+    {
+        if (!string.IsNullOrEmpty(PreprocessedJs) || !string.IsNullOrWhiteSpace(BaseJs))
+            return true;
+
+        lock (_prepLock)
+        {
+            return TryHydrateScriptsFromDiskLocked();
+        }
+    }
+
+    private bool TryHydrateScriptsFromDiskLocked()
+    {
+        if (!string.IsNullOrEmpty(PreprocessedJs) || !string.IsNullOrWhiteSpace(BaseJs))
+            return true;
+
+        try
+        {
+            var prepPath = GetPreprocessedCachePath(Version);
+            if (File.Exists(prepPath))
+            {
+                var prep = File.ReadAllText(prepPath);
+                if (!string.IsNullOrWhiteSpace(prep))
+                {
+                    PreprocessedJs = prep;
+                    Log.Debug($"[PlayerContext] Lazily hydrated preprocessed.js from disk for {Version} ({prep.Length / 1024}KB)");
+                    return true;
+                }
+            }
+
+            var baseJsPath = GetCachePath(Version);
+            if (File.Exists(baseJsPath))
+            {
+                var baseJs = File.ReadAllText(baseJsPath);
+                if (!string.IsNullOrWhiteSpace(baseJs))
+                {
+                    BaseJs = baseJs;
+                    Sts ??= YoutubeAstSolver.ExtractSts(baseJs);
+                    ClientVersion ??= ExtractClientVersion(baseJs);
+                    Log.Debug($"[PlayerContext] Lazily hydrated basejs.txt from disk for {Version} ({baseJs.Length / 1024}KB)");
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"[PlayerContext] Lazy disk hydration failed for {Version}: {ex.Message}");
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -434,7 +499,12 @@ public sealed partial class PlayerContext
             if (!match.Success) return null;
 
             var version = match.Groups[1].Value;
-            string[] urls = [$"https://www.youtube.com/s/player/{version}/player_es6.vflset/ru_RU/base.js"];
+            string[] urls =
+            [
+                $"https://www.youtube.com/s/player/{version}/tv-player-es6.vflset/en_US/base.js",
+                $"https://www.youtube.com/s/player/{version}/player_ias.vflset/en_US/base.js",
+                $"https://www.youtube.com/s/player/{version}/player_es6.vflset/ru_RU/base.js"
+            ];
 
             return (version, urls);
         }
@@ -482,6 +552,6 @@ public sealed partial class PlayerContext
     [GeneratedRegex(@"player\\?/([0-9a-fA-F]{8})\\?/")]
     private static partial Regex PlayerVersionIframeRegex();
 
-    [GeneratedRegex(@"(?:INNERTUBE_CONTEXT_CLIENT_VERSION|clientVersion)\s*[:=]\s*[""']([^""']+)[""']", RegexOptions.Compiled)]
+    [GeneratedRegex(@"(?:INNERTUBE_CONTEXT_CLIENT_VERSION|clientVersion)\s*[:=]\s*[""']([^""']+)[""']")]
     private static partial Regex ClientVersionRegex();
 }

@@ -1903,10 +1903,35 @@ public sealed partial class PlaybackEngine
 
     #region Pre-warm
 
+    private string? _lastPrefetchedManifestTrackId;
+
+    // Background work is optional: never probe a local file or bet on a reshuffle at a queue boundary.
+    internal static bool IsNetworkLookaheadCandidate(TrackInfo? track) =>
+        track != null && !track.IsAvailableOffline && string.IsNullOrEmpty(track.LocalPath)
+        && !track.Id.StartsWith("local_", StringComparison.Ordinal);
+
+    internal static int GetLookaheadIndex(int currentIndex, int count, RepeatMode mode, bool shuffle) =>
+        count <= 1 || (uint)currentIndex >= (uint)count || mode == RepeatMode.One ? -1
+        : ComputeNextIndex(currentIndex, count, mode == RepeatMode.All && !shuffle, userInitiated: false);
+
+    internal static bool IsCurrentNetworkLookahead(IReadOnlyList<TrackInfo> queue, int currentIndex,
+        RepeatMode mode, bool shuffle, TrackInfo candidate)
+    {
+        int i = GetLookaheadIndex(currentIndex, queue.Count, mode, shuffle);
+        return i >= 0 && ReferenceEquals(queue[i], candidate) && IsNetworkLookaheadCandidate(candidate);
+    }
+
+    private bool IsStillNextForNetwork(TrackInfo candidate)
+    {
+        lock (_queueLock)
+            return IsCurrentNetworkLookahead(_queue, _currentIndex, RepeatMode, ShuffleEnabled, candidate);
+    }
+
     /// <summary>
-    /// Speculatively prewarms CDN connections for upcoming tracks in the queue.
+    /// Speculatively prewarms CDN connections (and schedules debounced manifest pre-resolution for the next track)
+    /// for upcoming tracks in the queue.
     /// </summary>
-    private void PreWarmNextTracksInQueue(int currentIndex, HttpClient httpClient, CancellationToken ct)
+    private void PreWarmNextTracksInQueue(int currentIndex, HttpClient httpClient, CancellationToken ct, int session)
     {
         if (RepeatMode == RepeatMode.One)
             return;
@@ -1922,12 +1947,12 @@ public sealed partial class PlaybackEngine
             if (count <= 1 || currentIndex < 0)
                 return;
 
-            bool repeatAll = RepeatMode == RepeatMode.All;
-            idx1 = currentIndex + 1 < count ? currentIndex + 1 : (repeatAll ? 0 : -1);
+            var repeat = RepeatMode;
+            bool shuffle = ShuffleEnabled;
+            idx1 = GetLookaheadIndex(currentIndex, count, repeat, shuffle);
             if (idx1 >= 0 && count > 2)
             {
-                int candidate2 = idx1 + 1;
-                idx2 = candidate2 < count ? candidate2 : (repeatAll ? 0 : -1);
+                idx2 = GetLookaheadIndex(idx1, count, repeat, shuffle);
                 if (idx2 == currentIndex)
                     idx2 = -1;
             }
@@ -1936,14 +1961,21 @@ public sealed partial class PlaybackEngine
             if ((uint)idx2 < (uint)count) next2 = _queue[idx2];
         }
 
-        PreWarmSingleQueueTrack(next1, idx1, httpClient, ct);
-        PreWarmSingleQueueTrack(next2, idx2, httpClient, ct);
+        if (!IsNetworkLookaheadCandidate(next1)) next1 = null;
+        if (!IsNetworkLookaheadCandidate(next2)) next2 = null;
+        bool warmed1 = PreWarmSingleQueueTrack(next1, idx1, httpClient, ct);
+        _ = PreWarmSingleQueueTrack(next2, idx2, httpClient, ct);
+
+        if (next1 is not null && !warmed1 && AudioSourceFactory.FindAnyCachedTrack(next1.Id) is null)
+        {
+            _ = ScheduleNextTrackManifestPrefetchAsync(next1, session, httpClient, ct);
+        }
     }
 
-    private void PreWarmSingleQueueTrack(TrackInfo? next, int queueIdx, HttpClient httpClient, CancellationToken ct)
+    private bool PreWarmSingleQueueTrack(TrackInfo? next, int queueIdx, HttpClient httpClient, CancellationToken ct)
     {
-        if (next == null) return;
-        if (AudioSourceFactory.FindAnyCachedTrack(next.Id) != null) return;
+        if (next == null) return false;
+        if (AudioSourceFactory.FindAnyCachedTrack(next.Id) != null) return true;
 
         string? targetUrl = null;
 
@@ -1969,6 +2001,53 @@ public sealed partial class PlaybackEngine
         {
             CdnConnectionPreWarmer.PreWarmHost(httpClient, targetUrl, ct);
             Log.Debug($"[PlaybackEngine] Lookahead CDN prewarm queue[{queueIdx}]: {next.Id}");
+            return true;
+        }
+
+        return false;
+    }
+
+    private async Task ScheduleNextTrackManifestPrefetchAsync(
+        TrackInfo nextTrack,
+        int session,
+        HttpClient httpClient,
+        CancellationToken ct)
+    {
+        try
+        {
+            if (!await ct.DelayNoThrowAsync(5_000, continueOnCapturedContext: false).ConfigureAwait(false))
+                return;
+
+            if (_disposed
+                || _session.IsStaleOrCancelled(session, ct)
+                || _player.State != PlaybackState.Playing
+                || !IsStillNextForNetwork(nextTrack)
+                || AudioSourceFactory.FindAnyCachedTrack(nextTrack.Id) is not null
+                || IsSealedFailedTrack(nextTrack.Id)
+                || Youtube.Videos.VideoController.IsInCooldown)
+            {
+                return;
+            }
+
+            if (string.Equals(Volatile.Read(ref _lastPrefetchedManifestTrackId), nextTrack.Id, StringComparison.Ordinal)
+                || SessionCacheStore.GetManifest(nextTrack.Id) is not null)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _lastPrefetchedManifestTrackId, nextTrack.Id);
+
+            var descriptor = await _youtube.RefreshStreamAsync(nextTrack, forceRefresh: false, ct).ConfigureAwait(false);
+            if (!_session.IsStaleOrCancelled(session, ct) && IsStillNextForNetwork(nextTrack)
+                && descriptor is { HasLiveUrl: true } d)
+            {
+                CdnConnectionPreWarmer.PreWarmHost(httpClient, d.Url, ct);
+                Log.Debug($"[PlaybackEngine] Speculative manifest prefetch ready: {nextTrack.Id}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"[PlaybackEngine] Speculative manifest prefetch skipped ({nextTrack.Id}): {ex.Message}");
         }
     }
 

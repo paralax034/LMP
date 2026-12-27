@@ -47,6 +47,11 @@ public partial class YoutubeProvider : IDisposable
     private YoutubeClient _youtube = null!;
     private volatile bool _disposed;
 
+    private readonly Lock _forceRefreshLock = new();
+    private readonly Dictionary<string, long> _recentForceRefreshTracks = new(StringComparer.Ordinal);
+    private const long GlobalResetWindowMs = 60_000;
+    private const int GlobalResetDistinctTrackThreshold = 3;
+
     private Task? _initTask;
     private readonly Lock _initLock = new();
 
@@ -186,6 +191,9 @@ public partial class YoutubeProvider : IDisposable
         {
             Log.Info("[YouTube] Initiating lazy background Visitor Data resolution...");
 
+            // Pre-warm DNS + TCP + TLS + HTTP/2 connection to music.youtube.com in parallel with VisitorData.
+            _ = WarmMusicOriginAsync();
+
             // Retrieve VisitorData taking cookies into account and protecting with a timeout
             var visitorData = await YoutubeClientUtils.EnsureVisitorDataAsync().ConfigureAwait(false);
 
@@ -218,6 +226,25 @@ public partial class YoutubeProvider : IDisposable
         {
             IsReady = true;
             Log.Info("[YouTube] Initialized");
+        }
+    }
+
+    private async Task WarmMusicOriginAsync()
+    {
+        try
+        {
+            if (_disposed) return;
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var req = new HttpRequestMessage(HttpMethod.Get, YoutubeHttpHandler.MusicOrigin + "/generate_204");
+            req.Headers.TryAddWithoutValidation("User-Agent", YoutubeClientUtils.UaWeb);
+            using var resp = await _networkManager.ApiClient
+                .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token)
+                .ConfigureAwait(false);
+            Log.Debug($"[YouTube] music.youtube.com HTTP/2 pre-warmed (HTTP {(int)resp.StatusCode})");
+        }
+        catch (Exception ex)
+        {
+            Log.Debug($"[YouTube] music.youtube.com pre-warm skipped: {ex.Message}");
         }
     }
 
@@ -882,7 +909,8 @@ public partial class YoutubeProvider : IDisposable
             var stream = streams[i];
             var format = YoutubeIdHelper.MapContainerToFormat(stream.Container.Name);
             bool matchesFormat = requested.HasFormat && format == requested.Format;
-            if (format is AudioFormat.Unknown or AudioFormat.Hls || stream.Itag is 325 or 328 or 338
+            if (stream.HasEncryptedNToken
+                || format is AudioFormat.Unknown or AudioFormat.Hls || stream.Itag is 325 or 328 or 338
                 || (requireExactFormat && requested.HasFormat && !matchesFormat)
                 || (expectedContentLength > 0 && stream.Size.Bytes != expectedContentLength)
                 || (expectedItag > 0 && stream.Itag != expectedItag)
@@ -1699,11 +1727,27 @@ public partial class YoutubeProvider : IDisposable
         || fmt == AudioFormat.Unknown
         || descriptor.Format == fmt;
 
+    internal static bool HasAnyEncryptedNToken(IReadOnlyList<AudioOnlyStreamInfo> audioStreams)
+    {
+        for (int i = 0; i < audioStreams.Count; i++)
+        {
+            if (audioStreams[i].HasEncryptedNToken)
+                return true;
+        }
+        return false;
+    }
+
     private void TryCacheManifest(
         string trackId,
         StreamManifest manifest,
         IReadOnlyList<AudioOnlyStreamInfo> audioStreams)
     {
+        if (HasAnyEncryptedNToken(audioStreams))
+        {
+            Log.Warn($"[YouTube] Skipping cache persistence for manifest containing encrypted n-token: {trackId}");
+            return;
+        }
+
         if (IsDegradedMuxedOnlyManifest(audioStreams))
         {
             Log.Warn($"[YouTube] Skipping cache persistence for degraded 1-variant itag=18 manifest: {trackId}");
@@ -1875,17 +1919,56 @@ public partial class YoutubeProvider : IDisposable
 
     private void PerformForceRefreshReset(string rawVideoId, string trackId)
     {
-        Log.Warn($"[YouTube] [{rawVideoId}] Force refresh. Resetting caches...");
         try
         {
-            _poTokenProvider?.Invalidate();
-            _nTokenDecryptor.InvalidateCache();
-            _sigCipherDecryptor.InvalidateCache();
-            _nTokenDecryptor.PlayerManager.InvalidateContext();
-            Volatile.Read(ref _youtube)?.Videos.Streams.InvalidateCipherManifest();
             SessionCacheStore.Invalidate(trackId);
             _manifestRamCache.TryRemove(trackId, out _);
-            Log.Info($"[YouTube] [{rawVideoId}] Caches and PoToken purged for force refresh.");
+
+            bool shouldResetGlobal = false;
+            int recentCount = 0;
+            long now = Environment.TickCount64;
+            lock (_forceRefreshLock)
+            {
+                if (_recentForceRefreshTracks.Count > 0)
+                {
+                    List<string>? expired = null;
+                    foreach (var kv in _recentForceRefreshTracks)
+                    {
+                        if (now - kv.Value > GlobalResetWindowMs)
+                        {
+                            expired ??= [];
+                            expired.Add(kv.Key);
+                        }
+                    }
+                    if (expired is not null)
+                    {
+                        for (int i = 0; i < expired.Count; i++)
+                            _recentForceRefreshTracks.Remove(expired[i]);
+                    }
+                }
+
+                _recentForceRefreshTracks[trackId] = now;
+                recentCount = _recentForceRefreshTracks.Count;
+                if (recentCount >= GlobalResetDistinctTrackThreshold)
+                {
+                    _recentForceRefreshTracks.Clear();
+                    shouldResetGlobal = true;
+                }
+            }
+
+            if (shouldResetGlobal)
+            {
+                Log.Warn($"[YouTube] [{rawVideoId}] Force refresh across {recentCount} distinct tracks in {GlobalResetWindowMs / 1000}s — resetting global caches & PoToken");
+                _poTokenProvider?.Invalidate();
+                _nTokenDecryptor.InvalidateCache();
+                _sigCipherDecryptor.InvalidateCache();
+                _nTokenDecryptor.PlayerManager.InvalidateContext();
+                Volatile.Read(ref _youtube)?.Videos.Streams.InvalidateCipherManifest();
+            }
+            else
+            {
+                Log.Info($"[YouTube] [{rawVideoId}] Scoped force refresh: cleared track cache only ({recentCount}/{GlobalResetDistinctTrackThreshold} tracks in window).");
+            }
         }
         catch (Exception ex)
         {

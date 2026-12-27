@@ -29,7 +29,7 @@ public sealed class JsDecryptionService : IDisposable
     private IntPtr _handle = IntPtr.Zero;
     private volatile string? _currentPlayerVersion;
     private volatile bool _initialized;
-    private volatile bool _disposed;
+    private readonly OperationLifetime _lifetime = new();
 
     /// <summary>Serializes all native calls: QuickJS is not thread-safe.</summary>
     private readonly SemaphoreSlim _callLock = new(1, 1);
@@ -43,7 +43,7 @@ public sealed class JsDecryptionService : IDisposable
     /// <summary>
     /// Indicates whether the native QuickJS context is initialized and ready for instant calls (~0.1 ms).
     /// </summary>
-    public bool IsInitialized => _initialized && _handle != IntPtr.Zero && !_disposed;
+    public bool IsInitialized => _initialized && _handle != IntPtr.Zero && !_lifetime.IsClosed;
 
     /// <param name="playerManager">
     /// Player context manager — the source of the preprocessed script.
@@ -64,11 +64,19 @@ public sealed class JsDecryptionService : IDisposable
     /// </summary>
     public async ValueTask EnsureInitializedAsync(CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(!_lifetime.TryEnter(), this);
+        try { await EnsureInitializedCoreAsync(ct).ConfigureAwait(false); }
+        finally { _lifetime.Exit(); }
+    }
+
+    private async ValueTask EnsureInitializedCoreAsync(CancellationToken ct)
+    {
         if (_initialized && _handle != IntPtr.Zero) return;
 
         await _initLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(_lifetime.IsClosed, this);
             if (_initialized && _handle != IntPtr.Zero) return;
 
             var context = await _playerManager.GetOrLoadAsync(ct).ConfigureAwait(false);
@@ -104,14 +112,20 @@ public sealed class JsDecryptionService : IDisposable
         string argument,
         CancellationToken ct = default)
     {
-        if (_disposed) return null;
+        if (!_lifetime.TryEnter()) return null;
+        try { return await CallCoreAsync(functionName, argument, ct).ConfigureAwait(false); }
+        finally { _lifetime.Exit(); }
+    }
 
-        await EnsureInitializedAsync(ct).ConfigureAwait(false);
+    private async ValueTask<string?> CallCoreAsync(string functionName, string argument, CancellationToken ct)
+    {
+        await EnsureInitializedCoreAsync(ct).ConfigureAwait(false);
         await CheckAndReinitializeIfNeededAsync(ct).ConfigureAwait(false);
 
         await _callLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            if (_lifetime.IsClosed) return null;
             var result = QuickJsNative.CallFunction(_handle, functionName, argument);
 
             if (result == null)
@@ -139,6 +153,7 @@ public sealed class JsDecryptionService : IDisposable
         await _initLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(_lifetime.IsClosed, this);
             _initialized = false;
 
             // Retrieve the current player context (from disk cache or network)
@@ -224,7 +239,7 @@ public sealed class JsDecryptionService : IDisposable
             try
             {
                 var bytecode = await File.ReadAllBytesAsync(bytecodePath, ct).ConfigureAwait(false);
-                newHandle = await Task.Run(() => QuickJsNative.CreateContextFromBytecode(bytecode), ct).ConfigureAwait(false);
+                newHandle = await Task.Run(() => QuickJsNative.CreateMinimalContextFromBytecode(bytecode), ct).ConfigureAwait(false);
 
                 if (newHandle != IntPtr.Zero)
                 {
@@ -243,13 +258,37 @@ public sealed class JsDecryptionService : IDisposable
         {
             performedHeavyAstParse = true;
 
-            // GetOrPrepareScript will be called to lazily read preprocessed.js only now!
+            // Lazily hydrate preprocessed.js / basejs.txt if the metadata-only context missed bytecode.
             var script = await Task.Run(
-                () => context.GetOrPrepareScript(
-                    () => YoutubeAstSolver.PreprocessPlayer(context.BaseJs)),
+                () =>
+                {
+                    context.TryHydrateScriptsFromDisk();
+                    return context.GetOrPrepareScript(
+                        () => YoutubeAstSolver.PreprocessPlayer(context.BaseJs));
+                },
                 ct).ConfigureAwait(false);
 
-            var (handle, bytecode) = await Task.Run(() => QuickJsNative.CreateContextWithBytecode(script), ct).ConfigureAwait(false);
+            var (handle, bytecode) = await Task.Run(() =>
+            {
+                var minimal = QuickJsNative.CreateMinimalContextWithBytecode(script);
+                if (minimal.Handle != IntPtr.Zero)
+                    return minimal;
+
+                // Large preprocessed scripts (~1.6 MB) can exceed the 16 MB minimal runtime limit during compilation,
+                // while loading the compiled bytecode into the 16 MB minimal runtime succeeds cleanly.
+                var (compiledHandle, compiledBytecode) = QuickJsNative.CreateContextWithBytecode(script);
+                if (compiledHandle != IntPtr.Zero)
+                    QuickJsNative.DestroyContext(compiledHandle);
+
+                if (compiledBytecode is { Length: > 0 })
+                {
+                    var minimalHandle = QuickJsNative.CreateMinimalContextFromBytecode(compiledBytecode);
+                    if (minimalHandle != IntPtr.Zero)
+                        return (minimalHandle, compiledBytecode);
+                }
+
+                return (IntPtr.Zero, null);
+            }, ct).ConfigureAwait(false);
             newHandle = handle;
 
             if (bytecode is { Length: > 0 })
@@ -268,19 +307,30 @@ public sealed class JsDecryptionService : IDisposable
             throw new InvalidOperationException(
                 $"[JsDecryptionService] Failed to create QuickJS context for player {context.Version}");
 
-        await _callLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var oldHandle = _handle;
-            _handle = newHandle;
-            _currentPlayerVersion = context.Version;
+            await _callLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                ObjectDisposedException.ThrowIf(_lifetime.IsClosed, this);
+                var oldHandle = _handle;
+                _handle = newHandle;
+                newHandle = IntPtr.Zero;
+                _currentPlayerVersion = context.Version;
 
-            if (oldHandle != IntPtr.Zero)
-                QuickJsNative.DestroyContext(oldHandle);
+                if (oldHandle != IntPtr.Zero)
+                    QuickJsNative.DestroyContext(oldHandle);
+            }
+            finally
+            {
+                _callLock.Release();
+            }
         }
         finally
         {
-            _callLock.Release();
+            // Cancellation or shutdown may win before ownership is transferred.
+            if (newHandle != IntPtr.Zero)
+                QuickJsNative.DestroyContext(newHandle);
         }
     }
 
@@ -326,28 +376,18 @@ public sealed class JsDecryptionService : IDisposable
     //  Dispose
 
     /// <inheritdoc/>
-    public void Dispose()
+    public void Dispose() => _lifetime.Close(ReleaseResources);
+
+    private void ReleaseResources()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        _callLock.Wait(millisecondsTimeout: 2000);
-        try
+        if (_handle != IntPtr.Zero)
         {
-            if (_handle != IntPtr.Zero)
-            {
-                QuickJsNative.DestroyContext(_handle);
-                _handle = IntPtr.Zero;
-            }
+            QuickJsNative.DestroyContext(_handle);
+            _handle = IntPtr.Zero;
         }
-        finally
-        {
-            _callLock.Release();
-        }
-
+        _initialized = false;
         _callLock.Dispose();
         _initLock.Dispose();
-
-        Log.Info("[JsDecryptionService] Disposed — QuickJS runtime released");
+        Log.Info("[JsDecryptionService] Disposed - QuickJS runtime released");
     }
 }

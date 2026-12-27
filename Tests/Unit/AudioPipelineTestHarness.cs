@@ -177,10 +177,12 @@ internal sealed class BlockingAudioSource(int sampleRate = 48_000, int channels 
     public void SetPlaybackActive(bool active) { }
     public void Dispose() => Open();
 
+    public Exception? DisposeFailure { get; set; }
+
     public ValueTask DisposeAsync()
     {
         Open();
-        return ValueTask.CompletedTask;
+        return DisposeFailure is { } failure ? ValueTask.FromException(failure) : ValueTask.CompletedTask;
     }
 
     private void RaiseMaxConcurrentReads(int active)
@@ -217,5 +219,11 @@ internal sealed class ConstantDecoder(int sampleRate, int channels, int framesPe
 
     public int DecodeWithReset(ReadOnlySpan<byte> encodedData, Span<float> outputBuffer) => Decode(encodedData, outputBuffer);
     public void FlushState() { }
-    public void Dispose() { }
+    public bool Disposed { get; private set; }
+    public Exception? DisposeFailure { get; set; }
+    public void Dispose()
+    {
+        Disposed = true;
+        if (DisposeFailure is { } failure) throw failure;
+    }
 }

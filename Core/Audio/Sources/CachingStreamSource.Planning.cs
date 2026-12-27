@@ -281,7 +281,7 @@ internal sealed partial class CachingStreamSource
         }
 
         double throttleBps = GetThrottleTargetBytesPerSec();
-        if (throttleBps > 0)
+        if (!isCritical && throttleBps > 0)
         {
             double pacingWindow = Math.Max(1.0, _config.PreloadIntervalMs / 1000.0);
             int throttleCap = AlignUp((int)(throttleBps * pacingWindow), _requestAlignmentBytes);

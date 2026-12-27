@@ -7,6 +7,9 @@ public sealed class AuthState
 {
     public const string DefaultAuthUser = "0";
 
+    // The service publishes a new snapshot when changing fields; cached account lists are replaced, not edited.
+    internal AuthState Copy() => (AuthState)MemberwiseClone();
+
     private string _userName = "Guest";
 
     public bool IsAuthenticated { get; set; }

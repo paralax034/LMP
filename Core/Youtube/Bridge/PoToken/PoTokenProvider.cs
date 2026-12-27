@@ -32,14 +32,21 @@ public sealed class PoTokenProvider : IDisposable
         _botGuard = new BotGuardService(_httpProvider());
     }
 
+    internal const int MinValidContentTokenLength = 100;
+    internal const int MaxValidContentTokenLength = 200;
+
+    internal static bool IsValidContentToken(string? token) =>
+        token is not null && token.Length is >= MinValidContentTokenLength and <= MaxValidContentTokenLength;
+
     /// <summary>
     /// Warms up the BotGuard context and acquires an IntegrityToken (TTL 12 hours) in the background,
-    /// ensuring the first track in the session uses fast minting (~2 ms) instead of a cold pipeline (~900 ms).
+    /// ensuring the first track in the session uses fast minting (~2 ms) instead of a cold pipeline (~500 ms).
     /// </summary>
-    /// <param name="visitorData">Current session VisitorData for initial setup.</param>
+    /// <param name="visitorData">Unused legacy parameter (warmup always seeds with a fixed 11-char video ID).</param>
     /// <param name="ct">Cancellation token.</param>
     public async Task WarmupAsync(string? visitorData, CancellationToken ct = default)
     {
+        _ = visitorData;
         BotGuardService service;
         lock (_sync)
         {
@@ -50,14 +57,21 @@ public sealed class PoTokenProvider : IDisposable
         if (service.HasActiveContext)
             return;
 
-        string seedId = string.IsNullOrWhiteSpace(visitorData) ? "dQw4w9WgXcQ" : visitorData;
-        _ = await service.MintForVideoAsync(seedId, ct).ConfigureAwait(false);
+        // Always seed with an 11-char videoId so the minted probe token stays in the content-bound
+        // length range (100..200 chars). Seeding with long visitorData yields ~711ch and falsely invalidates the context.
+        const string warmupSeedVideoId = "dQw4w9WgXcQ";
+        var token = await service.MintForVideoAsync(warmupSeedVideoId, ct).ConfigureAwait(false);
+        if (token is not null && !IsValidContentToken(token))
+        {
+            Log.Warn($"[PoTokenProvider] Warmup token length invalid ({token.Length}ch, expected {MinValidContentTokenLength}..{MaxValidContentTokenLength}) — invalidating context");
+            Invalidate();
+        }
     }
 
     /// <summary>
     /// Content-bound PoToken for the <c>&amp;pot=</c> videoplayback URL parameter.
     /// Reuses the cached BotGuard context — minting step only (~2ms).
-    /// The full pipeline (~1s) is only executed when the IntegrityToken TTL expires.
+    /// The full pipeline (~500ms) is only executed when the IntegrityToken TTL expires.
     /// </summary>
     /// <param name="videoId">YouTube video ID — used as the content binding identifier.</param>
     /// <param name="ct">Cancellation token.</param>
@@ -73,10 +87,11 @@ public sealed class PoTokenProvider : IDisposable
         Log.Debug($"[PoTokenProvider] Content-bound PoToken for {Truncate(videoId)}");
         var token = await service.MintForVideoAsync(videoId, ct).ConfigureAwait(false);
 
-        if (token is not null && token.Length != 116 && token.Length != 188)
+        if (token is not null && !IsValidContentToken(token))
         {
-            Log.Warn($"[PoTokenProvider] Token must be 116 or 188 ({token.Length}ch) — " +
-                     "BotGuard environment likely failing checks, discarding");
+            Log.Warn($"[PoTokenProvider] Token length invalid ({token.Length}ch, expected {MinValidContentTokenLength}..{MaxValidContentTokenLength}) — " +
+                     "BotGuard environment likely failing checks, discarding and invalidating context");
+            Invalidate();
             return null;
         }
 

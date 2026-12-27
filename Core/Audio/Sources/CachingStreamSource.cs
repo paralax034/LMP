@@ -35,9 +35,6 @@ internal sealed partial class CachingStreamSource : IAudioSource
 {
     #region Constants
 
-    /// <summary>Short delay before final resource disposal (ms).</summary>
-    private const int DisposalDelayMs = 32;
-
     /// <summary>Critical timeout for suspend-mode backfetching (ms).</summary>
     private const int PlaybackGateCriticalTimeoutMs = 512;
 
@@ -46,6 +43,10 @@ internal sealed partial class CachingStreamSource : IAudioSource
 
     /// <summary>Delay between read retries on epoch change (ms).</summary>
     private const int ReadAtEpochRetryDelayMs = 30;
+
+    // Cancellation of a previous epoch is distinct from a normal retry result.
+    private const int EpochCancellationAttemptLimit = 15;
+    private const int EpochCancellationDelayMs = 250;
 
     /// <summary>
     /// Unified refresh budget after HTTP 403: maximum attempts allowed to acquire a URL without a single successful CDN response.
@@ -63,8 +64,8 @@ internal sealed partial class CachingStreamSource : IAudioSource
     /// <summary>Delay before disposing the CTS of the previous epoch (ms).</summary>
     private const int DeferredEpochDisposeDelayMs = 2000;
 
-    /// <summary>Timeout for awaiting preload task completion during DisposeAsync (ms).</summary>
-    private const int PreloadTaskDisposeWaitTimeoutMs = 1000;
+    /// <summary>Maximum asynchronous wait; still-active users keep the resources after this deadline.</summary>
+    private const int DisposeDrainWaitMs = 500;
 
     /// <summary>Buffer hysteresis to prevent jitter around target (ms).</summary>
     private const int TargetBufferHysteresisMs = 2500;
@@ -275,10 +276,10 @@ internal sealed partial class CachingStreamSource : IAudioSource
 
     //  Lifecycle
     private CancellationTokenSource? _lifetimeCts;
-    private Task? _preloadTask;
 
-    /// <summary>Counter of pending background disk write operations.</summary>
-    private int _pendingDiskWrites;
+    /// <summary>Drains accepted initialization, range I/O, preload, and disk writes before final teardown.</summary>
+    private readonly OperationLifetime _resourceUsers = new();
+    private readonly TaskCompletionSource _cleanupComplete = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Flag indicating whether the lease was successfully acquired.</summary>
     private volatile bool _leaseAcquired;
@@ -321,6 +322,23 @@ internal sealed partial class CachingStreamSource : IAudioSource
     private bool _circuitBreakerIsOpen;
     private long _circuitBreakerOpenedAtTick;
     private int _circuitBreakerBackoffMs;
+
+    //  Session-level EWMA priors (cross-track startup hysteresis)
+    private static readonly Lock _sessionPriorLock = new();
+    private static double _sessionPriorLatencyMs;
+    private static double _sessionPriorBandwidthBps;
+    private static long _sessionPriorUpdatedTick;
+    private const long SessionPriorTtlMs = 5 * 60 * 1000;
+
+    internal static void ResetSessionNetworkPriors()
+    {
+        lock (_sessionPriorLock)
+        {
+            _sessionPriorLatencyMs = 0;
+            _sessionPriorBandwidthBps = 0;
+            _sessionPriorUpdatedTick = 0;
+        }
+    }
 
     //  Latency Tracking & Adaptive Transport 
     private readonly Lock _latencyLock = new();
@@ -565,6 +583,19 @@ internal sealed partial class CachingStreamSource : IAudioSource
 
         _requestAlignmentBytes = Math.Max(4096, config.RequestAlignmentBytes);
         _downloadSlots = new SemaphoreSlim(config.MaxConcurrentDownloads);
+
+        if (httpClient is null)
+        {
+            lock (_sessionPriorLock)
+            {
+                if (_sessionPriorBandwidthBps > 0
+                    && Environment.TickCount64 - _sessionPriorUpdatedTick < SessionPriorTtlMs)
+                {
+                    _estimatedBandwidthBytesPerSec = _sessionPriorBandwidthBps * 0.85;
+                    _latency0 = _sessionPriorLatencyMs;
+                }
+            }
+        }
     }
 
     #endregion
@@ -844,39 +875,29 @@ internal sealed partial class CachingStreamSource : IAudioSource
     /// <para><b>Self-Healing:</b> When the parser detects corruption, targeted range
     /// recovery is triggered without interrupting playback.</para>
     /// </remarks>
-    public ValueTask<AudioFrame?> ReadFrameAsync(CancellationToken ct = default)
+    public async ValueTask<AudioFrame?> ReadFrameAsync(CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
+        using var owner = _resourceUsers.Enter();
+        ObjectDisposedException.ThrowIf(!owner.IsHeld || _disposed, this);
         var parser = _parser;
         if (!_initialized || parser == null)
             throw new InvalidOperationException("Source not initialized");
-
-        if (ct.IsCancellationRequested || _seekInProgress)
-            return new ValueTask<AudioFrame?>((AudioFrame?)null);
+        if (ct.IsCancellationRequested || _seekInProgress) return null;
 
         try
         {
-            var vt = parser.ReadNextFrameAsync(ct);
-            if (vt.IsCompletedSuccessfully)
-            {
-                var frame = vt.Result;
-                if (frame != null)
-                    OnFrameRead(frame.Value);
-                return new ValueTask<AudioFrame?>(frame);
-            }
-
-            return ReadFrameSlowAsync(vt, ct);
+            var frame = await parser.ReadNextFrameAsync(ct).ConfigureAwait(false);
+            if (frame != null) OnFrameRead(frame.Value);
+            return frame;
         }
-        // null is allowed only on caller token cancellation; otherwise AudioPipeline treats it as EOF.
-        // Read epoch cancellation is propagated and handled in AudioPipeline as a transient retry.
+        // Only caller cancellation is EOF-like. An epoch cancellation is handled by AudioPipeline.
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            return new ValueTask<AudioFrame?>((AudioFrame?)null);
+            return null;
         }
         catch (ParserCorruptionException ex)
         {
-            return HealAndReadFrameSlowAsync(ex.AbsoluteBytePosition, ct);
+            return await HealAndReadFrameSlowAsync(ex.AbsoluteBytePosition, ct).ConfigureAwait(false);
         }
     }
 
@@ -889,30 +910,6 @@ internal sealed partial class CachingStreamSource : IAudioSource
         Volatile.Write(ref _positionMs, frame.TimestampMs);
         if (_readStream != null)
             Volatile.Write(ref _currentReadOffset, _readStream.Position);
-    }
-
-    /// <summary>
-    /// Asynchronous frame reading path when waiting for data prefetching from disk or network.
-    /// </summary>
-    private async ValueTask<AudioFrame?> ReadFrameSlowAsync(
-        ValueTask<AudioFrame?> pendingRead,
-        CancellationToken ct)
-    {
-        try
-        {
-            var frame = await pendingRead.ConfigureAwait(false);
-            if (frame != null)
-                OnFrameRead(frame.Value);
-            return frame;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            return null;
-        }
-        catch (ParserCorruptionException ex)
-        {
-            return await HealAndReadFrameSlowAsync(ex.AbsoluteBytePosition, ct).ConfigureAwait(false);
-        }
     }
 
     /// <summary>

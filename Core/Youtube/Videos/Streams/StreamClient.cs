@@ -35,7 +35,6 @@ namespace LMP.Core.Youtube.Videos.Streams;
 public sealed class StreamClient
 {
     private readonly VideoController _controller;
-    private readonly HttpClient _http;
     private readonly NTokenDecryptor _nTokenDecryptor;
     private readonly SigCipherDecryptor _sigCipherDecryptor;
     private readonly PlayerContextManager _playerContextManager;
@@ -52,7 +51,6 @@ public sealed class StreamClient
         Func<bool>? isAuthenticatedCheck = null,
         PoTokenProvider? poTokenProvider = null)
     {
-        _http = http;
         _nTokenDecryptor = nTokenDecryptor;
         _sigCipherDecryptor = sigCipherDecryptor;
         _isAuthenticatedCheck = isAuthenticatedCheck;
@@ -92,13 +90,13 @@ public sealed class StreamClient
             }
         }
 
-        bool skipPoToken = string.Equals(clientName, YoutubeClientNames.AndroidVr, StringComparison.Ordinal);
+        bool skipPoToken = clientName is YoutubeClientNames.TvSamsung
+            or YoutubeClientNames.VisionOs
+            or YoutubeClientNames.AndroidVr;
 
         // Trigger speculative CDN host pre-warming ONLY if a cold BotGuard initialization (~800 ms)
-// or cold QuickJS compilation (~5-1000 ms) is ahead. When both contexts are already warm (fast-mint = 2 ms),
+        // or cold QuickJS compilation (~5-1000 ms) is ahead. When both contexts are already warm (fast-mint = 2 ms),
         // Range 0-65535 starts in ~10 ms, and a parallel /generate_204 merely creates a duplicate cold socket.
-        // Local memoization of the decrypted n-token within a single PlayerResponse
-// (all audio streams in the same response share the same input n parameter).
         bool expectsColdCryptoDelay = !_sigCipherDecryptor.IsInitialized
             || (!_nTokenDecryptor.IsInitialized)
             || (_poTokenProvider != null && !skipPoToken && !_poTokenProvider.HasActiveContext);
@@ -110,7 +108,11 @@ public sealed class StreamClient
             CdnConnectionPreWarmer.PreWarmHost(SharedHttpClient.Instance, earlyCdnUrl, cancellationToken);
         }
 
-        bool? isNTokenDecryptionRequired = null;
+        // Declarative n-token decryption rule by client — avoids blind HEAD probe with wrong User-Agent.
+        bool requiresNTokenDecryption = clientName is YoutubeClientNames.Web
+            or YoutubeClientNames.WebRemix
+            or YoutubeClientNames.TvSamsung
+            or YoutubeClientNames.Tv;
 
         string? pot = null;
 
@@ -130,14 +132,15 @@ public sealed class StreamClient
             catch (OperationCanceledException) { throw; }
             catch (Exception ex)
             {
-                Log.Warn($"[StreamClient] PoToken fetch failed: {ex.Message} — proceeding without");
+                Log.Warn($"[StreamClient] PoToken fetch failed: {ex.GetType().Name} — proceeding without");
             }
         }
 
-        // Muxed stream (video/*) is accepted ONLY if there are no audio-only streams at all
-        // For YouTube WEB and WEB_REMIX, the n-token is ALWAYS encrypted.
+        // Local memoization of the decrypted (and failed) n-token within a single PlayerResponse
+        // (all audio streams in the same response share the same input n parameter).
         string? lastRawNToken = null;
         string? lastDecryptedNToken = null;
+        string? lastFailedRawNToken = null;
 
         for (int i = 0; i < rawList.Count; i++)
         {
@@ -168,9 +171,6 @@ public sealed class StreamClient
             var url = streamData.Url;
             if (string.IsNullOrWhiteSpace(url)) continue;
 
-            Log.Debug($"[StreamClient] itag={itag} raw URL (first 200): " +
-                      $"{url[..Math.Min(url.Length, 200)]}");
-
             if (!string.IsNullOrWhiteSpace(streamData.Signature))
             {
                 Log.Debug($"[StreamClient] itag={itag} needs signature decryption");
@@ -179,6 +179,13 @@ public sealed class StreamClient
                     var decryptedSig = await _sigCipherDecryptor.DecipherAsync(
                         streamData.Signature, cancellationToken).ConfigureAwait(false);
 
+                    if (string.IsNullOrWhiteSpace(decryptedSig)
+                        || string.Equals(decryptedSig, streamData.Signature, StringComparison.Ordinal))
+                    {
+                        Log.Error($"[StreamClient] itag={itag} sig decryption returned unchanged/empty signature — skipping stream");
+                        continue;
+                    }
+
                     var sigParam = streamData.SignatureParameter ?? "sig";
                     url = UrlEx.SetQueryParameter(url, sigParam, decryptedSig);
                     Log.Debug($"[StreamClient] itag={itag} sig decrypted");
@@ -186,74 +193,50 @@ public sealed class StreamClient
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
-                    Log.Error($"[StreamClient] itag={itag} sig decryption failed: {ex.Message}");
+                    Log.Error($"[StreamClient] itag={itag} sig decryption failed: {ex.GetType().Name}");
                     continue;
                 }
             }
 
             var nToken = UrlEx.TryGetQueryParameterValue(url, "n");
-            bool hasEncryptedNToken = false;
+            const bool hasEncryptedNToken = false;
 
-            if (!string.IsNullOrEmpty(nToken))
+            if (!string.IsNullOrEmpty(nToken) && requiresNTokenDecryption)
             {
-                // decryption in QuickJS takes only 5 ms and is performed speculatively.
-                // LMP plays stereo/mono. Exclude 5.1 Surround (audioChannels > 2),
-                // which crash container parsers and decoders.
-                if (isNTokenDecryptionRequired == null)
+                if (lastFailedRawNToken is not null && string.Equals(nToken, lastFailedRawNToken, StringComparison.Ordinal))
                 {
-                    bool isKnownEncryptedClient = string.Equals(clientName, YoutubeClientNames.WebRemix, StringComparison.Ordinal)
-                                               || string.Equals(clientName, YoutubeClientNames.Web, StringComparison.Ordinal);
+                    continue;
+                }
 
-                    if (isKnownEncryptedClient)
+                try
+                {
+                    string decryptedN;
+                    if (lastDecryptedNToken != null && string.Equals(nToken, lastRawNToken, StringComparison.Ordinal))
                     {
-                        isNTokenDecryptionRequired = true;
-                        Log.Debug($"[StreamClient] itag={itag}: Proactively decrypting n-token for web client '{clientName}' (bypassing 2s HEAD probe)");
+                        decryptedN = lastDecryptedNToken;
                     }
                     else
                     {
-                        try
+                        decryptedN = await _nTokenDecryptor.DecryptAsync(
+                            nToken, contextId: videoId.Value, ct: cancellationToken).ConfigureAwait(false);
+                        if (string.IsNullOrEmpty(decryptedN) || string.Equals(decryptedN, nToken, StringComparison.Ordinal))
                         {
-                            using var headResponse = await _http.HeadAsync(url, cancellationToken).ConfigureAwait(false);
-                            isNTokenDecryptionRequired = !headResponse.IsSuccessStatusCode;
-                            Log.Debug($"[StreamClient] itag={itag} HEAD: {headResponse.StatusCode}, needsNToken={isNTokenDecryptionRequired}");
+                            lastFailedRawNToken = nToken;
+                            Log.Error($"[StreamClient] itag={itag} n-token decryption returned unchanged/empty token — skipping stream");
+                            continue;
                         }
-                        catch (OperationCanceledException) { throw; }
-                        catch (Exception ex)
-                        {
-                            isNTokenDecryptionRequired = true;
-                            Log.Debug($"[StreamClient] HEAD probe failed ({ex.Message}), fallback to proactive decryption");
-                        }
+                        lastRawNToken = nToken;
+                        lastDecryptedNToken = decryptedN;
                     }
+
+                    url = UrlEx.SetQueryParameter(url, "n", decryptedN);
                 }
-
-                if (isNTokenDecryptionRequired == true)
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
                 {
-                    try
-                    {
-                        string decryptedN;
-                        if (lastDecryptedNToken != null && string.Equals(nToken, lastRawNToken, StringComparison.Ordinal))
-                        {
-                            decryptedN = lastDecryptedNToken;
-                        }
-                        else
-                        {
-                            decryptedN = await _nTokenDecryptor.DecryptAsync(
-                                nToken, contextId: videoId.Value, ct: cancellationToken).ConfigureAwait(false);
-                            lastRawNToken = nToken;
-                            lastDecryptedNToken = decryptedN;
-                        }
-
-                        hasEncryptedNToken = string.Equals(decryptedN, nToken, StringComparison.Ordinal);
-                        url = UrlEx.SetQueryParameter(url, "n", decryptedN);
-                        Log.Debug($"[StreamClient] itag={itag} n-token: '{nToken}' → '{decryptedN}'");
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex)
-                    {
-                        hasEncryptedNToken = true;
-                        Log.Warn($"[StreamClient] itag={itag} n-token failed: {ex.Message}");
-                        Log.Warn($"[StreamClient] ⚠ URL will have ENCRYPTED n-token → expect 403!");
-                    }
+                    lastFailedRawNToken = nToken;
+                    Log.Error($"[StreamClient] itag={itag} n-token decryption failed: {ex.GetType().Name} — skipping stream");
+                    continue;
                 }
             }
 
@@ -358,35 +341,63 @@ public sealed class StreamClient
         IReadOnlyList<string>? excludedClients = null)
     {
         bool isAuth = _isAuthenticatedCheck?.Invoke() ?? false;
-
         bool preferWebRemix = !forceRefresh
-               && YoutubeClientUtils.IsVpnActive
-               && (_poTokenProvider?.HasActiveContext == true || isAuth);
+            && (isAuth || (YoutubeClientUtils.IsVpnActive && _poTokenProvider?.HasActiveContext == true));
 
-        var (playerResponse, clientName) = await _controller.GetPlayerResponseWithFallbackAsync(
-            videoId,
-            cancellationToken,
-            isAuthenticated: isAuth,
-            preferWebRemix: preferWebRemix,
-            forceMobilePriority: forceRefresh,
-            excludedClients: excludedClients).ConfigureAwait(false);
+        List<string>? activeExcluded = excludedClients is not null ? [.. excludedClients] : null;
+        List<string>? decryptionFailedClients = null;
 
-        if (!playerResponse.IsPlayable)
+        while (true)
         {
-            throw new VideoUnplayableException(
-                $"Video {videoId} is not playable: {playerResponse.PlayabilityError}");
+            PlayerResponse playerResponse;
+            string clientName;
+            try
+            {
+                (playerResponse, clientName) = await _controller.GetPlayerResponseWithFallbackAsync(
+                    videoId,
+                    cancellationToken,
+                    isAuthenticated: isAuth,
+                    preferWebRemix: preferWebRemix,
+                    forceMobilePriority: forceRefresh,
+                    excludedClients: activeExcluded).ConfigureAwait(false);
+            }
+            catch (StreamUnavailableException ex)
+                when (ex.Reason == StreamUnavailableReason.Forbidden403
+                      && excludedClients is null
+                      && decryptionFailedClients is { Count: > 0 })
+            {
+                throw new VideoUnplayableException(
+                    $"No decrypted audio streams available for {videoId} (failed clients: {string.Join(", ", decryptionFailedClients)})",
+                    videoId.Value);
+            }
+
+            if (!playerResponse.IsPlayable)
+            {
+                throw new VideoUnplayableException(
+                    $"Video {videoId} is not playable: {playerResponse.PlayabilityError}");
+            }
+
+            var streams = new List<IStreamInfo>(playerResponse.Streams.Count);
+            await foreach (var stream in GetAudioStreamInfosAsync(videoId, playerResponse.Streams, clientName, cancellationToken).ConfigureAwait(false))
+            {
+                streams.Add(stream);
+            }
+
+            if (streams.Count > 0)
+            {
+                return new StreamManifest(streams, playerResponse.PerceptualLoudnessDb);
+            }
+
+            decryptionFailedClients ??= [];
+            decryptionFailedClients.Add(clientName);
+            activeExcluded ??= [];
+            if (!activeExcluded.Contains(clientName, StringComparer.OrdinalIgnoreCase))
+            {
+                activeExcluded.Add(clientName);
+            }
+
+            Log.Warn($"[StreamClient] [{videoId}] Client '{clientName}' yielded 0 usable decrypted audio streams — falling back to next client");
         }
-
-        var streams = new List<IStreamInfo>(playerResponse.Streams.Count);
-        await foreach (var stream in GetAudioStreamInfosAsync(videoId, playerResponse.Streams, clientName, cancellationToken).ConfigureAwait(false))
-        {
-            streams.Add(stream);
-        }
-
-        if (streams.Count == 0)
-            throw new VideoUnplayableException($"No audio streams available for {videoId}");
-
-        return new StreamManifest(streams, playerResponse.PerceptualLoudnessDb);
     }
 
     /// <summary>

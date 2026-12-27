@@ -10,6 +10,8 @@ internal sealed partial class CachingStreamSource
     /// <inheritdoc/>
     public async ValueTask<bool> InitializeAsync(CancellationToken ct = default)
     {
+        using var owner = _resourceUsers.Enter();
+        if (!owner.IsHeld || _disposed) return false;
         if (_initialized) return true;
 
         try
@@ -19,8 +21,19 @@ internal sealed partial class CachingStreamSource
                      $"contentLength={_contentLength}, " +
                      $"hasInitialUrl={!string.IsNullOrWhiteSpace(_currentUrl)}");
 
-            _cacheManager.AcquireLease(_cacheKey);
-            _leaseAcquired = true;
+            CancellationToken lifetimeToken;
+            lock (_epochLock)
+            {
+                if (_disposed) return false;
+                if (!_leaseAcquired)
+                {
+                    _cacheManager.AcquireLease(_cacheKey);
+                    _leaseAcquired = true;
+                }
+                _lifetimeCts ??= new CancellationTokenSource();
+                lifetimeToken = _lifetimeCts.Token;
+                InitializeFirstEpoch();
+            }
 
             _cacheEntry = _cacheManager.CreateOrUpdate(
                 _cacheKey, _trackId, _currentUrl, _contentLength, _format,
@@ -37,10 +50,7 @@ internal sealed partial class CachingStreamSource
                 Log.Info($"[CachingSource] Resuming: {_cacheEntry.DownloadedBytes}/{_cacheEntry.TotalSize} bytes");
             }
 
-            _lifetimeCts = new CancellationTokenSource();
-            InitializeFirstEpoch();
-
-            using var initCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetimeCts.Token);
+            using var initCts = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetimeToken);
             var initToken = initCts.Token;
 
             int initialBytes = Math.Min(
@@ -60,7 +70,14 @@ internal sealed partial class CachingStreamSource
                             "Failed to acquire continuation URL for source initialization");
                 }
 
-                await EnsureRangeAsync(0, initialBytes, initToken, isCritical: true)
+                // Cold network startup: fetch StartupPrefetchBytes in the single critical Range GET
+                // so BufferedAheadMs clears the warmup threshold in 1 RTT without forcing a deferred resume.
+                int startupTarget = Math.Max(initialBytes, _config.StartupPrefetchBytes);
+                int coldFetchBytes = (int)Math.Min(
+                    Math.Min(startupTarget, _config.MaxRequestSizeBytes),
+                    _contentLength);
+
+                await EnsureRangeAsync(0, coldFetchBytes, initToken, isCritical: true)
                     .ConfigureAwait(false);
             }
             else
@@ -68,24 +85,32 @@ internal sealed partial class CachingStreamSource
                 Log.Debug($"[CachingSource] Local bootstrap prefix is sufficient: {initialBytes} bytes");
             }
 
-            _readStream = new AsyncCachingReadStream(this);
-            _parser = CreateParser(_readStream);
+            lock (_epochLock)
+            {
+                if (_disposed) return false;
+                _readStream = new AsyncCachingReadStream(this);
+                _parser = CreateParser(_readStream);
+            }
 
             if (!await _parser.ParseHeadersAsync(initToken).ConfigureAwait(false))
                 throw new InvalidOperationException("Failed to parse container headers");
 
-            Codec = _parser.Codec;
-            _cacheEntry.Codec = Codec;
-            _cacheEntry.DurationMs = _parser.DurationMs;
-            _cacheEntry.Bitrate = _bitrate;
-            _initialized = true;
+            lock (_epochLock)
+            {
+                if (_disposed) return false;
+                Codec = _parser.Codec;
+                _cacheEntry.Codec = Codec;
+                _cacheEntry.DurationMs = _parser.DurationMs;
+                _cacheEntry.Bitrate = _bitrate;
+                _initialized = true;
+            }
 
             Log.Info($"[CachingSource] Parser ready: track={_trackId}, codec={Codec}, " +
                      $"sampleRate={SampleRate}, channels={Channels}, duration={DurationMs}ms");
 
             // PreloadLoopAsync starts immediately without initial delay and drives startup prefetching.
-            _preloadTask = Task.Run(
-                () => PreloadLoopAsync(_lifetimeCts.Token), _lifetimeCts.Token);
+            _ = Task.Run(
+                () => PreloadLoopAsync(lifetimeToken), lifetimeToken);
 
             Log.Info($"[CachingSource] Initialized: duration={DurationMs}ms, " +
                      $"cached={_cacheEntry.DownloadProgress:F0}%");

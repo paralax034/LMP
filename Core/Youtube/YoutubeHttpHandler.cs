@@ -13,7 +13,7 @@ namespace LMP.Core.Youtube;
 internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? authService, bool disposeClient = false)
     : ClientDelegatingHandler(http, disposeClient)
 {
-    public const string FallbackMusicClientVersion = "1.20260126.03.00";
+    public const string FallbackMusicClientVersion = "1.20261214.01.00";
     public const string FallbackWebClientVersion = "2.20260126.01.00";
 
     private static volatile string _musicClientVersion = FallbackMusicClientVersion;
@@ -31,6 +31,12 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
 
     /// <summary>YouTube Web client ID.</summary>
     public const string WebClientName = "1";
+
+    /// <summary>YouTube TVHTML5 client ID.</summary>
+    public const string TvClientName = "7";
+
+    /// <summary>YouTube TVHTML5 client version.</summary>
+    public const string TvClientVersion = "5.20260707";
 
     /// <summary>API format version for the X-Goog-Api-Format-Version header.</summary>
     public const string ApiFormatVersion = "1";
@@ -345,16 +351,22 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
        HttpRequestMessage request,
        CancellationToken cancellationToken)
     {
+        long? cookieGeneration = authService?.SessionGeneration;
         Exception? lastException = null;
         bool isPlayerReq = request.Options.TryGetValue(IsPlayerContext, out var p) && p;
         int maxAttempts = isPlayerReq ? PlayerMaxAttempts : DefaultMaxAttempts;
         TimeSpan attemptTimeout = isPlayerReq ? PlayerAttemptTimeout : DefaultAttemptTimeout;
 
+        cancellationToken.ThrowIfCancellationRequested();
+        byte[]? body = request.Content is { } content
+            ? await content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false)
+            : null;
+
         for (var i = 0; i < maxAttempts; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var requestClone = await CloneRequestAsync(request).ConfigureAwait(false);
+            using var requestClone = CloneRequest(request, body);
             var processedRequest = HandleRequest(requestClone);
 
             using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -362,35 +374,43 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
 
             try
             {
-                var response = await base.SendAsync(processedRequest, attemptCts.Token).ConfigureAwait(false);
+                var response = await SendPreparedAsync(processedRequest, attemptCts.Token).ConfigureAwait(false);
 
-                bool cookiesUpdated = false;
-                if (authService != null && response.Headers.TryGetValues("Set-Cookie", out var newCookies))
-                    cookiesUpdated = authService.UpdateCookies(newCookies);
-
-                if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+                int delay;
+                try
                 {
-                    Log.Warn($"[YouTube] 401 Unauthorized (Attempt {i + 1}).");
+                    bool cookiesUpdated = false;
+                    if (authService != null && response.Headers.TryGetValues("Set-Cookie", out var newCookies))
+                        authService.UpdateCookies(newCookies, cookieGeneration, out cookiesUpdated);
 
-                    if (cookiesUpdated)
+                    if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
                     {
-                        if (!await cancellationToken.DelayNoThrowAsync(UnauthorizedCookieRetryDelayMs, continueOnCapturedContext: false).ConfigureAwait(false))
-                            cancellationToken.ThrowIfCancellationRequested();
-                        continue;
+                        Log.Warn($"[YouTube] 401 Unauthorized (Attempt {i + 1}).");
+                        if (!cookiesUpdated) return response;
+                        delay = UnauthorizedCookieRetryDelayMs;
                     }
-
-                    return response;
+                    else if ((int)response.StatusCode == 429)
+                    {
+                        Log.Warn("[YouTube] 429 Too Many Requests. Waiting...");
+                        delay = RateLimitBaseDelayMs + i * RateLimitStepDelayMs;
+                    }
+                    else
+                    {
+                        return response;
+                    }
                 }
-
-                if ((int)response.StatusCode == 429)
+                catch
                 {
-                    Log.Warn("[YouTube] 429 Too Many Requests. Waiting...");
-                    if (!await cancellationToken.DelayNoThrowAsync(RateLimitBaseDelayMs + (i * RateLimitStepDelayMs), continueOnCapturedContext: false).ConfigureAwait(false))
-                        cancellationToken.ThrowIfCancellationRequested();
-                    continue;
+                    response.Dispose();
+                    throw;
                 }
 
-                return response;
+                // A failed attempt owns its response until it is discarded, even if backoff is cancelled.
+                response.Dispose();
+                cancellationToken.ThrowIfCancellationRequested();
+                if (i + 1 < maxAttempts
+                    && !await cancellationToken.DelayNoThrowAsync(delay, continueOnCapturedContext: false).ConfigureAwait(false))
+                    cancellationToken.ThrowIfCancellationRequested();
             }
             catch (Exception ex)
             {
@@ -433,11 +453,12 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
     /// <summary>
     /// Clones an HTTP request for safe resending on network failures.
     /// </summary>
-    private static async Task<HttpRequestMessage> CloneRequestAsync(HttpRequestMessage request)
+    private static HttpRequestMessage CloneRequest(HttpRequestMessage request, byte[]? body)
     {
         var clone = new HttpRequestMessage(request.Method, request.RequestUri)
         {
-            Version = request.Version
+            Version = request.Version,
+            VersionPolicy = request.VersionPolicy
         };
 
         foreach (var header in request.Headers)
@@ -446,13 +467,11 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
         foreach (var option in request.Options)
             clone.Options.Set(new HttpRequestOptionsKey<object>(option.Key)!, option.Value);
 
-        if (request.Content != null)
+        if (body is not null && request.Content is not null)
         {
-            var bytes = await request.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
-            clone.Content = new ByteArrayContent(bytes);
-
-            if (request.Content.Headers.ContentType != null)
-                clone.Content.Headers.ContentType = request.Content.Headers.ContentType;
+            clone.Content = new ByteArrayContent(body);
+            foreach (var header in request.Content.Headers)
+                clone.Content.Headers.TryAddWithoutValidation(header.Key, header.Value);
         }
 
         return clone;

@@ -76,6 +76,7 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
 
     /// <summary>Timeout when waiting for the playback thread to terminate on stop (ms).</summary>
     private const int PlaybackThreadJoinTimeoutMs = 1000;
+    private const int PlaybackThreadInitTimeoutMs = 2000;
 
     /// <summary>Duration of smooth micro-fade during Play/Pause (960 frames = 20 ms at 48 kHz).</summary>
     private const int FadeFrames = 960;
@@ -333,9 +334,10 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
     private nint _highResWaitableTimer;
     private uint _bufferFrameCount;
 
+    // Only the lifecycle owner may start, replace or forget a render thread.
+    private readonly Lock _threadLifecycleLock = new();
+    private readonly CancellationTokenSource _disposeCts = new();
     private Thread? _playbackThread;
-    private readonly ManualResetEventSlim _initReadyEvent = new(false);
-    private Exception? _initException;
 
     private volatile bool _playbackRunning;
     private volatile bool _sessionInitialized;
@@ -388,7 +390,8 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
 
     private volatile bool _gateOpen;
     private volatile bool _deviceLost;
-    private volatile bool _disposed;
+    private int _disposeState;
+    private bool IsDisposed => Volatile.Read(ref _disposeState) != 0;
 
     /// <summary>
     /// Protects gate state transitions AND synchronizes calling <c>_callback</c> with <see cref="Flush"/>,
@@ -483,8 +486,19 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
     /// <inheritdoc/>
     public void Initialize(int sampleRate, int channels, AudioDataCallback dataCallback)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (_threadLifecycleLock)
+            InitializeUnderLock(sampleRate, channels, dataCallback);
+    }
+
+    private void InitializeUnderLock(int sampleRate, int channels, AudioDataCallback dataCallback)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentNullException.ThrowIfNull(dataCallback);
+
+        // A stopped flag is not an ownership transfer: a previous MTA must actually exit
+        // before any shared callback, format, pointer or event belongs to a new generation.
+        try { StopPlaybackThread(); }
+        catch (TimeoutException ex) { throw DeviceInitializationFailure(ex); }
 
         _callback = dataCallback;
         _channels = channels > 0 ? channels : AudioConstants.DefaultChannels;
@@ -518,28 +532,26 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
             {
                 int delay = DeviceRecoveryDelayMs * attempt;
                 Log.Info($"[WinAudioBackend] WASAPI recovery attempt {attempt + 1}/{maxAttempts + 1}, waiting {delay}ms");
-                Thread.Sleep(delay);
+                if (_disposeCts.Token.WaitHandle.WaitOne(delay))
+                    throw new ObjectDisposedException(nameof(WinAudioBackend));
             }
 
-            StopPlaybackThread();
-
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
             try
             {
-                StartPlaybackThreadAndWaitInit();
+                StartPlaybackThreadAndWaitInit(WasapiPlaybackLoop, PlaybackThreadInitTimeoutMs);
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
                 break;
             }
             catch (Exception ex)
             {
                 Log.Warn($"[WinAudioBackend] WASAPI init attempt {attempt + 1} failed: {ex.Message}");
-                StopPlaybackThread();
+                try { StopPlaybackThread(); }
+                catch (TimeoutException stopError) { throw DeviceInitializationFailure(stopError); }
 
+                ObjectDisposedException.ThrowIf(IsDisposed, this);
                 if (attempt >= maxAttempts)
-                {
-                    _deviceLost = true;
-                    StartDeviceWatcher();
-                    Log.Error($"[WinAudioBackend] Failed to initialize WASAPI after {attempt + 1} attempts: {ex.Message}");
-                    throw new AudioDeviceException("Error_NoAudioDevice", ex);
-                }
+                    throw DeviceInitializationFailure(ex);
             }
         }
 
@@ -548,18 +560,32 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
         Log.Info($"[WinAudioBackend] Initialized WASAPI Shared Paced Zero-Copy: engine={_sampleRate}Hz (source={_sourceSampleRate}Hz), {_channels}ch, buffer={_bufferFrameCount} frames (~{_bufferFrameCount * 1000 / Math.Max(1, _sampleRate)}ms)");
     }
 
+    private AudioDeviceException DeviceInitializationFailure(Exception error)
+    {
+        _deviceLost = true;
+        StartDeviceWatcher();
+        Log.Error($"[WinAudioBackend] Failed to initialize WASAPI: {error.Message}");
+        return new AudioDeviceException("Error_NoAudioDevice", error);
+    }
+
     /// <inheritdoc/>
     public void Reinitialize(int sampleRate, int channels, AudioDataCallback dataCallback)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (_threadLifecycleLock)
+            ReinitializeUnderLock(sampleRate, channels, dataCallback);
+    }
+
+    private void ReinitializeUnderLock(int sampleRate, int channels, AudioDataCallback dataCallback)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentNullException.ThrowIfNull(dataCallback);
 
         int normalizedSourceRate = sampleRate > 0 ? sampleRate : AudioConstants.DefaultSampleRate;
         int normalizedCh = channels > 0 ? channels : AudioConstants.DefaultChannels;
 
-        if (!_sessionInitialized || _deviceLost || !_playbackRunning)
+        if (!_sessionInitialized || _deviceLost || !_playbackRunning || normalizedCh != _channels)
         {
-            Initialize(normalizedSourceRate, normalizedCh, dataCallback);
+            InitializeUnderLock(normalizedSourceRate, normalizedCh, dataCallback);
             return;
         }
 
@@ -590,13 +616,7 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
 
         Volatile.Write(ref _consecutiveUnderrunCount, 0);
 
-        if (normalizedCh == _channels)
-        {
-            Log.Info($"[WinAudioBackend] WASAPI Reinit fast path: source={normalizedSourceRate}Hz -> engine={_sampleRate}Hz, {normalizedCh}ch");
-            return;
-        }
-
-        Initialize(normalizedSourceRate, normalizedCh, dataCallback);
+        Log.Info($"[WinAudioBackend] WASAPI Reinit fast path: source={normalizedSourceRate}Hz -> engine={_sampleRate}Hz, {normalizedCh}ch");
     }
 
     /// <inheritdoc/>
@@ -609,7 +629,7 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
     public void SetDeviceAvailableCallback(Action? callback)
     {
         _onDeviceAvailable = callback;
-        if (callback != null && _deviceLost && !_disposed)
+        if (callback != null && _deviceLost && !IsDisposed)
             StartDeviceWatcher();
         else if (callback == null)
             StopDeviceWatcher();
@@ -637,13 +657,17 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
         };
     }
 
-    private void StartPlaybackThreadAndWaitInit()
+    private void StartPlaybackThreadAndWaitInit(Action<TaskCompletionSource<Exception?>> body, int timeoutMs)
     {
-        _initException = null;
-        _initReadyEvent.Reset();
-        _playbackRunning = true;
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        if (_playbackThread is { IsAlive: true })
+            throw new InvalidOperationException("The previous WASAPI render thread is still alive.");
 
-        _playbackThread = new Thread(WasapiPlaybackLoop)
+        // Per-generation readiness: a late native initialization can only complete its own handshake.
+        // No event is disposed while the original render thread can still signal it.
+        var startup = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _playbackRunning = true;
+        _playbackThread = new Thread(() => body(startup))
         {
             Name = "WASAPI-ProAudio",
             IsBackground = true,
@@ -651,10 +675,10 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
         };
         _playbackThread.Start();
 
-        _initReadyEvent.Wait();
-
-        if (_initException != null)
-            throw _initException;
+        if (!startup.Task.Wait(timeoutMs, _disposeCts.Token))
+            throw new TimeoutException("Timed out waiting for WASAPI initialization.");
+        if (startup.Task.GetAwaiter().GetResult() is { } error)
+            throw error;
     }
 
     private void InitializeEventsAndEndpointOnRenderThread()
@@ -734,7 +758,7 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
 
         for (int attempt = 0; attempt < HotSwapMaxRetries; attempt++)
         {
-            if (_disposed || !_playbackRunning)
+            if (IsDisposed || !_playbackRunning)
                 return false;
 
             if (attempt > 0)
@@ -1432,25 +1456,27 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
 #endif
     }
 
-    private void WasapiPlaybackLoop()
+    private void WasapiPlaybackLoop(TaskCompletionSource<Exception?> startup)
     {
-        _ = CoInitializeEx(0, COINIT_MULTITHREADED);
-        nint mmcssHandle = AvSetMmThreadCharacteristicsW("Pro Audio", out _);
+        int initializationHr = CoInitializeEx(0, COINIT_MULTITHREADED);
+        nint mmcssHandle = 0;
         bool wasapiStarted = false;
 
         try
         {
+            if (initializationHr < 0)
+                Marshal.ThrowExceptionForHR(initializationHr);
+            if (!_playbackRunning || IsDisposed)
+                throw new OperationCanceledException("WASAPI initialization was stopped.");
+
+            mmcssHandle = AvSetMmThreadCharacteristicsW("Pro Audio", out _);
             InitializeEventsAndEndpointOnRenderThread();
-            _initReadyEvent.Set();
+            startup.TrySetResult(null);
         }
         catch (Exception ex)
         {
-            _initException = ex;
-            _initReadyEvent.Set();
-            CleanupAllResourcesOnRenderThread(wasapiStarted: false);
-            if (mmcssHandle != 0)
-                _ = AvRevertMmThreadCharacteristics(mmcssHandle);
-            CoUninitialize();
+            startup.TrySetResult(ex);
+            FinishRenderThread(wasapiStarted: false, mmcssHandle, initializationHr);
             return;
         }
 
@@ -1468,7 +1494,7 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
 
         try
         {
-            while (_playbackRunning && !_disposed)
+            while (_playbackRunning && !IsDisposed)
             {
                 if (_audioClient == null || _renderClient == null)
                     break;
@@ -2059,13 +2085,21 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
         }
         finally
         {
-            CleanupAllResourcesOnRenderThread(wasapiStarted);
-            _playbackRunning = false;
+            FinishRenderThread(wasapiStarted, mmcssHandle, initializationHr);
+        }
+    }
 
+    private void FinishRenderThread(bool wasapiStarted, nint mmcssHandle, int initializationHr)
+    {
+        try { CleanupAllResourcesOnRenderThread(wasapiStarted); }
+        catch (Exception ex) { Log.Warn($"[WinAudioBackend] WASAPI cleanup error: {ex.Message}"); }
+        finally
+        {
+            _playbackRunning = false;
             if (mmcssHandle != 0)
                 _ = AvRevertMmThreadCharacteristics(mmcssHandle);
-
-            CoUninitialize();
+            if (initializationHr >= 0)
+                CoUninitialize();
         }
     }
 
@@ -2163,16 +2197,16 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
     /// <inheritdoc/>
     public void ActivateFillLoop()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
     }
 
     /// <inheritdoc/>
-    public bool WaitForWarmup(int timeoutMs = 100) => !_disposed && _sessionInitialized;
+    public bool WaitForWarmup(int timeoutMs = 100) => !IsDisposed && _sessionInitialized;
 
     /// <inheritdoc/>
     public void Start()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (!_sessionInitialized) return;
 
         if (_deviceLost)
@@ -2236,7 +2270,7 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
     /// <inheritdoc/>
     public void Flush()
     {
-        if (_disposed) return;
+        if (IsDisposed) return;
 
         lock (_stateLock)
         {
@@ -2311,14 +2345,14 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
 
     private void StartDeviceWatcher()
     {
-        if (_disposed) return;
+        if (IsDisposed) return;
         StopDeviceWatcher();
 
         var timer = new Timer(OnDeviceWatchTick, null, DeviceWatchIntervalMs, DeviceWatchIntervalMs);
         var existing = Interlocked.Exchange(ref _deviceWatchTimer, timer);
         existing?.Dispose();
 
-        if (_disposed)
+        if (IsDisposed)
             Interlocked.Exchange(ref _deviceWatchTimer, null)?.Dispose();
     }
 
@@ -2327,7 +2361,7 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
 
     private void OnDeviceWatchTick(object? state)
     {
-        if (_disposed || !_deviceLost)
+        if (IsDisposed || !_deviceLost)
         {
             StopDeviceWatcher();
             return;
@@ -2377,8 +2411,9 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
         _playbackRunning = false;
         SignalWakeEvent();
 
-        if (_playbackThread is { IsAlive: true })
-            _playbackThread.Join(PlaybackThreadJoinTimeoutMs);
+        if (_playbackThread is { IsAlive: true } owner
+            && !owner.Join(PlaybackThreadJoinTimeoutMs))
+            throw new TimeoutException("The WASAPI render thread did not stop; its resources remain owned by it.");
 
         _playbackThread = null;
     }
@@ -2390,19 +2425,28 @@ internal sealed unsafe partial class WinAudioBackend : IPlaybackBackend
     /// <inheritdoc/>
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        _gateOpen = false;
-
-        StopDeviceWatcher();
-        StopPlaybackThread();
-        _initReadyEvent.Dispose();
-
-        _onDeviceAvailable = null;
-        _onDeviceLost = null;
-        _onStarvation = null;
-
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0) return;
+        // Interrupt an in-progress initialization before waiting for its lifecycle lock.
+        _disposeCts.Cancel();
+        lock (_threadLifecycleLock)
+        {
+            _gateOpen = false;
+            StopDeviceWatcher();
+            try { StopPlaybackThread(); }
+            catch (TimeoutException ex)
+            {
+                // The old render thread retains its own COM resources until it exits. No restart
+                // is possible after Dispose and no native handle is freed from this thread.
+                Log.Warn($"[WinAudioBackend] {ex.Message}");
+            }
+            finally
+            {
+                _disposeCts.Dispose();
+                _onDeviceAvailable = null;
+                _onDeviceLost = null;
+                _onStarvation = null;
+            }
+        }
         Log.Debug("[WinAudioBackend] Disposed");
     }
 

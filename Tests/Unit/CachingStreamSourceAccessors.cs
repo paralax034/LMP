@@ -25,9 +25,9 @@ internal static class CachingStreamSourceAccessors
     internal static extern Task<bool> EnsureUrlAvailableAsync(CachingStreamSource source, CancellationToken ct);
 
     /// <summary>HTTP 403 response diagnostics with immediate SessionCacheStore invalidation.</summary>
-    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "LogAndDiagnose403Async")]
-    internal static extern Task LogAndDiagnose403Async(
-        CachingStreamSource source, int logicalIndex, HttpRequestMessage request, HttpResponseMessage response);
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RecordForbiddenResponse")]
+    internal static extern void RecordForbiddenResponse(
+        CachingStreamSource source, int logicalIndex, HttpResponseMessage response);
 
     /// <summary>Refresh decision table; the first parameter specifies the target static method's declaring type and is always <c>null</c>.</summary>
     [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "DecideRefresh")]

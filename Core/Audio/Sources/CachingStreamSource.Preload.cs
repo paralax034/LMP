@@ -44,6 +44,8 @@ internal sealed partial class CachingStreamSource
     /// </summary>
     private async Task PreloadLoopAsync(CancellationToken ct)
     {
+        using var owner = _resourceUsers.Enter();
+        if (!owner.IsHeld || _disposed) return;
         bool justResumed = false;
 
         // "Almost downloaded" threshold — if >= this percentage is downloaded, completion fill is enabled.
@@ -239,8 +241,15 @@ internal sealed partial class CachingStreamSource
                 if (!await ct.DelayNoThrowAsync(_config.PreloadIntervalMs, continueOnCapturedContext: false).ConfigureAwait(false))
                     break;
             }
-            catch (OperationCanceledException) { break; }
-            catch { /* Protection against unexpected exceptions in the background loop */ }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested || _disposed) { break; }
+            catch (ObjectDisposedException) when (_disposed) { break; }
+            catch (Exception ex)
+            {
+                Log.Warn($"[CachingSource] Background preload iteration failed ({ex.GetType().Name})");
+                if (!await ct.DelayNoThrowAsync(Math.Max(100, _config.PreloadIntervalMs),
+                        continueOnCapturedContext: false).ConfigureAwait(false))
+                    break;
+            }
         }
     }
 

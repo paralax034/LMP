@@ -26,11 +26,12 @@ public static class CancellationHelper
             if (current is ChunkDownloadFatalException or YoutubeNetworkException)
                 return false;
 
-            // An explicit token-backed OperationCanceledException/TaskCanceledException
-            // takes precedence over any inner IOException/SocketException produced when
-            // aborting an in-flight socket or SSL read.
+            // A cancelled exception token does not identify its source. HttpClient can attach
+            // its own cancelled token to a timeout. Explicit timeout evidence wins here;
+            // otherwise retain token-backed cancellation, even when aborting I/O produced an inner error.
             if (current is OperationCanceledException oce)
-                return oce.CancellationToken.IsCancellationRequested;
+                return oce.CancellationToken.IsCancellationRequested
+                    && !NetworkErrorHelper.IsTimeoutFailure(oce.InnerException);
 
             if (current is TimeoutException or
                 IOException or

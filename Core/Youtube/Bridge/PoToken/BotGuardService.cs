@@ -1,4 +1,6 @@
+#if DEBUG
 using System.Buffers;
+#endif
 using System.Diagnostics;
 using System.Text;
 #if DEBUG
@@ -13,34 +15,54 @@ namespace LMP.Core.Youtube.Bridge.PoToken;
 /// </summary>
 public sealed class BotGuardService : IDisposable
 {
+    /// <summary>
+    /// Maximum base64 length of an untainted IntegrityToken (~64B = 88 chars).
+    /// Tokens longer than 88 chars (e.g. 92 chars) are tainted and cause mid-stream HTTP 403.
+    /// </summary>
+    internal const int MaxValidIntegrityTokenLength = 88;
+
     // Dependencies
     private readonly HttpClient _http;
     private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly Lock _coldInitLock = new();
 
     // State
     private IntPtr _handle = IntPtr.Zero;
     private string? _cachedBgScript;
     private string? _cachedBgHash;
-    private bool _disposed;
+    private Task<(bool Ready, string? SeedId, string? SeedToken)>? _coldInitTask;
+    private readonly OperationLifetime _lifetime = new();
+    private readonly CancellationTokenSource _shutdown = new();
 
     /// <summary>
-    /// Expiration time of the current IntegrityToken.
-    /// Read/written only under <see cref="_lock"/>.
+    /// Expiration UTC ticks of the current IntegrityToken.
+    /// Accessed atomically via <c>Volatile.Read</c> / <c>Volatile.Write</c>.
     /// </summary>
-    private DateTimeOffset _contextExpiresAt;
+    private long _contextExpiresAtUtcTicks;
 
     /// <summary>
     /// Timeout for waiting for Promise completion in the event loop.
     /// </summary>
     private const int PumpTimeoutMs = 10_000;
 
+#if DEBUG
     private static readonly SearchValues<char> InvalidFileNameChars =
         SearchValues.Create(Path.GetInvalidFileNameChars());
+#endif
 
     /// <summary>
     /// Indicates whether the native context is initialized and the IntegrityToken is valid for fast mint (~2 ms).
     /// </summary>
-    public bool HasActiveContext => _handle != IntPtr.Zero && DateTimeOffset.UtcNow < _contextExpiresAt;
+    public bool HasActiveContext =>
+        !_lifetime.IsClosed
+        && Volatile.Read(ref _handle) != IntPtr.Zero
+        && DateTime.UtcNow.Ticks < Volatile.Read(ref _contextExpiresAtUtcTicks);
+
+    internal static bool IsValidIntegrityToken(IntegrityTokenData? data) =>
+        data is not null
+        && !data.IsFallbackToken
+        && !string.IsNullOrEmpty(data.IntegrityToken)
+        && data.IntegrityToken.Length <= MaxValidIntegrityTokenLength;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="BotGuardService"/> class.
@@ -60,6 +82,17 @@ public sealed class BotGuardService : IDisposable
     /// </summary>
     public async Task<string?> GenerateAsync(string identifier, CancellationToken ct = default)
     {
+        if (!_lifetime.TryEnter()) return null;
+        try
+        {
+            using var linked = ct.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token) : null;
+            return await GenerateCoreAsync(identifier, linked?.Token ?? _shutdown.Token).ConfigureAwait(false);
+        }
+        finally { _lifetime.Exit(); }
+    }
+
+    private async Task<string?> GenerateCoreAsync(string identifier, CancellationToken ct)
+    {
         var sw = Stopwatch.StartNew();
         const int maxAttempts = 3;
 
@@ -78,6 +111,7 @@ public sealed class BotGuardService : IDisposable
         for (int attempt = 1; attempt <= maxAttempts; attempt++)
         {
             ct.ThrowIfCancellationRequested();
+            if (_lifetime.IsClosed) return null;
 
             if (attempt > 1)
             {
@@ -98,18 +132,19 @@ public sealed class BotGuardService : IDisposable
                     continue;
                 }
 
-                string bgScript = await GetOrDownloadBgScriptAsync(challenge, ct)
-                    .ConfigureAwait(false);
-
-                if (string.IsNullOrEmpty(bgScript))
-                {
-                    Log.Warn($"[BotGuardService] No bg.js script available on attempt {attempt}/{maxAttempts}");
-                    continue;
-                }
-
                 await _lock.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
+                    if (_lifetime.IsClosed) return null;
+                    string bgScript = await GetOrDownloadBgScriptAsync(challenge, ct)
+                        .ConfigureAwait(false);
+
+                    if (string.IsNullOrEmpty(bgScript))
+                    {
+                        Log.Warn($"[BotGuardService] No bg.js script available on attempt {attempt}/{maxAttempts}");
+                        continue;
+                    }
+
                     var result = await RunPipelineAsync(bgScript, challenge, identifier, ct)
                         .ConfigureAwait(false);
 
@@ -148,50 +183,112 @@ public sealed class BotGuardService : IDisposable
     /// </summary>
     public async Task<string?> MintForVideoAsync(string videoId, CancellationToken ct = default)
     {
-        if (_handle != IntPtr.Zero)
+        if (!_lifetime.TryEnter()) return null;
+        try { return await MintForVideoCoreAsync(videoId, ct).ConfigureAwait(false); }
+        finally { _lifetime.Exit(); }
+    }
+
+    private async Task<string?> MintForVideoCoreAsync(string videoId, CancellationToken ct)
+    {
+        if (HasActiveContext)
         {
-            await _lock.WaitAsync(ct).ConfigureAwait(false);
-            try
+            var fast = await TryFastMintAsync(videoId, ct).ConfigureAwait(false);
+            if (fast is not null)
+                return fast;
+        }
+
+        Task<(bool Ready, string? SeedId, string? SeedToken)> initTask;
+        lock (_coldInitLock)
+        {
+            if (_coldInitTask is { IsCompleted: false } existing)
             {
-                if (_handle != IntPtr.Zero && DateTimeOffset.UtcNow < _contextExpiresAt)
-                {
-                    var setId = Common.QuickJsNative.Eval(
-                        _handle,
-                        $"globalThis._bg_mintIdentifier = '{EscapeJsString(videoId)}';");
-
-                    if (setId?.StartsWith("__err:") != true)
-                    {
-                        var token = await RunAsyncJsAsync(
-                            "_bg_doMint(globalThis._bg_mintIdentifier)",
-                            "mint-video",
-                            ct).ConfigureAwait(false);
-
-                        DumpDiagnosticConsole("fast-mint");
-
-                        if (token is not null)
-                        {
-                            Log.Debug($"[BotGuardService] Fast-mint OK ({token.Length}ch) for {Truncate(videoId, 11)}");
-                            return token;
-                        }
-
-                        CaptureFastMintFailure(videoId, "mint-video returned null");
-                    }
-                    else
-                    {
-                        CaptureFastMintFailure(videoId, $"failed to set identifier: {setId}");
-                    }
-
-                    ResetContext();
-                }
+                initTask = existing;
             }
-            finally
+            else
             {
-                _lock.Release();
+                if (!_lifetime.TryEnter())
+                    return null;
+
+                Log.Debug($"[BotGuardService] Context stale — single-flight cold pipeline for {Truncate(videoId, 11)}");
+                initTask = RunColdInitSingleFlightAsync(videoId);
+                _coldInitTask = initTask;
             }
         }
 
-        Log.Debug($"[BotGuardService] Context stale — full pipeline for {Truncate(videoId, 11)}");
-        return await GenerateAsync(videoId, ct).ConfigureAwait(false);
+        var (ready, seedId, seedToken) = await initTask.WaitAsync(ct).ConfigureAwait(false);
+        if (!ready)
+            return null;
+
+        if (seedToken is not null && string.Equals(seedId, videoId, StringComparison.Ordinal))
+            return seedToken;
+
+        return await TryFastMintAsync(videoId, ct).ConfigureAwait(false);
+    }
+
+    private async Task<(bool Ready, string? SeedId, string? SeedToken)> RunColdInitSingleFlightAsync(string seedId)
+    {
+        try
+        {
+            var token = await GenerateCoreAsync(seedId, _shutdown.Token).ConfigureAwait(false);
+            return (token is not null && HasActiveContext, seedId, token);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[BotGuardService] Single-flight cold init failed: {ex.Message}");
+            return (false, seedId, null);
+        }
+        finally
+        {
+            lock (_coldInitLock)
+            {
+                _coldInitTask = null;
+            }
+            _lifetime.Exit();
+        }
+    }
+
+    private async Task<string?> TryFastMintAsync(string videoId, CancellationToken ct)
+    {
+        await _lock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_lifetime.IsClosed) return null;
+            if (_handle == IntPtr.Zero || DateTime.UtcNow.Ticks >= Volatile.Read(ref _contextExpiresAtUtcTicks))
+                return null;
+
+            var setId = Common.QuickJsNative.Eval(
+                _handle,
+                $"globalThis._bg_mintIdentifier = '{EscapeJsString(videoId)}';");
+
+            if (setId?.StartsWith("__err:") != true)
+            {
+                var token = await RunAsyncJsAsync(
+                    "_bg_doMint(globalThis._bg_mintIdentifier)",
+                    "mint-video",
+                    ct).ConfigureAwait(false);
+
+                DumpDiagnosticConsole("fast-mint");
+
+                if (token is not null)
+                {
+                    Log.Debug($"[BotGuardService] Fast-mint OK ({token.Length}ch) for {Truncate(videoId, 11)}");
+                    return token;
+                }
+
+                CaptureFastMintFailure(videoId, "mint-video returned null");
+            }
+            else
+            {
+                CaptureFastMintFailure(videoId, $"failed to set identifier: {setId}");
+            }
+
+            ResetContext();
+            return null;
+        }
+        finally
+        {
+            _lock.Release();
+        }
     }
 
     // 
@@ -295,7 +392,19 @@ public sealed class BotGuardService : IDisposable
             return null;
         }
 
-        Log.Debug($"[BotGuardService] IntegrityToken OK (TTL={integrityData.EstimatedTtlSecs}s, isFallback={integrityData.IsFallbackToken})");
+        if (!IsValidIntegrityToken(integrityData))
+        {
+            Log.Warn($"[BotGuardService] Rejecting tainted/fallback IntegrityToken " +
+                     $"(len={integrityData.IntegrityToken.Length}, max={MaxValidIntegrityTokenLength}, isFallback={integrityData.IsFallbackToken})");
+            CapturePipelineFailure(
+                challenge,
+                snapshot,
+                $"Rejected IntegrityToken len={integrityData.IntegrityToken.Length}, isFallback={integrityData.IsFallbackToken}");
+            ResetContext();
+            return null;
+        }
+
+        Log.Debug($"[BotGuardService] IntegrityToken OK (len={integrityData.IntegrityToken.Length}, TTL={integrityData.EstimatedTtlSecs}s)");
 
         //
         // Step 5a: Activate token
@@ -316,8 +425,9 @@ public sealed class BotGuardService : IDisposable
 
         Log.Debug($"[BotGuardService] Token activation result: {activateResult}");
 
-        _contextExpiresAt = DateTimeOffset.UtcNow.AddSeconds(
-            integrityData.EstimatedTtlSecs * 0.85);
+        Volatile.Write(
+            ref _contextExpiresAtUtcTicks,
+            DateTime.UtcNow.AddSeconds(integrityData.EstimatedTtlSecs * 0.85).Ticks);
 
         DumpDiagnosticConsole("post-activation");
 
@@ -382,9 +492,11 @@ public sealed class BotGuardService : IDisposable
         BotGuardChallenge challenge,
         CancellationToken ct)
     {
-        _handle = await Task.Run(
+        Common.QuickJsNative.EnsureUserAgentSynced();
+        var createdHandle = await Task.Run(
             () => Common.QuickJsNative.CreateContext("void 0;"),
             ct).ConfigureAwait(false);
+        Volatile.Write(ref _handle, createdHandle);
 
 #if DEBUG
         var envProbe = Common.QuickJsNative.Eval(
@@ -665,6 +777,7 @@ public sealed class BotGuardService : IDisposable
 #endif
     }
 
+#if DEBUG
     private static void SaveSuccessPipelineArtifacts(
         BotGuardChallenge challenge,
         string identifier,
@@ -701,41 +814,6 @@ public sealed class BotGuardService : IDisposable
         catch (Exception ex)
         {
             Log.Warn($"[BotGuardService] SaveSuccessPipelineArtifacts failed: {ex.Message}");
-        }
-    }
-
-    private static void SaveSuccessFastMintArtifacts(
-        string videoId,
-        string? traceData,
-        string? bgHash)
-    {
-        try
-        {
-            var dir = Path.Combine(G.Folder.Logs, "BotGuard", "programs");
-            Directory.CreateDirectory(dir);
-
-            var stamp = DateTime.Now.ToString("HH-mm-ss-fff");
-            var safeId = SanitizeFileToken(videoId, 24);
-            var baseName = $"SUCCESS_FASTMINT_{stamp}_{safeId}";
-
-            var diagSb = new StringBuilder(256);
-            diagSb.AppendLine($"// SUCCESS dump — {DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}");
-            diagSb.AppendLine($"// Kind:        fast-mint");
-            diagSb.AppendLine($"// Identifier:  {videoId}");
-            diagSb.AppendLine($"// BgHash:      {bgHash ?? "null"}");
-
-            SaveArtifactBundle(
-                baseName,
-                programText: null,
-                diagText: diagSb.ToString(),
-                consoleOutput: null,
-                traceData: traceData);
-
-            Log.Debug($"[BotGuardService] SUCCESS fast-mint artifacts saved: {baseName}");
-        }
-        catch (Exception ex)
-        {
-            Log.Warn($"[BotGuardService] SaveSuccessFastMintArtifacts failed: {ex.Message}");
         }
     }
 
@@ -863,7 +941,6 @@ public sealed class BotGuardService : IDisposable
         }
     }
 
-#if DEBUG
     [Conditional("DEBUG")]
     private void BeginTraceCapture(string operationName)
     {
@@ -967,7 +1044,7 @@ public sealed class BotGuardService : IDisposable
         }
         else if (!string.IsNullOrEmpty(challenge.ScriptUrl))
         {
-            Log.Debug($"[BotGuardService] Step 2: Downloading bg.js from {Truncate(challenge.ScriptUrl, 60)}");
+            Log.Debug("[BotGuardService] Step 2: Downloading script");
             script = await _http.GetStringAsync(challenge.ScriptUrl, ct).ConfigureAwait(false);
         }
         else
@@ -988,9 +1065,10 @@ public sealed class BotGuardService : IDisposable
 
     private void ResetContext()
     {
-        if (_handle == IntPtr.Zero) return;
-        Common.QuickJsNative.DestroyContext(_handle);
-        _handle = IntPtr.Zero;
+        Volatile.Write(ref _contextExpiresAtUtcTicks, 0);
+        var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (handle == IntPtr.Zero) return;
+        Common.QuickJsNative.DestroyContext(handle);
         Log.Debug("[BotGuardService] Context reset");
     }
 
@@ -999,6 +1077,7 @@ public sealed class BotGuardService : IDisposable
                   : s.Length <= len ? s
                   : string.Concat(s.AsSpan(0, len), "...");
 
+#if DEBUG
     private static bool IsDiagnosticConsoleLine(string line) =>
             line.Contains("[BG-TRAP]") ||
             line.Contains("[BG-FATAL-STACK]") ||
@@ -1030,6 +1109,7 @@ public sealed class BotGuardService : IDisposable
 
         return buffer.Length == 0 ? "empty" : new string(buffer);
     }
+#endif
 
     /// <summary>
     /// Escapes a string for a single-quoted JS literal.
@@ -1087,20 +1167,22 @@ public sealed class BotGuardService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (!_lifetime.TryEnter()) return;
+        _lifetime.Close(ReleaseResources);
+        // Keep the CTS alive until its cancellation callbacks and every admitted operation have drained.
+        _ = CancelPendingWorkAsync();
+    }
 
-        bool acquired = _lock.Wait(millisecondsTimeout: 5_000);
-        try
-        {
-            ResetContext();
-        }
-        finally
-        {
-            if (acquired)
-                _lock.Release();
-        }
+    private async Task CancelPendingWorkAsync()
+    {
+        try { await _shutdown.CancelAsync().ConfigureAwait(false); }
+        catch (AggregateException ex) { Log.Warn($"[BotGuardService] Shutdown callback failed: {ex.GetType().Name}"); }
+        finally { _lifetime.Exit(); }
+    }
 
-        _lock.Dispose();
+    private void ReleaseResources()
+    {
+        try { ResetContext(); }
+        finally { _lock.Dispose(); _shutdown.Dispose(); }
     }
 }

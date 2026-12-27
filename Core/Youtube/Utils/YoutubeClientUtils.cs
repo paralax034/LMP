@@ -11,6 +11,8 @@ internal static class YoutubeClientNames
 	public const string AndroidMusic = "ANDROID_MUSIC";
 	public const string WebRemix = "WEB_REMIX";
 	public const string Web = "WEB";
+	public const string TvSamsung = "TVHTML5";
+	public const string VisionOs = "VISIONOS";
 	public const string Tv = "TVHTML5_SIMPLY_EMBEDDED_PLAYER";
 	public const string Ios = "IOS";
 	public const string AndroidTestSuite = "ANDROID_TESTSUITE";
@@ -175,14 +177,16 @@ internal static class YoutubeClientUtils
 
 	private static async Task<string> FetchVisitorDataInternalAsync(CancellationToken ct)
 	{
-		var cookies = _authService?.GetCookieHeader();
+		var auth = _authService;
+		long? generation = auth?.SessionGeneration;
+		var cookies = auth?.GetCookieHeader();
 		var (visitorData, setCookies, isSuccess) = await FetchSwDataAsync(cookies, ct).ConfigureAwait(false);
 
 		if (isSuccess && !string.IsNullOrWhiteSpace(visitorData))
 		{
-			if (setCookies != null && _authService != null)
+			if (setCookies != null && auth != null)
 			{
-				_authService.UpdateCookies(setCookies);
+				auth.UpdateCookies(setCookies, generation, out _);
 			}
 
 			lock (_visitorDataLock)
@@ -203,6 +207,8 @@ internal static class YoutubeClientUtils
 	// User-Agents
 	public const string UaVr = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)";
 	public const string UaTv = "Mozilla/5.0 (PlayStation; PlayStation 4/12.02) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.4 Safari/605.1.15";
+	public const string UaTvSamsung = "Mozilla/5.0 (SMART-TV; LINUX; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) 94.0.4606.31/7.0 TV Safari/537.36";
+	public const string UaVisionOs = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 	public const string UaWeb = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 	public const string UaWebRemix = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 	public const string UaAndroidMusic = "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14; en_US; Pixel 8 Pro; Build/AP2A.240805.005)";
@@ -220,47 +226,38 @@ internal static class YoutubeClientUtils
 	public static bool RequiresAuth => CurrentProfile is YoutubeClientProfile.Web or YoutubeClientProfile.WebRemix;
 
 	/// <summary>
-	/// Default clients for retrieving stream URLs (guest mode).
-	/// ANDROID_VR comes first for instant startup (fast path without n-token/cipher),
-	/// WEB_REMIX acts as a transparent fallback on bot challenge / age restriction,
-	/// WEB acts as a stable web fallback with combined MP4 AAC support without duration limits.
+	/// Default clients for retrieving stream URLs (guest and authenticated).
+	/// TVHTML5 and VISIONOS require no PoToken and are the most stable 2026 audio transports;
+	/// ANDROID_VR acts as a mobile fallback, followed by WEB_REMIX and WEB.
 	/// </summary>
 	public static readonly string[] StreamFallbackClientsDefault =
 	[
+		YoutubeClientNames.TvSamsung,
+		YoutubeClientNames.VisionOs,
 		YoutubeClientNames.AndroidVr,
 		YoutubeClientNames.WebRemix,
 		YoutubeClientNames.Web,
 	];
 
 	/// <summary>
-	/// Stream fallback for authorized users.
-	/// </summary>
-	/// <summary>
-	/// Stream fallback for authorized users or when BotGuard + VPN is active,
-	/// where WEB_REMIX with fast-mint PoToken (2 ms) passes on the first attempt without BotDetection rejection on ANDROID_VR.
+	/// Stream fallback when WEB_REMIX is explicitly prioritized (e.g. warmed BotGuard context).
 	/// </summary>
 	public static readonly string[] StreamFallbackClientsWebPriority =
 	[
 		YoutubeClientNames.WebRemix,
+		YoutubeClientNames.TvSamsung,
+		YoutubeClientNames.VisionOs,
 		YoutubeClientNames.AndroidVr,
-		YoutubeClientNames.Web,
-	];
-
-	public static readonly string[] StreamFallbackClientsAuth =
-	[
-		YoutubeClientNames.AndroidVr,
-		YoutubeClientNames.WebRemix,
 		YoutubeClientNames.Web,
 	];
 
 	/// <summary>
-	/// Returns a list of clients for retrieving stream URLs taking into account BotGuard warmup state and VPN.
+	/// Returns a list of clients for retrieving stream URLs taking into account explicit WEB_REMIX priority.
 	/// </summary>
 	public static string[] GetStreamFallbackClients(bool isAuthenticated, bool preferWebRemix = false)
 	{
-		if (preferWebRemix)
-			return StreamFallbackClientsWebPriority;
-		return isAuthenticated ? StreamFallbackClientsAuth : StreamFallbackClientsDefault;
+		_ = isAuthenticated;
+		return preferWebRemix ? StreamFallbackClientsWebPriority : StreamFallbackClientsDefault;
 	}
 
 	/// <summary>
@@ -270,12 +267,12 @@ internal static class YoutubeClientUtils
 
 	/// <summary>
 	/// Client ordering after CDN HTTP 403 on previously issued URLs.
-	/// WEB comes first (browser profile: it is what plays the track in a browser),
-	/// ANDROID_VR comes last: after a series of 403s it almost guaranteed gets bot detection
-	/// and goes into a two-hour quarantine.
+	/// TVHTML5 and VISIONOS come first (no PoToken), followed by WEB, WEB_REMIX, and ANDROID_VR last.
 	/// </summary>
 	public static readonly string[] StreamFallbackClientsAfterCdnForbidden =
 	[
+		YoutubeClientNames.TvSamsung,
+		YoutubeClientNames.VisionOs,
 		YoutubeClientNames.Web,
 		YoutubeClientNames.WebRemix,
 		YoutubeClientNames.AndroidVr,
@@ -329,7 +326,7 @@ internal static class YoutubeClientUtils
 	/// <summary>
 	/// Configures specific InnerTube API headers for the outgoing player request.
 	/// </summary>
-	public static void ConfigurePlayerRequest(HttpRequestMessage request, string clientName)
+	public static void ConfigurePlayerRequest(HttpRequestMessage request, string clientName, string? visitorData = null)
 	{
 		request.Headers.Add("User-Agent", GetUserAgentForClient(clientName));
 
@@ -337,15 +334,22 @@ internal static class YoutubeClientUtils
 		{
 			YoutubeClientNames.Web => (YoutubeHttpHandler.YoutubeOrigin, YoutubeHttpHandler.WebClientName, YoutubeHttpHandler.WebClientVersion),
 			YoutubeClientNames.WebRemix => (YoutubeHttpHandler.MusicOrigin, YoutubeHttpHandler.MusicClientName, YoutubeHttpHandler.MusicClientVersion),
+			YoutubeClientNames.TvSamsung => (YoutubeHttpHandler.YoutubeOrigin, YoutubeHttpHandler.TvClientName, YoutubeHttpHandler.TvClientVersion),
 			_ => null
 		};
 
 		if (webProfile is var (origin, name, version))
 		{
+			request.Headers.TryAddWithoutValidation("Origin", origin);
 			request.Headers.Add("Referer", origin + "/");
 			request.Headers.Add("X-YouTube-Client-Name", name);
 			request.Headers.Add("X-YouTube-Client-Version", version);
 			request.Headers.Add("X-Goog-Api-Format-Version", YoutubeHttpHandler.ApiFormatVersion);
+			if (!string.IsNullOrEmpty(visitorData))
+			{
+				request.Headers.Remove("X-Goog-Visitor-Id");
+				request.Headers.TryAddWithoutValidation("X-Goog-Visitor-Id", visitorData);
+			}
 		}
 	}
 
@@ -492,6 +496,49 @@ internal static class YoutubeClientUtils
 			}
 			""",
 
+			YoutubeClientNames.TvSamsung => $$"""
+			{
+				"videoId": {{vidJson}},
+				"contentCheckOk": true,
+				"racyCheckOk": true,
+				"context": {
+					"client": {
+						"clientName": "TVHTML5",
+						"clientVersion": "{{YoutubeHttpHandler.TvClientVersion}}",
+						"userAgent": "{{UaTvSamsung}}",
+						"platform": "TV",
+						"visitorData": {{vdJson}},
+						"hl": {{InvariantHlJson}},
+						"gl": {{InvariantGlJson}},
+						"utcOffsetMinutes": 0
+					}
+				}{{playbackContextJson}}
+			}
+			""",
+
+			YoutubeClientNames.VisionOs => $$"""
+			{
+				"videoId": {{vidJson}},
+				"contentCheckOk": true,
+				"racyCheckOk": true,
+				"context": {
+					"client": {
+						"clientName": "VISIONOS",
+						"clientVersion": "1.02",
+						"deviceMake": "Apple",
+						"deviceModel": "RealityDevice17,1",
+						"osName": "visionOS",
+						"osVersion": "26.5",
+						"platform": "MOBILE",
+						"visitorData": {{vdJson}},
+						"hl": {{InvariantHlJson}},
+						"gl": {{InvariantGlJson}},
+						"utcOffsetMinutes": 0
+					}
+				}
+			}
+			""",
+
 			YoutubeClientNames.Tv => $$"""
 			{
 				"videoId": {{vidJson}},
@@ -519,9 +566,11 @@ internal static class YoutubeClientUtils
 	/// <summary>
 	/// Returns the User-Agent for a specific client.
 	/// </summary>
-	public static string GetUserAgentForClient(string clientName) => clientName switch
+	public static string GetUserAgentForClient(string clientName) => clientName.ToUpperInvariant() switch
 	{
 		YoutubeClientNames.WebRemix => UaWebRemix,
+		YoutubeClientNames.TvSamsung => UaTvSamsung,
+		YoutubeClientNames.VisionOs => UaVisionOs,
 		YoutubeClientNames.AndroidVr => UaVr,
 		YoutubeClientNames.AndroidMusic => UaAndroidMusic,
 		YoutubeClientNames.Web => UaWeb,

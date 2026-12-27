@@ -706,25 +706,54 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
             ? cs.AveragePingMs
             : 0;
 
-        int sourceAheadMs = avgPingMs switch
+        double bwRatio = 0;
+        if (pipeline.Source is Sources.CachingStreamSource csBw && csBw.EstimatedSpeedBytesPerSec > 0)
         {
-            <= 0 => isSeek ? 500 : 750,
-            <= 150 => isSeek ? 600 : 800,
-            <= 400 => isSeek ? 800 : 1200,
-            <= 900 => isSeek ? 1200 : 2000,
-            <= 2500 => isSeek ? 2000 : 3500,
-            _ => isSeek ? 3000 : 5000
-        };
+            double bitrateBps = Math.Max(1, csBw.Bitrate) * 1000.0 / 8.0;
+            bwRatio = csBw.EstimatedSpeedBytesPerSec / bitrateBps;
+        }
 
-        int pcmThresholdMs = avgPingMs switch
-        {
-            <= 0 => isSeek ? 60 : 80,
-            <= 150 => isSeek ? 80 : 100,
-            <= 400 => isSeek ? 100 : 120,
-            <= 900 => isSeek ? 150 : 180,
-            <= 2500 => isSeek ? 250 : 300,
-            _ => isSeek ? 400 : 450
-        };
+        bool hasHealthyThroughput = !isSeek && bwRatio >= 3.0;
+
+        int sourceAheadMs = hasHealthyThroughput
+            ? avgPingMs switch
+            {
+                <= 0 => 500,
+                <= 150 => 500,
+                <= 400 => 700,
+                <= 900 => 1100,
+                <= 2500 => 2000,
+                _ => 3500
+            }
+            : avgPingMs switch
+            {
+                <= 0 => isSeek ? 500 : 750,
+                <= 150 => isSeek ? 600 : 800,
+                <= 400 => isSeek ? 800 : 1200,
+                <= 900 => isSeek ? 1200 : 2000,
+                <= 2500 => isSeek ? 2000 : 3500,
+                _ => isSeek ? 3000 : 5000
+            };
+
+        int pcmThresholdMs = hasHealthyThroughput
+            ? avgPingMs switch
+            {
+                <= 0 => 80,
+                <= 150 => 80,
+                <= 400 => 100,
+                <= 900 => 140,
+                <= 2500 => 220,
+                _ => 350
+            }
+            : avgPingMs switch
+            {
+                <= 0 => isSeek ? 60 : 80,
+                <= 150 => isSeek ? 80 : 100,
+                <= 400 => isSeek ? 100 : 120,
+                <= 900 => isSeek ? 150 : 180,
+                <= 2500 => isSeek ? 250 : 300,
+                _ => isSeek ? 400 : 450
+            };
 
         int warmupTimeoutMs = avgPingMs switch
         {
@@ -736,13 +765,13 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
             _ => isSeek ? 4000 : 10000
         };
 
-        // NToken / network-contention guard
+        // Cold bandwidth guard (lighter now that initial GET prefetches StartupPrefetchBytes in 1 RTT)
         if (!isSeek
             && pipeline.Source is Sources.CachingStreamSource csForBandwidth
             && csForBandwidth.EstimatedSpeedBytesPerSec <= 0)
         {
-            sourceAheadMs = Math.Max(sourceAheadMs, 3000);
-            warmupTimeoutMs = Math.Max(warmupTimeoutMs, 8000);
+            sourceAheadMs = Math.Max(sourceAheadMs, 1500);
+            warmupTimeoutMs = Math.Max(warmupTimeoutMs, 4000);
         }
 
         int samples = pipeline.SampleRate * pipeline.Channels * pcmThresholdMs / 1000;
@@ -860,8 +889,9 @@ internal sealed partial class AudioPlayer : IAsyncDisposable, IDisposable
 
                 ct.ThrowIfCancellationRequested();
                 var d = cmd.Descriptor;
-                AudioSourceFactory.GlobalCache.RemoveMismatchedStream(
-                    AudioSourceFactory.BuildCacheKey(d.TrackId, d.Format, d.BitrateKbps), d.Url, d.ContentLengthBytes);
+                await AudioSourceFactory.GlobalCache.RemoveMismatchedStreamWhenIdleAsync(
+                    AudioSourceFactory.BuildCacheKey(d.TrackId, d.Format, d.BitrateKbps), d.Url, d.ContentLengthBytes, ct)
+                    .ConfigureAwait(false);
             }
 
             var pipeline = await AudioPipeline.CreateAsync(

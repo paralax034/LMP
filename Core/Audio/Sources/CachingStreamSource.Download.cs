@@ -56,6 +56,17 @@ internal sealed partial class CachingStreamSource
 
         if (isBootstrap)
             Log.Debug($"[CachingSource] Latency: {latencyMs:F1}ms (Average Trend: {currentAverage:F1}ms)");
+
+        if (_httpClientOverride is null && latencyMs > 0)
+        {
+            lock (_sessionPriorLock)
+            {
+                _sessionPriorLatencyMs = _sessionPriorLatencyMs <= 0
+                    ? latencyMs
+                    : (0.35 * latencyMs) + (0.65 * _sessionPriorLatencyMs);
+                _sessionPriorUpdatedTick = Environment.TickCount64;
+            }
+        }
     }
 
     /// <summary>
@@ -96,6 +107,17 @@ internal sealed partial class CachingStreamSource
             Log.Debug(
                 $"[CachingSource] Throughput: {speedMbps:F2} Mbps ({currentSpeed / 1024.0:F1} KB/s, " +
                 $"sample={sampleCount}, phase=bootstrap)");
+        }
+
+        if (_httpClientOverride is null && speedBytesPerSec > 0)
+        {
+            lock (_sessionPriorLock)
+            {
+                _sessionPriorBandwidthBps = _sessionPriorBandwidthBps <= 0
+                    ? speedBytesPerSec
+                    : (0.35 * speedBytesPerSec) + (0.65 * _sessionPriorBandwidthBps);
+                _sessionPriorUpdatedTick = Environment.TickCount64;
+            }
         }
     }
 
@@ -140,6 +162,8 @@ internal sealed partial class CachingStreamSource
     /// <returns>Number of bytes read; <c>0</c> upon reaching end of content.</returns>
     internal async Task<int> ReadAtAsync(long position, Memory<byte> buffer, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (position >= _contentLength) return 0;
         int requiredLength = (int)Math.Min(buffer.Length, _contentLength - position);
 
@@ -150,14 +174,13 @@ internal sealed partial class CachingStreamSource
         if (diskRead > 0) return diskRead;
 
         int epochRetries = 0;
-        const int MaxEpochRetries = 15;
-        const int EpochRetryDelayMs = 250;
         int consecutiveNetworkFailures = 0;
         bool networkStallPublished = false;
 
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(_disposed, this);
 
             try
             {
@@ -208,6 +231,7 @@ internal sealed partial class CachingStreamSource
 
                     case RangeDownloadResult.Cancelled:
                         ct.ThrowIfCancellationRequested();
+                        ObjectDisposedException.ThrowIf(_disposed, this);
                         consecutiveNetworkFailures++;
                         CheckAndPublishNetworkStall(
                             ref networkStallPublished, consecutiveNetworkFailures, position);
@@ -236,15 +260,15 @@ internal sealed partial class CachingStreamSource
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 epochRetries++;
-                if (epochRetries >= MaxEpochRetries)
+                if (epochRetries >= EpochCancellationAttemptLimit)
                 {
-                    Log.Warn($"[CachingSource] ReadAt {position}: epoch retries exhausted ({MaxEpochRetries})");
+                    Log.Warn($"[CachingSource] ReadAt {position}: epoch retries exhausted ({EpochCancellationAttemptLimit})");
                     throw CreateReadAtFatalException(position);
                 }
 
                 Log.Debug($"[CachingSource] ReadAt at {position}: epoch changed, " +
-                          $"retry {epochRetries}/{MaxEpochRetries}");
-                if (!await ct.DelayNoThrowAsync(EpochRetryDelayMs, continueOnCapturedContext: false).ConfigureAwait(false))
+                          $"retry {epochRetries}/{EpochCancellationAttemptLimit}");
+                if (!await ct.DelayNoThrowAsync(EpochCancellationDelayMs, continueOnCapturedContext: false).ConfigureAwait(false))
                     ct.ThrowIfCancellationRequested();
             }
         }
@@ -278,6 +302,8 @@ internal sealed partial class CachingStreamSource
                 out long loadStart, out int loadLength))
             return 0;
 
+        using var owner = _resourceUsers.Enter();
+        if (!owner.IsHeld || _disposed) return 0;
         byte[] rentedBuffer = ArrayPool<byte>.Shared.Rent(loadLength);
         RamRangeBlock? block = null;
         try
@@ -372,6 +398,8 @@ internal sealed partial class CachingStreamSource
         CancellationToken ct,
         bool isCritical = false)
     {
+        using var owner = _resourceUsers.Enter();
+        if (!owner.IsHeld || _disposed) return RangeDownloadResult.Cancelled;
         if (position < 0 || position >= _contentLength)
             return RangeDownloadResult.OutOfRange;
 
@@ -628,7 +656,8 @@ internal sealed partial class CachingStreamSource
     private async Task<RangeDownloadResult> DownloadRangeCoreAsync(
         DownloadPlan plan, ActiveRangeDownload download, CancellationToken ct)
     {
-        if (_disposed) return RangeDownloadResult.Cancelled;
+        using var owner = _resourceUsers.Enter();
+        if (!owner.IsHeld || _disposed) return RangeDownloadResult.Cancelled;
         if (IsRangeLocallyAvailable(plan.Start, plan.Length)) return RangeDownloadResult.Success;
 
         if (IsSourceCircuitBreakerOpen(out int remainingBackoffMs))
@@ -753,7 +782,7 @@ internal sealed partial class CachingStreamSource
 
         // Base request URL: 403 on an already replaced URL must not consume refresh budget.
         string requestBaseUrl = _currentUrl;
-        using var request = CreateRangeRequest(requestBaseUrl, logicalIndex, plan.Start, end, rn);
+        using var request = CreateRangeRequest(requestBaseUrl, plan.Start, end, rn);
         HttpResponseMessage response;
         var sw = System.Diagnostics.Stopwatch.StartNew();
 
@@ -810,7 +839,7 @@ internal sealed partial class CachingStreamSource
                 }
 
                 Interlocked.Increment(ref _consecutive403Count);
-                await LogAndDiagnose403Async(logicalIndex, request, response).ConfigureAwait(false);
+                RecordForbiddenResponse(logicalIndex, response);
                 return RangeDownloadResult.Forbidden403;
             }
 
@@ -839,7 +868,11 @@ internal sealed partial class CachingStreamSource
                 throw umpFatal;
             }
 
-            response.EnsureSuccessStatusCode();
+            if (!response.IsSuccessStatusCode)
+            {
+                Log.Warn($"[CachingSource] Range {logicalIndex} returned HTTP {(int)response.StatusCode}");
+                return RangeDownloadResult.NetworkError;
+            }
 
             try
             {
@@ -1055,21 +1088,27 @@ internal sealed partial class CachingStreamSource
     /// </summary>
     private async Task WriteToDiskTrackedAsync(long offset, RamRangeBlock block, ReadOnlyMemory<byte> diskMemory)
     {
-        Interlocked.Increment(ref _pendingDiskWrites);
+        using var owner = _resourceUsers.Enter();
+        if (!owner.IsHeld || _disposed)
+        {
+            block.ReleaseReference();
+            return;
+        }
         try
         {
             await _cacheManager.WriteRangeAsync(
                 _cacheKey, offset, diskMemory, CancellationToken.None)
                 .ConfigureAwait(false);
         }
-        catch (IOException ex)
+        catch (ObjectDisposedException) when (_disposed) { }
+        catch (Exception ex)
         {
+            // This method is fire-and-forget; observe all failures without losing the pooled-buffer reference.
             Log.Warn($"[CachingSource] Disk write range {offset}-{offset + diskMemory.Length - 1}: {ex.Message}");
         }
         finally
         {
             block.ReleaseReference();
-            Interlocked.Decrement(ref _pendingDiskWrites);
         }
     }
 

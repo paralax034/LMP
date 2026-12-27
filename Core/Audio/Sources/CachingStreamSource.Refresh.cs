@@ -81,7 +81,8 @@ internal sealed partial class CachingStreamSource
     /// <param name="ct">Cancellation token.</param>
     public async Task EnsureStreamFreshnessAsync(CancellationToken ct)
     {
-        if (_disposed || IsFullyBuffered) return;
+        using var owner = _resourceUsers.Enter();
+        if (!owner.IsHeld || _disposed || IsFullyBuffered) return;
 
         // Empty URL (partial cache bootstrap): continuation URL is fetched via single-flight EnsureUrlAvailableAsync.
         // TTL refresh here would trigger a concurrent request to InnerTube and invalidate the session cache required by acquisition.
@@ -139,8 +140,13 @@ internal sealed partial class CachingStreamSource
             return RefreshOutcome.NoUrl;
         }
 
-        string urlBefore = _currentUrl;
-        _currentUrl = newUrl;
+        string urlBefore;
+        lock (_epochLock)
+        {
+            if (_disposed) return RefreshOutcome.NoUrl;
+            urlBefore = _currentUrl;
+            _currentUrl = newUrl;
+        }
 
         if (string.Equals(urlBefore, newUrl, StringComparison.Ordinal))
             return RefreshOutcome.SameUrl;
@@ -267,7 +273,7 @@ internal sealed partial class CachingStreamSource
 
         ThrowIfForbiddenRefreshBudgetExhausted();
 
-        // Short delay: give CDN time to "digest" the new URL.
+        // Keep the waiter's independently cancellable post-refresh window.
         if (!await ct.DelayNoThrowAsync(_config.PostRefreshDelayMs, continueOnCapturedContext: false).ConfigureAwait(false))
             return RefreshOutcome.NoUrl;
 
@@ -301,10 +307,7 @@ internal sealed partial class CachingStreamSource
         // Cause is recorded before the request: a new URL resets the 403 counter.
         bool forbiddenDriven = Volatile.Read(ref _consecutive403Count) > 0;
         string urlBeforeRefresh = _currentUrl;
-        string? nTokenBefore = UrlEx.TryGetQueryParameterValue(urlBeforeRefresh, "n");
-
-        Log.Info($"[CachingSource] [{_trackId}] Executing URL refresh ({(forbiddenDriven ? "HTTP 403" : "TTL")}). " +
-                $"Current n-token: {nTokenBefore?[..Math.Min(nTokenBefore.Length, 10)] ?? "MISSING"}...");
+        Log.Info($"[CachingSource] [{_trackId}] Executing URL refresh ({(forbiddenDriven ? "HTTP 403" : "TTL")}).");
 
         RefreshOutcome outcome = await RefreshUrlAsync(ct).ConfigureAwait(false);
         _lastRefreshTime = DateTime.UtcNow;
@@ -331,9 +334,7 @@ internal sealed partial class CachingStreamSource
             case RefreshOutcome.EgressChanged:
                 {
                     Volatile.Write(ref _consecutive403Count, 0);
-                    string? nTokenAfter = UrlEx.TryGetQueryParameterValue(_currentUrl, "n");
                     Log.Info($"[CachingSource] [{_trackId}] URL refresh: {outcome}, " +
-                             $"new n-token: {nTokenAfter?[..Math.Min(nTokenAfter.Length, 10)] ?? "?"}..., " +
                              $"refresh budget {spent}/{MaxForbiddenRefreshBudget} (resets only after a successful range response)");
                     break;
                 }
@@ -445,6 +446,7 @@ internal sealed partial class CachingStreamSource
             tcs = _continuationUrlTcs;
             _continuationUrlTcs = null;
 
+            if (_disposed) resolvedUrl = null;
             if (!string.IsNullOrEmpty(resolvedUrl) && string.IsNullOrWhiteSpace(_currentUrl))
             {
                 if (IsUrlVariantCompatible(resolvedUrl, out string? rejectReason))
@@ -566,39 +568,12 @@ internal sealed partial class CachingStreamSource
 
     // --- 403 Diagnostics ---
 
-    private async Task LogAndDiagnose403Async(
-        int logicalIndex, HttpRequestMessage request, HttpResponseMessage response)
+    private void RecordForbiddenResponse(int logicalIndex, HttpResponseMessage response)
     {
-        int count = Volatile.Read(ref _consecutive403Count);
         SessionCacheStore.Invalidate(_trackId);
-
-        string requestUrl = request.RequestUri?.OriginalString ?? _currentUrl;
-        var nParam = UrlEx.TryGetQueryParameterValue(requestUrl, "n");
-        var cParam = UrlEx.TryGetQueryParameterValue(requestUrl, "c");
-        var reqUa = request.Headers.UserAgent.ToString();
-
-        Log.Warn($"[CachingSource] 403 DIAGNOSTIC range@{logicalIndex} (consecutive={count})");
-        Log.Warn($"[CachingSource]   c={cParam ?? "?"}, UA={reqUa[..Math.Min(reqUa.Length, 50)]}...");
-        Log.Warn($"[CachingSource]   n-token: {nParam ?? "MISSING"} " +
-                 $"(len={nParam?.Length ?? 0}, " +
-                 $"looks_encrypted={nParam?.Length is > 15 and < 25})");
-
-        if (response.Headers.TryGetValues("X-Restrict-Formats-Hint", out var hints))
-            Log.Warn($"[CachingSource]   Restrict-Hint: {string.Join(", ", hints)}");
-
-        string responseBody = "";
-        try
-        {
-            responseBody = await response.Content
-                .ReadAsStringAsync(CancellationToken.None)
-                .ConfigureAwait(false);
-        }
-        catch { }
-
-        if (responseBody.Length > 0)
-            Log.Warn($"[CachingSource]   Body: {responseBody[..Math.Min(responseBody.Length, 200)]}");
-
-        Log.Warn("[CachingSource]══");
+        // Neither the signed request URL nor an untrusted, possibly endless response body belongs in logs.
+        Log.Warn($"[CachingSource] HTTP 403 at range {logicalIndex}, consecutive={Volatile.Read(ref _consecutive403Count)}, " +
+                 $"body length={response.Content.Headers.ContentLength?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}");
     }
 
     // --- HTTP Request Building ---
@@ -606,7 +581,7 @@ internal sealed partial class CachingStreamSource
     /// <summary>
     /// Builds an HTTP range request considering the host type (YouTube vs generic CDN).
     /// </summary>
-    private static HttpRequestMessage CreateRangeRequest(string baseUrl, int logicalIndex, long start, long end, int rn)
+    private static HttpRequestMessage CreateRangeRequest(string baseUrl, long start, long end, int rn)
     {
         bool isYouTube = baseUrl.Contains(
             "googlevideo.com/videoplayback", StringComparison.Ordinal);
@@ -614,12 +589,9 @@ internal sealed partial class CachingStreamSource
         if (isYouTube)
         {
             string url = BuildYouTubeRangeUrl(baseUrl, rn);
-            LogRangeRequestParams(logicalIndex, url);
             var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.Range = new RangeHeaderValue(start, end);
             SharedHttpClient.ApplyUserAgentFromUrl(request, url);
-            string ua = request.Headers.UserAgent.ToString();
-            Log.Debug($"[CachingSource] Range {logicalIndex} UA: {ua[..Math.Min(60, ua.Length)]}...");
             return request;
         }
 
@@ -627,21 +599,6 @@ internal sealed partial class CachingStreamSource
         genericRequest.Headers.Range = new RangeHeaderValue(start, end);
         genericRequest.Headers.TryAddWithoutValidation("User-Agent", YoutubeClientUtils.UaWebRemix);
         return genericRequest;
-    }
-
-    /// <summary>
-    /// Logs signed URL parameters (n-token, c-param, sig) for diagnostics.
-    /// </summary>
-    private static void LogRangeRequestParams(int logicalIndex, string url)
-    {
-        var nParam = UrlEx.TryGetQueryParameterValue(url, "n");
-        var cParam = UrlEx.TryGetQueryParameterValue(url, "c");
-        var sigParam = UrlEx.TryGetQueryParameterValue(url, "sig");
-        Log.Debug($"[CachingSource] Range {logicalIndex} URL: {url[..Math.Min(url.Length, 300)]}");
-        Log.Debug($"[CachingSource] Range {logicalIndex} params: " +
-                  $"c={cParam ?? "MISSING"}, " +
-                  $"n={nParam?[..Math.Min(nParam.Length, 15)] ?? "MISSING"}..., " +
-                  $"sig={(sigParam is not null ? $"{sigParam.Length}chars" : "MISSING")}");
     }
 
     /// <summary>

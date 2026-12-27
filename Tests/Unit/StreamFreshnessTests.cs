@@ -175,10 +175,11 @@ public static class StreamFreshnessTests
 
         try
         {
-            using (var req = new HttpRequestMessage(HttpMethod.Get, initialUrl))
-            using (var resp = new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden) { Content = new StringContent("") })
+            using (var body = new RequestOwnershipTests.TrackingContent())
+            using (var resp = new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden) { Content = body })
             {
-                await CachingStreamSourceAccessors.LogAndDiagnose403Async(source, 0, req, resp).ConfigureAwait(false);
+                CachingStreamSourceAccessors.RecordForbiddenResponse(source, 0, resp);
+                TestAssert.Equal(0, body.Reads, "A forbidden response must not be read for diagnostics");
             }
 
             TestAssert.Null(

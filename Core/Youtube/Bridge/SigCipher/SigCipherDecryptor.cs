@@ -34,18 +34,34 @@ public sealed class SigCipherDecryptor : BaseYoutubeDecryptor
             return cached;
         }
 
-        await JsService.EnsureInitializedAsync(ct).ConfigureAwait(false);
-
-        var result = await JsService.CallAsync("sig", signature, ct).ConfigureAwait(false);
-
-        if (!string.IsNullOrEmpty(result) && result != signature)
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            Cache.Set(signature, result);
-            DecryptedTokens.TryAdd(result, 0);
-            return result;
+            await JsService.EnsureInitializedAsync(ct).ConfigureAwait(false);
+
+            var result = await JsService.CallAsync("sig", signature, ct).ConfigureAwait(false);
+
+            if (!string.IsNullOrEmpty(result) && !string.Equals(result, signature, StringComparison.Ordinal))
+            {
+                Cache.Set(signature, result);
+                DecryptedTokens.TryAdd(result, 0);
+                return result;
+            }
+
+            if (result is null)
+            {
+                JsService.InvalidatePlayerContextAndBytecode();
+                if (attempt == 0)
+                {
+                    Log.Warn("[SigCipher] Solver returned null, retrying once with refreshed player context");
+                    continue;
+                }
+            }
+
+            break;
         }
 
-        return signature;
+        Log.Error("[SigCipher] Failed to decipher stream signature — refusing to return encrypted signature");
+        throw new InvalidOperationException("[SigCipher] Failed to decipher stream signature.");
     }
 
     /// <inheritdoc />

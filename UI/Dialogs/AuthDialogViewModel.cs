@@ -354,15 +354,14 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
         mainWindow?.LockNavigation(SL["Splash_ConnectingYouTube"]);
 
         bool wasAuthenticatedBefore = _auth.IsAuthenticated;
-        bool savedCookies = false;
+        long? submittedGeneration = null;
         bool authCompleted = false;
 
         try
         {
-            _auth.SaveCookies(CookiesText, validateInBackground: false);
-            savedCookies = _auth.IsAuthenticated;
+            submittedGeneration = _auth.SaveCookiesAndGetGeneration(CookiesText, validateInBackground: false);
 
-            if (!savedCookies)
+            if (submittedGeneration is null || !_auth.IsAuthenticated)
             {
                 SetStatus(SL["Auth_LoginError_SAPISID"], isError: true);
                 return;
@@ -370,19 +369,19 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
 
             SetStatus(SL["Nav_PleaseWait"], isError: false);
 
-            var (isValid, error, isNetworkError) = await _auth.ValidateSessionAsync(_cts.Token, applyProfile: false);
+            var (isValid, error, isNetworkError) = await _auth.ValidateSessionAsync(_cts.Token, applyProfile: false, expectedGeneration: submittedGeneration.Value);
             if (!isValid)
             {
                 if (isNetworkError)
                 {
                     SetStatus($"{SL["Search_NetworkError"]} ({error})", isError: true);
                     if (!wasAuthenticatedBefore)
-                        _auth.Logout();
+                        await _auth.LogoutIfCurrentAsync(submittedGeneration.Value);
                 }
                 else
                 {
                     SetStatus(SL["Auth_SessionExpired_Message"], isError: true);
-                    _auth.Logout();
+                    await _auth.LogoutIfCurrentAsync(submittedGeneration.Value);
                 }
                 return;
             }
@@ -403,11 +402,12 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
                 if (selectedAccount == null)
                 {
                     SetStatus(SL["Common_Cancel"], isError: true);
-                    _auth.Logout();
+                    await _auth.LogoutIfCurrentAsync(submittedGeneration.Value);
                     return;
                 }
 
-                _auth.SetAuthUser(selectedAccount.AuthUser, notify: false);
+                submittedGeneration = _auth.TrySetAuthUser(selectedAccount.AuthUser, submittedGeneration.Value);
+                if (submittedGeneration is null) return;
                 IsAuthenticating = true;
                 mainWindow?.LockNavigation(SL["Splash_ConnectingYouTube"]);
 
@@ -420,7 +420,8 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
             else
             {
                 var singleAccount = accounts.FirstOrDefault();
-                _auth.SetAuthUser(singleAccount?.AuthUser ?? AuthState.DefaultAuthUser, notify: false);
+                submittedGeneration = _auth.TrySetAuthUser(singleAccount?.AuthUser ?? AuthState.DefaultAuthUser, submittedGeneration.Value);
+                if (submittedGeneration is null) return;
 
                 // If there is only one account, try getting the data directly from it
                 if (singleAccount != null && !string.IsNullOrEmpty(singleAccount.Name))
@@ -444,11 +445,12 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
             if (string.IsNullOrEmpty(finalName) || (finalName.Equals("User", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(finalAvatar)))
             {
                 SetStatus(SL["Auth_ProfileLoadError_Message"], isError: true);
-                _auth.Logout();
+                await _auth.LogoutIfCurrentAsync(submittedGeneration.Value);
                 return;
             }
 
-            _auth.UpdateUserProfile(finalName, finalEmail, finalAvatar, finalGaiaId, forceNotify: true);
+            if (!_auth.TryPublishProfile(submittedGeneration.Value, new(finalName, finalEmail, finalAvatar, finalGaiaId), forceNotify: true))
+                return;
             authCompleted = true;
 
             SetStatus($"{SL["Dialog_Success"]}! {finalName}", isError: false);
@@ -458,13 +460,13 @@ public sealed partial class AuthDialogViewModel : ViewModelBase
         }
         catch (OperationCanceledException) when (_cts.IsCancellationRequested)
         {
-            if (savedCookies && !authCompleted && !wasAuthenticatedBefore)
-                _auth.Logout();
+            if (submittedGeneration.HasValue && !authCompleted && !wasAuthenticatedBefore)
+                await _auth.LogoutIfCurrentAsync(submittedGeneration.Value);
         }
         catch (Exception ex)
         {
-            if (savedCookies && !authCompleted && !wasAuthenticatedBefore)
-                _auth.Logout();
+            if (submittedGeneration.HasValue && !authCompleted && !wasAuthenticatedBefore)
+                await _auth.LogoutIfCurrentAsync(submittedGeneration.Value);
             SetStatus(SL["Dialog_Error_Title"] + ": " + ex.Message, isError: true);
         }
         finally

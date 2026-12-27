@@ -45,29 +45,40 @@ public sealed class NTokenDecryptor : BaseYoutubeDecryptor
             return cached;
         }
 
-        if (!JsService.IsInitialized)
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            OnComplexDecryptionStarted?.Invoke(contextId);
-            await JsService.EnsureInitializedAsync(ct).ConfigureAwait(false);
+            if (!JsService.IsInitialized)
+            {
+                OnComplexDecryptionStarted?.Invoke(contextId);
+                await JsService.EnsureInitializedAsync(ct).ConfigureAwait(false);
+            }
+
+            var result = await JsService.CallAsync("n", nToken, ct).ConfigureAwait(false);
+
+            if (ValidateResult(result, nToken))
+            {
+                Cache.Set(nToken, result!);
+                DecryptedTokens.TryAdd(result!, 0);
+                return result!;
+            }
+
+            // null = solver is broken (not just invalid output) — bytecode for the current player version
+            // is incompatible with YouTube's current algorithm. Purge disk artifacts and retry once on fresh base.js.
+            if (result is null)
+            {
+                JsService.InvalidatePlayerContextAndBytecode();
+                if (attempt == 0)
+                {
+                    Log.Warn($"[NToken] Solver returned null for '{Truncate(nToken)}', retrying once with refreshed player context");
+                    continue;
+                }
+            }
+
+            break;
         }
 
-        var result = await JsService.CallAsync("n", nToken, ct).ConfigureAwait(false);
-
-        if (ValidateResult(result, nToken))
-        {
-            Cache.Set(nToken, result!);
-            DecryptedTokens.TryAdd(result!, 0);
-            return result!;
-        }
-
-        // null = solver is broken (not just invalid output) — bytecode for the current player version
-        // is incompatible with YouTube's current algorithm. Purging disk artifacts so that
-        // the next GetOrLoadAsync fetches a fresh base.js instead of re-reading the .bin.
-        if (result is null)
-            JsService.InvalidatePlayerContextAndBytecode();
-
-        Log.Warn($"[NToken] Validation failed for '{Truncate(nToken)}', returning original");
-        return nToken;
+        Log.Error($"[NToken] Failed to decrypt n-token '{Truncate(nToken)}' — refusing to return encrypted token");
+        throw new InvalidOperationException($"[NToken] Failed to decrypt n-token '{Truncate(nToken)}'.");
     }
 
     /// <inheritdoc cref="DecryptAsync(string, string, CancellationToken)"/>

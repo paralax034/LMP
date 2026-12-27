@@ -19,16 +19,22 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
     private static readonly Lock _stateLock = new();
 
     /// <summary>
-    /// Number of ANDROID_VR BotDetection failures in the current session.
-    /// Used to skip a client consistently blocked by the server,
-    /// avoiding lost time on a roundtrip (~700 ms) during each force-refresh.
-    /// Reset on a successful ANDROID_VR response or explicit call to <see cref="ResetBotDetectionState"/>.
+    /// Per-client BotDetection failures for guest/unauthenticated fallback clients
+    /// (ANDROID_VR, TVHTML5, VISIONOS). Avoids wasting RTT and global throttle sleep
+    /// on clients consistently rejected on VPN exit nodes.
+    /// Reset on a successful response for that client or explicit call to <see cref="ResetBotDetectionState"/>.
     /// </summary>
-    private static volatile int _androidVrSessionBotDetections;
-    private static DateTime _androidVrLastBotDetection = DateTime.MinValue;
+    private static readonly Dictionary<string, (int Count, DateTime LastUtc)> _guestClientBotDetections =
+        new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Quarantine duration for the ANDROID_VR client after BotDetection (2 hours, reset on network/account change).</summary>
-    private const int AndroidVrCooldownSeconds = 7_200;
+    /// <summary>Quarantine duration for guest clients after BotDetection (2 hours, reset on network/account change).</summary>
+    private const int GuestClientCooldownSeconds = 7_200;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsGuestBotCooldownClient(string clientName) =>
+        clientName is YoutubeClientNames.AndroidVr
+            or YoutubeClientNames.TvSamsung
+            or YoutubeClientNames.VisionOs;
 
     /// <summary>Consecutive BotDetection error threshold to trigger a global cooldown.</summary>
     private const int BotDetectionCooldownThreshold = 3;
@@ -78,8 +84,7 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
         lock (_stateLock)
         {
             _consecutiveFailures = 0;
-            _androidVrSessionBotDetections = 0;
-            _androidVrLastBotDetection = DateTime.MinValue;
+            _guestClientBotDetections.Clear();
             _lastBotDetection = DateTime.MinValue;
             Log.Info("[VideoController] Bot detection state reset");
         }
@@ -174,7 +179,7 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
 
         var visitorData = await YoutubeClientUtils.EnsureVisitorDataAsync(ct: cancellationToken).ConfigureAwait(false);
 
-        if (signatureTimestamp == null && clientName is YoutubeClientNames.Web or YoutubeClientNames.WebRemix or YoutubeClientNames.Tv)
+        if (signatureTimestamp == null && clientName is YoutubeClientNames.Web or YoutubeClientNames.WebRemix or YoutubeClientNames.Tv or YoutubeClientNames.TvSamsung)
         {
             signatureTimestamp = await ResolveSignatureTimestampAsync(cancellationToken);
         }
@@ -182,7 +187,7 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
         var playerUrl = YoutubeClientUtils.GetPlayerEndpoint(clientName);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, playerUrl);
-        YoutubeClientUtils.ConfigurePlayerRequest(request, clientName);
+        YoutubeClientUtils.ConfigurePlayerRequest(request, clientName, visitorData);
 
         // The player strictly requires invariant English for deterministic parsing
         // of publish dates ("3 days ago") and textual block reasons (Bot Detection / Age Gate).
@@ -192,11 +197,18 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
         bool isMobileClient = clientName is YoutubeClientNames.AndroidVr or
                               YoutubeClientNames.AndroidMusic or
                               YoutubeClientNames.Ios or
+                              YoutubeClientNames.VisionOs or
+                              YoutubeClientNames.TvSamsung or
                               YoutubeClientNames.Tv or
                               YoutubeClientNames.AndroidTestSuite;
 
         request.Options.Set(YoutubeHttpHandler.IsPlayerContext, true);
         request.Options.Set(YoutubeHttpHandler.IsMobileClient, isMobileClient);
+        if (!string.IsNullOrEmpty(visitorData)
+            && clientName is YoutubeClientNames.Web or YoutubeClientNames.WebRemix or YoutubeClientNames.TvSamsung)
+        {
+            request.Options.Set(YoutubeHttpHandler.VisitorDataKey, visitorData);
+        }
 
         string jsonBody = YoutubeClientUtils.GeneratePlayerContextForClient(
             clientName, videoId.Value, visitorData, signatureTimestamp);
@@ -358,9 +370,9 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
 
     private static void TrackBotDetection(PlayerResponse response, string clientName)
     {
-        // ANDROID_VR is isolated with its own 300-second cooldown.
-        // We do not inflate global throttling because of it, otherwise WEB_REMIX will artificially delay by 1-5 sec.
-        if (string.Equals(clientName, YoutubeClientNames.AndroidVr, StringComparison.OrdinalIgnoreCase))
+        // Guest/unauthenticated clients (ANDROID_VR, TVHTML5, VISIONOS) have their own per-client
+        // cooldowns. Never inflate global throttling because of them, otherwise WEB_REMIX sleeps 300-900 ms.
+        if (IsGuestBotCooldownClient(clientName))
             return;
 
         if (IsBotDetectionResponse(response))
@@ -423,9 +435,9 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
         bool forceMobilePriority = false,
         IReadOnlyList<string>? excludedClients = null)
     {
-        // If VPN is active and authenticated (or BotGuard is already warmed up to 2ms fast-mint),
-        // route immediately through WEB_REMIX, except during forced refresh after a series of CDN 403s.
-        bool useWebPriority = !forceMobilePriority && (preferWebRemix || (isAuthenticated && YoutubeClientUtils.IsVpnActive));
+        // Default chain puts TVHTML5 -> VISIONOS first (no PoToken) even on VPN.
+        // WEB_REMIX is placed first only when explicitly requested via preferWebRemix.
+        bool useWebPriority = !forceMobilePriority && preferWebRemix;
 
         // After CDN 403, clients with rejected URLs are excluded, ANDROID_VR moves to the end of the chain.
         // excludedClients != null indicates a request after CDN 403. Even if empty (URL client unrecognised),
@@ -457,28 +469,25 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
 
         foreach (var clientName in clients)
         {
-            // Skip client if it has already triggered BotDetection in the current session.
-            // Prevents ~700 ms delay before falling back to WEB_REMIX.
-            bool skipAndroidVr = false;
-            if (string.Equals(clientName, YoutubeClientNames.AndroidVr, StringComparison.Ordinal)
-                && _androidVrSessionBotDetections > 0)
+            // Skip guest clients already in BotDetection cooldown for this session.
+            int remainingSec = 0;
+            if (IsGuestBotCooldownClient(clientName))
             {
                 lock (_stateLock)
                 {
-                    skipAndroidVr = (DateTime.UtcNow - _androidVrLastBotDetection).TotalSeconds < AndroidVrCooldownSeconds;
+                    if (_guestClientBotDetections.TryGetValue(clientName, out var entry))
+                    {
+                        double elapsedSec = (DateTime.UtcNow - entry.LastUtc).TotalSeconds;
+                        if (elapsedSec < GuestClientCooldownSeconds)
+                            remainingSec = GuestClientCooldownSeconds - (int)elapsedSec;
+                    }
                 }
             }
 
-            if (skipAndroidVr)
+            if (remainingSec > 0)
             {
-                int remainingSec;
-                lock (_stateLock)
-                {
-                    remainingSec = AndroidVrCooldownSeconds - (int)(DateTime.UtcNow - _androidVrLastBotDetection).TotalSeconds;
-                }
-
-                Log.Debug($"[VideoController] [{videoId}] ANDROID_VR skipped (BotDetection active, {remainingSec}s cooldown remaining)");
-                errors.Add("ANDROID_VR: SKIPPED_BOT_DETECTION_COOLDOWN");
+                Log.Debug($"[VideoController] [{videoId}] {clientName} skipped (BotDetection active, {remainingSec}s cooldown remaining)");
+                errors.Add($"{clientName}: SKIPPED_BOT_DETECTION_COOLDOWN");
                 hasNonNetworkFailure = true;
                 continue;
             }
@@ -489,13 +498,16 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
 
                 if (response.IsPlayable && HasPlayableAudioStream(response))
                 {
-                    // Successful ANDROID_VR response — block lifted, RESET counter
-                    if (string.Equals(clientName, YoutubeClientNames.AndroidVr, StringComparison.Ordinal)
-                        && _androidVrSessionBotDetections > 0)
+                    // Successful guest response — clear its per-client cooldown.
+                    if (IsGuestBotCooldownClient(clientName))
                     {
-                        _androidVrSessionBotDetections = 0;
-                        _androidVrLastBotDetection = DateTime.MinValue;
-                        Log.Debug("[VideoController] ANDROID_VR bot detection counter reset on success");
+                        bool cleared;
+                        lock (_stateLock)
+                        {
+                            cleared = _guestClientBotDetections.Remove(clientName);
+                        }
+                        if (cleared)
+                            Log.Debug($"[VideoController] {clientName} bot detection counter reset on success");
                     }
 
                     Log.Info($"[VideoController] [{videoId}] SUCCESS with {clientName}");
@@ -525,15 +537,18 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
             {
                 if (ex.Reason == LoginRequiredReason.BotDetection)
                 {
-                    // ANDROID_VR BotDetection Tracking
-                    if (string.Equals(clientName, YoutubeClientNames.AndroidVr, StringComparison.Ordinal))
+                    // Per-client BotDetection cooldown for guest fallback clients.
+                    if (IsGuestBotCooldownClient(clientName))
                     {
-                        Interlocked.Increment(ref _androidVrSessionBotDetections);
+                        int count;
                         lock (_stateLock)
                         {
-                            _androidVrLastBotDetection = DateTime.UtcNow;
+                            count = _guestClientBotDetections.TryGetValue(clientName, out var prev)
+                                ? prev.Count + 1
+                                : 1;
+                            _guestClientBotDetections[clientName] = (count, DateTime.UtcNow);
                         }
-                        Log.Warn($"[VideoController] ANDROID_VR hit bot detection ({_androidVrSessionBotDetections}). Entering {AndroidVrCooldownSeconds}s cooldown.");
+                        Log.Warn($"[VideoController] {clientName} hit bot detection ({count}). Entering {GuestClientCooldownSeconds}s cooldown.");
                     }
 
                     errors.Add($"{clientName}: BOT_DETECTION (LOGIN_REQUIRED)");

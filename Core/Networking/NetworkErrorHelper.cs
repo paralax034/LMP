@@ -1,4 +1,7 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Authentication;
+using LMP.Core.Audio.Helpers;
 using LMP.Core.Youtube.Exceptions;
 
 namespace LMP.Core.Networking;
@@ -10,18 +13,13 @@ namespace LMP.Core.Networking;
 public static class NetworkErrorHelper
 {
     /// <summary>
-    /// Walks the exception chain to the innermost cause and returns a compact,
-    /// log-friendly reason string including <see cref="System.Net.Sockets.SocketError"/>
-    /// and HTTP status when available. Intended for DPI/RST vs timeout disambiguation.
+    /// Returns only typed transport metadata, never arbitrary exception text (which may contain private data).
     /// </summary>
-    /// <param name="exception">Exception to inspect.</param>
-    /// <returns>Compact reason, e.g. <c>socket/ConnectionReset</c> or <c>http/403</c>.</returns>
     public static string DescribeTransportFailure(Exception? exception)
     {
-        if (exception is null)
-            return "none";
+        if (exception is null) return "none";
 
-        System.Net.Sockets.SocketException? socketEx = null;
+        SocketException? socketEx = null;
         HttpRequestException? httpEx = null;
         IOException? ioEx = null;
 
@@ -29,7 +27,7 @@ public static class NetworkErrorHelper
         {
             switch (current)
             {
-                case System.Net.Sockets.SocketException se:
+                case SocketException se:
                     socketEx = se;
                     break;
                 case HttpRequestException he:
@@ -43,111 +41,86 @@ public static class NetworkErrorHelper
 
         if (socketEx is not null)
             return $"socket/{socketEx.SocketErrorCode} ({(int)socketEx.SocketErrorCode})";
-
         if (httpEx is { StatusCode: { } status })
             return $"http/{(int)status}";
-
+        if (IsTimeoutFailure(exception))
+            return "timeout";
+        if (IsSslOrTlsHandshakeFailure(exception))
+            return "tls/handshake";
+        if (httpEx is not null)
+            return $"http/{httpEx.HttpRequestError}";
         if (ioEx is not null)
-            return $"io/{Truncate(ioEx.Message, 80)}";
+            return $"io/{ioEx.GetType().Name}";
 
-        return $"{exception.GetType().Name}/{Truncate(exception.Message, 80)}";
+        return exception.GetType().Name;
+    }
 
-        static string Truncate(string s, int max)
-            => s.Length <= max ? s : s[..max];
+    /// <summary>Recognizes explicit timeout evidence without guessing from exception messages.</summary>
+    internal static bool IsTimeoutFailure(Exception? exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is YoutubeNetworkException typed)
+            {
+                if (typed.IsTimeout) return true;
+            }
+            else if (current is TimeoutException
+                or SocketException { SocketErrorCode: SocketError.TimedOut }
+                or WebException { Status: WebExceptionStatus.Timeout })
+            {
+                return true;
+            }
+
+            if (current is AggregateException aggregate)
+            {
+                foreach (var inner in aggregate.InnerExceptions)
+                    if (IsTimeoutFailure(inner)) return true;
+
+                return false;
+            }
+        }
+
+        return false;
     }
 
     /// <summary>
-    /// Checks if the exception is a pure user-initiated cancellation.
-    /// <para>
-    /// Returns <c>false</c> for HTTP timeouts (<see cref="TaskCanceledException"/>
-    /// with <c>CancellationToken.IsCancellationRequested == false</c>),
-    /// network I/O errors, and <see cref="YoutubeNetworkException"/>.
-    /// </para>
+    /// Checks for token-backed cancellation without misclassifying an explicit timeout.
+    /// The caller token, when known, should be checked separately.
     /// </summary>
-    /// <param name="exception">Exception to evaluate.</param>
-    /// <returns><c>true</c> if it is a pure user cancellation; <c>false</c> if it is a network/timeout error.</returns>
     public static bool IsCancellationLike(Exception? exception) =>
-        Audio.Helpers.CancellationHelper.IsUserCancellation(exception);
+        CancellationHelper.IsUserCancellation(exception);
 
     /// <summary>
-    /// Checks if the exception is caused by an SSL/TLS handshake failure or a connection reset
-    /// (common in DPI/firewall blocking).
+    /// Checks for an actual TLS/SSL failure reported by a typed exception.
+    /// A generic timeout, reset, or connection refusal does not establish a handshake failure.
     /// </summary>
-    /// <param name="exception">Exception to evaluate.</param>
-    /// <returns><c>true</c> if DPI/handshake/timeout block is detected; otherwise <c>false</c>.</returns>
     public static bool IsSslOrTlsHandshakeFailure(Exception? exception)
     {
-        if (exception is null)
-            return false;
-
-        if (exception is YoutubeNetworkException { IsSslFailure: true })
-            return true;
-
-        for (var current = exception; current != null; current = current.InnerException)
+        for (var current = exception; current is not null; current = current.InnerException)
         {
-            if (current is YoutubeNetworkException { IsSslFailure: true })
-                return true;
+            if (current is YoutubeNetworkException typed)
+                return typed.IsSslFailure;
 
-            if (current is AuthenticationException or TimeoutException)
-                return true;
-
-            if (current is AggregateException agg)
-            {
-                var inners = agg.InnerExceptions;
-                for (int i = 0; i < inners.Count; i++)
-                {
-                    if (IsSslOrTlsHandshakeFailure(inners[i]))
-                        return true;
-                }
-            }
-
-            if (current is IOException ioEx)
-            {
-                var msg = ioEx.Message;
-                if (msg.Contains("Authentication failed", StringComparison.OrdinalIgnoreCase) ||
-                    msg.Contains("handshake failed", StringComparison.OrdinalIgnoreCase) ||
-                    msg.Contains("closed the transport stream", StringComparison.OrdinalIgnoreCase) ||
-                    msg.Contains("unexpected packet format", StringComparison.OrdinalIgnoreCase) ||
-                    msg.Contains("decryption operation failed", StringComparison.OrdinalIgnoreCase) ||
-                    msg.Contains("Connection reset", StringComparison.OrdinalIgnoreCase) ||
-                    msg.Contains("Connection timed out", StringComparison.OrdinalIgnoreCase) ||
-                    msg.Contains("Response ended prematurely", StringComparison.OrdinalIgnoreCase) ||
-                    msg.Contains("EnsureFullTlsFrame", StringComparison.Ordinal))
-                {
-                    return true;
-                }
-            }
-
-            if (current is System.Net.Sockets.SocketException sockEx)
-            {
-                if (sockEx.SocketErrorCode is
-                    System.Net.Sockets.SocketError.ConnectionReset or
-                    System.Net.Sockets.SocketError.TimedOut or
-                    System.Net.Sockets.SocketError.ConnectionAborted or
-                    System.Net.Sockets.SocketError.ConnectionRefused)
-                {
-                    return true;
-                }
-            }
-
-            if (current is System.Net.WebException webEx &&
-                webEx.Status == System.Net.WebExceptionStatus.SecureChannelFailure)
+            if (current is AuthenticationException
+                or HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError }
+                or WebException { Status: WebExceptionStatus.SecureChannelFailure or WebExceptionStatus.TrustFailure })
             {
                 return true;
             }
 
-            var rawMsg = current.Message;
-            if (!string.IsNullOrEmpty(rawMsg))
+            if (current is TimeoutException
+                or SocketException { SocketErrorCode: SocketError.TimedOut }
+                or WebException { Status: WebExceptionStatus.Timeout })
             {
-                var span = rawMsg.AsSpan();
-                if (span.Contains("SSL".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-                    span.Contains("TLS".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-                    span.Contains("secure channel".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-                    span.Contains("authentication".AsSpan(), StringComparison.OrdinalIgnoreCase) ||
-                    span.Contains("EnsureFullTlsFrame".AsSpan(), StringComparison.Ordinal))
-                {
-                    return true;
-                }
+                return false;
+            }
+
+            if (current is AggregateException aggregate)
+            {
+                foreach (var inner in aggregate.InnerExceptions)
+                    if (IsSslOrTlsHandshakeFailure(inner)) return true;
+
+                return false;
             }
         }
 

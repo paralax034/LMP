@@ -714,17 +714,38 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         }
     }
 
+    private static bool IsMismatchedStream(AudioCacheEntry entry, string url, long contentLength) =>
+        HasDifferentStreamItag(entry.OriginalUrl, url)
+        || (entry.TotalSize > 0 && contentLength > 0 && entry.TotalSize != contentLength);
+
     internal void RemoveMismatchedStream(string cacheKey, string url, long contentLength)
     {
-        if (!_entries.TryGetValue(cacheKey, out var entry)
-            || (!HasDifferentStreamItag(entry.OriginalUrl, url)
-                && (entry.TotalSize <= 0 || contentLength <= 0 || entry.TotalSize == contentLength)))
+        if (!_entries.TryGetValue(cacheKey, out var entry) || !IsMismatchedStream(entry, url, contentLength))
             return;
 
         if (TryGetFileHandle(cacheKey) is { } handle && (handle.LeaseCount > 0 || handle.ActiveIoCount > 0))
             throw new IOException("Cannot replace a stream cache entry while its previous source is active.");
 
         RemoveCache(cacheKey);
+    }
+
+    /// <summary>A same-key replacement waits for the actual file owners, not the pipeline's bounded teardown.</summary>
+    internal async ValueTask RemoveMismatchedStreamWhenIdleAsync(
+        string cacheKey, string url, long contentLength, CancellationToken ct)
+    {
+        while (_entries.TryGetValue(cacheKey, out var entry) && IsMismatchedStream(entry, url, contentLength))
+        {
+            ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var idle = TryGetFileHandle(cacheKey)?.WhenIdle() ?? Task.CompletedTask;
+            if (idle.IsCompletedSuccessfully)
+            {
+                // Keep the existing last-moment active-lease check if another independent owner appears.
+                RemoveMismatchedStream(cacheKey, url, contentLength);
+                return;
+            }
+            await idle.WaitAsync(ct).ConfigureAwait(false);
+        }
     }
 
     private void RemoveCache(string cacheKey) => RemoveCacheCore(cacheKey, saveIndex: true);
@@ -2020,6 +2041,15 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
             get { lock (_lock) return _handle is null or { IsClosed: true }; }
         }
 
+        public Task WhenIdle()
+        {
+            lock (_lock)
+            {
+                if (_leaseCount == 0 && ActiveIoCount == 0) return Task.CompletedTask;
+                return (_quiescenceWaiter ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            }
+        }
+
         public void AddLease()
         {
             lock (_lock) _leaseCount++;
@@ -2062,26 +2092,26 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
             }
         }
 
-private void TryCloseIfQuiescent()
-{
-    if (_leaseCount > 0 || _activeIoCount > 0) return;
+        private void TryCloseIfQuiescent()
+        {
+            if (_leaseCount > 0 || _activeIoCount > 0) return;
 
-    var waiter = _quiescenceWaiter;
-    _quiescenceWaiter = null;
+            var waiter = _quiescenceWaiter;
+            _quiescenceWaiter = null;
 
-    if (_handle is { IsClosed: false })
-    {
-        try { _handle.Dispose(); } catch { }
-        _handle = null;
-    }
+            if (_handle is { IsClosed: false })
+            {
+                try { _handle.Dispose(); } catch { }
+                _handle = null;
+            }
 
-    if (_deleteOnClose)
-    {
-        try { if (File.Exists(_filePath)) File.Delete(_filePath); } catch { }
-    }
+            if (_deleteOnClose)
+            {
+                try { if (File.Exists(_filePath)) File.Delete(_filePath); } catch { }
+            }
 
-    waiter?.TrySetResult();
-}
+            waiter?.TrySetResult();
+        }
 
         public void MarkForDeleteOnClose()
         {

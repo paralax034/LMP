@@ -15,12 +15,12 @@ public abstract class ClientDelegatingHandler(HttpClient http, bool disposeClien
         // in order to pass the request from one HttpClient to another.
         using var clonedRequest = request.Clone();
 
-        return await http.SendAsync(
-            clonedRequest,
-            HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken
-        );
+        return await SendPreparedAsync(clonedRequest, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>Sends a new, caller-owned attempt without cloning a previously cloned request.</summary>
+    protected Task<HttpResponseMessage> SendPreparedAsync(HttpRequestMessage request, CancellationToken ct) =>
+        http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
 
     protected override void Dispose(bool disposing)
     {

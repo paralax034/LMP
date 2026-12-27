@@ -25,6 +25,8 @@ internal static unsafe partial class QuickJsNative
         0x0008;  // BOM
 #endif
 
+    private static int _userAgentSynced;
+
     /// <summary>
     /// Bridge ABI version. Used to invalidate bytecode cache on updates.
     /// </summary>
@@ -118,12 +120,25 @@ internal static unsafe partial class QuickJsNative
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void qjs_set_user_agent(string? userAgent);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static partial IntPtr qjs_create_context_ex(
+        string script, byte** outBytecode, nuint* outBytecodeLen);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr qjs_create_context_minimal_ex(
         string script, byte** outBytecode, nuint* outBytecodeLen);
 
     [LibraryImport(LibName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static partial IntPtr qjs_create_context_from_bytecode(byte* bytecode, nuint len);
+
+    [LibraryImport(LibName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr qjs_create_context_minimal_from_bytecode(byte* bytecode, nuint len);
 
     [LibraryImport(LibName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -160,6 +175,29 @@ internal static unsafe partial class QuickJsNative
     // --- Public managed API ---
 
     /// <summary>
+    /// Synchronizes the native BotGuard VM User-Agent string with C#.
+    /// </summary>
+    public static void SetUserAgent(string? userAgent)
+    {
+        try
+        {
+            qjs_set_user_agent(userAgent);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[QuickJsNative] SetUserAgent failed: {ex.Message}");
+        }
+    }
+
+    internal static void EnsureUserAgentSynced()
+    {
+        if (Interlocked.CompareExchange(ref _userAgentSynced, 1, 0) == 0)
+        {
+            SetUserAgent(Utils.YoutubeClientUtils.UaWeb);
+        }
+    }
+
+    /// <summary>
     /// Creates a persistent QuickJS context, executing the script exactly once.
     /// </summary>
     public static IntPtr CreateContext(string script)
@@ -169,6 +207,7 @@ internal static unsafe partial class QuickJsNative
 #if DEBUG
             VerifyExpectedBridgeLoaded();
 #endif
+            EnsureUserAgentSynced();
 
             var handle = qjs_create_context(script);
             if (handle == IntPtr.Zero)
@@ -189,7 +228,17 @@ internal static unsafe partial class QuickJsNative
     /// </summary>
     /// <param name="script">JavaScript source code.</param>
     /// <returns>A tuple containing a handle to the native context and a serialized bytecode byte array.</returns>
-    public static unsafe (IntPtr Handle, byte[]? Bytecode) CreateContextWithBytecode(string script)
+    public static (IntPtr Handle, byte[]? Bytecode) CreateContextWithBytecode(string script) =>
+        CreateContextWithBytecodeCore(script, minimal: false);
+
+    /// <summary>
+    /// Creates a minimal QuickJS context (no DOM/BOM, 16 MB memory limit) and returns compiled bytecode.
+    /// Intended for isolated cipher/n-token solvers.
+    /// </summary>
+    public static (IntPtr Handle, byte[]? Bytecode) CreateMinimalContextWithBytecode(string script) =>
+        CreateContextWithBytecodeCore(script, minimal: true);
+
+    private static unsafe (IntPtr Handle, byte[]? Bytecode) CreateContextWithBytecodeCore(string script, bool minimal)
     {
         if (string.IsNullOrEmpty(script)) return (IntPtr.Zero, null);
 
@@ -202,7 +251,9 @@ internal static unsafe partial class QuickJsNative
 #if DEBUG
             VerifyExpectedBridgeLoaded();
 #endif
-            handle = qjs_create_context_ex(script, &bcPtr, &bcLen);
+            handle = minimal
+                ? qjs_create_context_minimal_ex(script, &bcPtr, &bcLen)
+                : qjs_create_context_ex(script, &bcPtr, &bcLen);
 
             byte[]? bytecode = null;
             if (bcPtr != null && bcLen > 0)
@@ -218,7 +269,7 @@ internal static unsafe partial class QuickJsNative
         }
         catch (Exception ex)
         {
-            Log.Error($"[QuickJsNative] CreateContextWithBytecode failed: {ex.Message}");
+            Log.Error($"[QuickJsNative] {(minimal ? "CreateMinimalContextWithBytecode" : "CreateContextWithBytecode")} failed: {ex.Message}");
             if (handle != IntPtr.Zero)
             {
                 DestroyContext(handle);
@@ -236,7 +287,16 @@ internal static unsafe partial class QuickJsNative
     /// </summary>
     /// <param name="bytecode">Compiled QuickJS bytecode.</param>
     /// <returns>Handle to the native context or IntPtr.Zero.</returns>
-    public static IntPtr CreateContextFromBytecode(byte[] bytecode)
+    public static IntPtr CreateContextFromBytecode(byte[] bytecode) =>
+        CreateContextFromBytecodeCore(bytecode, minimal: false);
+
+    /// <summary>
+    /// Creates a minimal QuickJS context (no DOM/BOM, 16 MB memory limit) directly from compiled bytecode.
+    /// </summary>
+    public static IntPtr CreateMinimalContextFromBytecode(byte[] bytecode) =>
+        CreateContextFromBytecodeCore(bytecode, minimal: true);
+
+    private static IntPtr CreateContextFromBytecodeCore(byte[] bytecode, bool minimal)
     {
         if (bytecode == null || bytecode.Length == 0) return IntPtr.Zero;
 
@@ -247,15 +307,17 @@ internal static unsafe partial class QuickJsNative
 #endif
             fixed (byte* ptr = bytecode)
             {
-                var handle = qjs_create_context_from_bytecode(ptr, (nuint)bytecode.Length);
+                var handle = minimal
+                    ? qjs_create_context_minimal_from_bytecode(ptr, (nuint)bytecode.Length)
+                    : qjs_create_context_from_bytecode(ptr, (nuint)bytecode.Length);
                 if (handle == IntPtr.Zero)
-                    Log.Error("[QuickJsNative] CreateContextFromBytecode failed");
+                    Log.Error($"[QuickJsNative] {(minimal ? "CreateMinimalContextFromBytecode" : "CreateContextFromBytecode")} failed");
                 return handle;
             }
         }
         catch (Exception ex)
         {
-            Log.Error($"[QuickJsNative] CreateContextFromBytecode failed: {ex.Message}");
+            Log.Error($"[QuickJsNative] {(minimal ? "CreateMinimalContextFromBytecode" : "CreateContextFromBytecode")} failed: {ex.Message}");
             return IntPtr.Zero;
         }
     }

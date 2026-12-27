@@ -35,6 +35,7 @@ internal sealed partial class CachingStreamSource
     {
         lock (_epochLock)
         {
+            if (_disposed) return new CancellationToken(canceled: true);
             var oldCts = _downloadCts;
 
             _downloadCts = _lifetimeCts != null
@@ -93,8 +94,17 @@ internal sealed partial class CachingStreamSource
     /// <summary>Common dispose preamble: unblocking gates, canceling epoch + lifetime.</summary>
     private void BeginDispose()
     {
+        // Stop decoder reads before waiting for their ownership of the parser and cache lease.
+        _readStream?.Dispose();
         _suspendGate.Set();
         _playbackGate.Set();
+
+        lock (_continuationLock)
+        {
+            var tcs = _continuationUrlTcs;
+            _continuationUrlTcs = null;
+            tcs?.TrySetResult(null);
+        }
 
         CancellationTokenSource? downloadCtsToDispose;
 
@@ -137,15 +147,7 @@ internal sealed partial class CachingStreamSource
         {
         }
 
-        _readStream?.Dispose();
-        DisposeAllRamChunks();
-
-        lock (_continuationLock)
-        {
-            var tcs = _continuationUrlTcs;
-            _continuationUrlTcs = null;
-            tcs?.TrySetResult(null);
-        }
+        _ramCache.DisposeAll();
 
         try
         {
@@ -157,93 +159,54 @@ internal sealed partial class CachingStreamSource
 
         _suspendGate.Set();
         _playbackGate.Set();
-
-        if (_leaseAcquired)
-            _cacheManager.ReleaseLease(_cacheKey);
     }
 
-    /// <summary>Disposes all blocks in the RAM cache.</summary>
-    private void DisposeAllRamChunks() => _ramCache.DisposeAll();
+    private void FinishDispose()
+    {
+        try
+        {
+            try
+            {
+                try { _parser?.Dispose(); }
+                finally { DisposeSharedResources(); }
+            }
+            finally
+            {
+                if (_leaseAcquired) _cacheManager.ReleaseLease(_cacheKey);
+            }
+            _cleanupComplete.TrySetResult();
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[CachingSource] Final cleanup failed: {ex.Message}");
+            _cleanupComplete.TrySetException(ex);
+            _ = _cleanupComplete.Task.Exception; // Synchronous disposal may have no waiter.
+        }
+    }
 
     /// <inheritdoc/>
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        BeginDispose();
-        _parser?.Dispose();
-        DrainPendingDiskWritesSync();
-        DisposeSharedResources();
+        lock (_epochLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+        try { BeginDispose(); }
+        finally { _resourceUsers.Close(FinishDispose); }
     }
 
     /// <inheritdoc/>
     public async ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        BeginDispose();
-
-        if (_preloadTask != null)
+        Dispose();
+        try
         {
-            try
-            {
-                await _preloadTask
-                    .WaitAsync(TimeSpan.FromMilliseconds(PreloadTaskDisposeWaitTimeoutMs))
-                    .ConfigureAwait(false);
-            }
-            catch
-            {
-            }
+            await _cleanupComplete.Task.WaitAsync(TimeSpan.FromMilliseconds(DisposeDrainWaitMs)).ConfigureAwait(false);
         }
-
-        if (Volatile.Read(ref _pendingDiskWrites) > 0)
+        catch (TimeoutException)
         {
-            await DrainPendingDiskWritesAsync().ConfigureAwait(false);
-            await Task.Delay(DisposalDelayMs).ConfigureAwait(false);
-        }
-
-        if (_parser != null)
-            await _parser.DisposeAsync().ConfigureAwait(false);
-
-        DisposeSharedResources();
-    }
-
-    // --- Drain ---
-
-    /// <summary>
-    /// Awaits completion of all background disk-write operations before releasing the lease.
-    /// </summary>
-    private async Task DrainPendingDiskWritesAsync()
-    {
-        const int maxWaitMs = 2000;
-        const int pollIntervalMs = 25;
-        int elapsed = 0;
-
-        while (Volatile.Read(ref _pendingDiskWrites) > 0 && elapsed < maxWaitMs)
-        {
-            await Task.Delay(pollIntervalMs).ConfigureAwait(false);
-            elapsed += pollIntervalMs;
-        }
-
-        int remaining = Volatile.Read(ref _pendingDiskWrites);
-        if (remaining > 0)
-            Log.Warn(
-                $"[CachingSource] {remaining} pending disk writes not drained within {maxWaitMs}ms");
-    }
-
-    /// <summary>Sync fallback for draining pending writes.</summary>
-    private void DrainPendingDiskWritesSync()
-    {
-        const int maxWaitMs = 500;
-        const int pollIntervalMs = 10;
-        int elapsed = 0;
-
-        while (Volatile.Read(ref _pendingDiskWrites) > 0 && elapsed < maxWaitMs)
-        {
-            Thread.Sleep(pollIntervalMs);
-            elapsed += pollIntervalMs;
+            // Do not hold the playback pipeline hostage to slow I/O. The last owner still performs cleanup.
         }
     }
 }

@@ -142,6 +142,7 @@ public sealed partial class AccountLanguageSettingsViewModel : ViewModelBase
     {
         if (!IsAuthenticated) return;
 
+        long generation = _auth.SessionGeneration;
         IsAccountLoading = true;
         try
         {
@@ -167,8 +168,10 @@ public sealed partial class AccountLanguageSettingsViewModel : ViewModelBase
             var selectedAccount = await _dialog.ShowAccountSelectionDialogAsync(accounts);
             if (selectedAccount == null) return;
 
-            _auth.SetAuthUser(selectedAccount.AuthUser);
-            _auth.UpdateUserProfile(selectedAccount.Name, selectedAccount.Email, selectedAccount.AvatarUrl, selectedAccount.GaiaId);
+            if (!_auth.TryPublishProfile(generation,
+                    new(selectedAccount.Name, selectedAccount.Email, selectedAccount.AvatarUrl, selectedAccount.GaiaId),
+                    selectedAuthUser: selectedAccount.AuthUser))
+                return;
 
             _youtube.ClearCache();
             RaiseAccountProperties();
@@ -209,14 +212,11 @@ public sealed partial class AccountLanguageSettingsViewModel : ViewModelBase
         IsAccountLoading = true;
         try
         {
-            var (name, email, avatar, gaiaId) = await _userData.GetAccountInfoAsync();
-            if (!string.IsNullOrEmpty(name))
-            {
-                _auth.UpdateUserProfile(name, email, avatar, gaiaId);
+            long generation = _auth.SessionGeneration;
+            // Validation already publishes the profile and account list together.
+            var (isValid, _, _) = await _auth.ValidateSessionAsync(expectedGeneration: generation);
+            if (isValid && generation == _auth.SessionGeneration)
                 RaiseAccountProperties();
-            }
-
-            _ = _userData.GetAvailableAccountsAsync();
         }
         catch (Exception ex)
         {
@@ -234,7 +234,7 @@ public sealed partial class AccountLanguageSettingsViewModel : ViewModelBase
         IsAccountLoading = true;
         try
         {
-            _auth.Logout();
+            await _auth.LogoutAsync();
             IsAuthenticated = _auth.IsAuthenticated;
             RaiseAccountProperties();
         }

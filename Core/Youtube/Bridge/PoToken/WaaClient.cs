@@ -48,26 +48,24 @@ internal static class WaaClient
         string[] payload = [RequestKey, botguardResponse];
         using var req = BuildRequest(GenerateItUrl, payload);
 
-        HttpResponseMessage resp;
         string json;
         try
         {
-            resp = await http.SendAsync(req, ct).ConfigureAwait(false);
-            json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            using var response = await http.SendAsync(req, ct).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                Log.Error($"[WaaClient] GenerateIT HTTP {(int)response.StatusCode}");
+                return null;
+            }
+            json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            Log.Error($"[WaaClient] GenerateIT HTTP failed: {ex.Message}");
+            Log.Error($"[WaaClient] GenerateIT HTTP failed: {ex.GetType().Name}");
             return null;
         }
 
-        if (!resp.IsSuccessStatusCode)
-        {
-            Log.Error($"[WaaClient] GenerateIT HTTP {(int)resp.StatusCode}: {Truncate(json, 200)}");
-            return null;
-        }
-
-        Log.Debug($"[WaaClient] GenerateIT raw response ({json.Length}ch): {Truncate(json, 120)}");
+        Log.Debug($"[WaaClient] Received response ({json.Length} chars)");
 
         return ParseIntegrityToken(json);
     }
@@ -175,27 +173,11 @@ internal static class WaaClient
 
             if (string.IsNullOrEmpty(program) || string.IsNullOrEmpty(globalName))
             {
-                Log.Error($"[WaaClient] Parse failed. " +
-                          $"Len={len}, Program={program?.Length ?? 0}ch, " +
-                          $"GlobalName='{globalName}', " +
-                          $"Hash={Truncate(interpreterHash)}, " +
-                          $"InlineScript={inlineScript?.Length ?? 0}ch, " +
-                          $"ScriptUrl={Truncate(scriptUrl)}");
-
-                // Debug: print array for diagnostics
-                for (int i = 0; i < Math.Min(len, 8); i++)
-                    Log.Debug($"[WaaClient] arr[{i}] = {arr[i].ValueKind}: {Truncate(arr[i].ToString(), 60)}");
-
+                Log.Error($"[WaaClient] Parse failed (fields={len}, programChars={program?.Length ?? 0}, inlineChars={inlineScript?.Length ?? 0})");
                 return null;
             }
 
-            var scriptType = inlineScript != null
-                ? $"INLINE({inlineScript.Length / 1024}KB)"
-                : scriptUrl != null ? $"URL({Truncate(scriptUrl)})" : "NONE";
-
-            Log.Info($"[WaaClient] Challenge OK. VM='{globalName}', " +
-                     $"Program={program.Length}ch, Script={scriptType}, " +
-                     $"Hash={Truncate(interpreterHash)}");
+            Log.Info($"[WaaClient] Response parsed (programChars={program.Length}, inlineChars={inlineScript?.Length ?? 0})");
 
             return new BotGuardChallenge
             {
@@ -208,7 +190,7 @@ internal static class WaaClient
         }
         catch (Exception ex)
         {
-            Log.Error($"[WaaClient] Parse error: {ex.Message}");
+            Log.Error($"[WaaClient] Parse error: {ex.GetType().Name}");
             return null;
         }
     }
@@ -226,7 +208,7 @@ internal static class WaaClient
             if (root.ValueKind != JsonValueKind.Array)
             {
                 Log.Error($"[WaaClient] GenerateIT: expected Array, got {root.ValueKind}. " +
-                          $"Raw: {Truncate(rawJson, 200)}");
+                          $"Length: {rawJson.Length} chars");
                 return null;
             }
 
@@ -272,19 +254,18 @@ internal static class WaaClient
             if (string.IsNullOrEmpty(effectiveToken))
             {
                 Log.Error($"[WaaClient] GenerateIT: both integrityToken and websafeFallbackToken are null. " +
-                          $"Raw: {Truncate(rawJson, 200)}");
+                          $"Length: {rawJson.Length} chars");
                 return null;
             }
 
             if (integrityToken is null)
             {
-                Log.Debug($"[WaaClient] GenerateIT: using websafeFallbackToken " +
-                          $"({Truncate(effectiveToken, 20)}...)");
+                Log.Debug("[WaaClient] Response used fallback");
             }
 
-            Log.Debug($"[WaaClient] GenerateIT parsed: token={Truncate(effectiveToken, 20)}, " +
-                      $"ttl={ttl}s, threshold={threshold}, " +
-                      $"isFallback={integrityToken is null}");
+            Log.Info($"[WaaClient] GenerateIT parsed: len={effectiveToken.Length}, " +
+                     $"ttl={ttl}s, threshold={threshold}, " +
+                     $"isFallback={integrityToken is null}");
 
             return new IntegrityTokenData
             {
@@ -296,8 +277,8 @@ internal static class WaaClient
         }
         catch (Exception ex)
         {
-            Log.Error($"[WaaClient] GenerateIT parse exception: {ex.Message}. " +
-                      $"Raw: {Truncate(rawJson, 200)}");
+            Log.Error($"[WaaClient] GenerateIT parse exception: {ex.GetType().Name}. " +
+                      $"Length: {rawJson.Length} chars");
             return null;
         }
     }
@@ -305,18 +286,19 @@ internal static class WaaClient
     /// <summary>
     /// Constructs a strongly typed, AOT-safe HTTP request with a JSON body without reflection.
     /// </summary>
-    private static HttpRequestMessage BuildRequest(string url, string[] payload)
+    internal static HttpRequestMessage BuildRequest(string url, string[] payload)
     {
         string json = JsonSerializer.Serialize(payload, AppJsonContext.Default.StringArray);
         var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
             Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json+protobuf")
         };
+        req.Headers.TryAddWithoutValidation("User-Agent", Utils.YoutubeClientUtils.UaWeb);
+        // Intentionally omit Origin/Referer: sending them on Waa/Create causes Google WAA to return
+        // stricter origin-bound challenges that yield webPoSignalOutput.length=0 in QuickJS.
         req.Headers.TryAddWithoutValidation("x-goog-api-key", ApiKey);
         req.Headers.TryAddWithoutValidation("x-user-agent", "grpc-web-javascript/0.1");
         return req;
     }
 
-    private static string Truncate(string? s, int len = 20) =>
-        s is null ? "null" : s.Length <= len ? s : string.Concat(s.AsSpan(0, len), "...");
 }

@@ -35,7 +35,8 @@ internal sealed class LocalFileSource : IAudioSource
     private IContainerParser? _parser;
     private long _positionMs;
     private bool _initialized;
-    private bool _disposed;
+    private int _disposeState;
+    private bool IsDisposed => Volatile.Read(ref _disposeState) != 0;
     private bool _leaseAcquired;
 
     /// <summary>
@@ -117,6 +118,8 @@ internal sealed class LocalFileSource : IAudioSource
     /// <inheritdoc/>
     public async ValueTask<bool> InitializeAsync(CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ct.ThrowIfCancellationRequested();
         if (_initialized) return true;
 
         try
@@ -236,7 +239,7 @@ internal sealed class LocalFileSource : IAudioSource
     /// </remarks>
     public ValueTask<AudioFrame?> ReadFrameAsync(CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
 
         var parser = _parser;
         if (!_initialized || parser == null)
@@ -375,6 +378,8 @@ internal sealed class LocalFileSource : IAudioSource
     /// <inheritdoc/>
     public ValueTask<bool> SeekAsync(long positionMs, CancellationToken ct = default)
     {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ct.ThrowIfCancellationRequested();
         if (_parser == null || _fileStream == null)
             return ValueTask.FromResult(false);
 
@@ -418,32 +423,46 @@ internal sealed class LocalFileSource : IAudioSource
     #region Dispose
 
     /// <inheritdoc/>
-    public void Dispose()
-    {
-        if (_disposed) return;
-        _disposed = true;
-
-        _parser?.Dispose();
-        _fileStream?.Dispose();
-
-        if (_leaseAcquired)
-            _cacheManager?.ReleaseLease(_cacheKey!);
-    }
+    public void Dispose() => DisposeCoreAsync(useAsync: false).AsTask().GetAwaiter().GetResult();
 
     /// <inheritdoc/>
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() => DisposeCoreAsync(useAsync: true);
+
+    private async ValueTask DisposeCoreAsync(bool useAsync)
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0) return;
 
-        if (_parser != null)
-            await _parser.DisposeAsync().ConfigureAwait(false);
-
-        if (_fileStream != null)
-            await _fileStream.DisposeAsync().ConfigureAwait(false);
-
-        if (_leaseAcquired)
-            _cacheManager?.ReleaseLease(_cacheKey!);
+        var parser = _parser;
+        _parser = null;
+        var stream = _fileStream;
+        _fileStream = null;
+        try
+        {
+            if (parser != null)
+            {
+                if (useAsync) await parser.DisposeAsync().ConfigureAwait(false);
+                else parser.Dispose();
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (stream != null)
+                {
+                    if (useAsync) await stream.DisposeAsync().ConfigureAwait(false);
+                    else stream.Dispose();
+                }
+            }
+            finally
+            {
+                if (_leaseAcquired)
+                {
+                    _leaseAcquired = false;
+                    _cacheManager?.ReleaseLease(_cacheKey!);
+                }
+            }
+        }
     }
 
     #endregion

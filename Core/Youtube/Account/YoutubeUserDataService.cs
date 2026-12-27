@@ -139,10 +139,8 @@ public partial class YoutubeUserDataService
     {
         if (!_auth.IsAuthenticated) return [];
 
-        if (_auth.State.CachedAccounts != null && _auth.State.CachedAccounts.Count > 0)
-        {
-            return _auth.State.CachedAccounts;
-        }
+        if (_auth.State.CachedAccounts is { Count: > 0 } cachedAccounts)
+            return cachedAccounts;
 
         var (isValid, error, _) = await _auth.ValidateSessionAsync().ConfigureAwait(false);
         if (!isValid)
@@ -163,7 +161,8 @@ public partial class YoutubeUserDataService
 
         await _auth.ValidateSessionAsync().ConfigureAwait(false);
 
-        return (_auth.State.UserName, _auth.State.UserEmail, _auth.State.AvatarUrl, _auth.State.ActiveGaiaId);
+        var state = _auth.State;
+        return (state.UserName, state.UserEmail, state.AvatarUrl, state.ActiveGaiaId);
     }
 
     #endregion

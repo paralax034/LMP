@@ -151,22 +151,27 @@ public static class StreamRefreshResilienceTests
     [TestMethod(TestCategory.Unit, "CDN 403 Fallback, Egress Tracker, Degraded Manifest & Download Bypass", Group = TestGroups.Network, Order = 33)]
     public static Task TestCdnForbiddenFallbackAndManifestGuardsAsync()
     {
-        // 1. CDN 403 fallback client exclusion order
+        // 1. CDN 403 fallback client exclusion order: TVHTML5 -> VISIONOS -> WEB -> WEB_REMIX -> ANDROID_VR
         var afterRemix = YoutubeClientUtils.GetStreamFallbackClientsAfterCdnForbidden([YoutubeClientNames.WebRemix]);
-        TestAssert.Equal(2, afterRemix.Length);
-        TestAssert.Equal(YoutubeClientNames.Web, afterRemix[0]);
-        TestAssert.Equal(YoutubeClientNames.AndroidVr, afterRemix[1]);
+        TestAssert.Equal(4, afterRemix.Length);
+        TestAssert.Equal(YoutubeClientNames.TvSamsung, afterRemix[0]);
+        TestAssert.Equal(YoutubeClientNames.VisionOs, afterRemix[1]);
+        TestAssert.Equal(YoutubeClientNames.Web, afterRemix[2]);
+        TestAssert.Equal(YoutubeClientNames.AndroidVr, afterRemix[3]);
 
         var afterVr = YoutubeClientUtils.GetStreamFallbackClientsAfterCdnForbidden([YoutubeClientNames.AndroidVr]);
-        TestAssert.Equal(YoutubeClientNames.Web, afterVr[0]);
-        TestAssert.Equal(YoutubeClientNames.WebRemix, afterVr[1]);
+        TestAssert.Equal(4, afterVr.Length);
+        TestAssert.Equal(YoutubeClientNames.TvSamsung, afterVr[0]);
+        TestAssert.Equal(YoutubeClientNames.VisionOs, afterVr[1]);
+        TestAssert.Equal(YoutubeClientNames.Web, afterVr[2]);
+        TestAssert.Equal(YoutubeClientNames.WebRemix, afterVr[3]);
 
-        var caseInsensitive = YoutubeClientUtils.GetStreamFallbackClientsAfterCdnForbidden(["web_remix", "web"]);
+        var caseInsensitive = YoutubeClientUtils.GetStreamFallbackClientsAfterCdnForbidden(["tvhtml5", "visionos", "web_remix", "web"]);
         TestAssert.Equal(1, caseInsensitive.Length);
         TestAssert.Equal(YoutubeClientNames.AndroidVr, caseInsensitive[0]);
 
         TestAssert.Equal(0, YoutubeClientUtils.GetStreamFallbackClientsAfterCdnForbidden(
-            [YoutubeClientNames.Web, YoutubeClientNames.WebRemix, YoutubeClientNames.AndroidVr]).Length);
+            [YoutubeClientNames.TvSamsung, YoutubeClientNames.VisionOs, YoutubeClientNames.Web, YoutubeClientNames.WebRemix, YoutubeClientNames.AndroidVr]).Length);
 
         // 2. Per-track CDN 403 client tracker clears on egress IP change and expires by TTL
         long nowMs = 1_000;

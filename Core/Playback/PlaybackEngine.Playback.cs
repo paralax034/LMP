@@ -907,7 +907,8 @@ public sealed partial class PlaybackEngine
                     PreWarmNextTracksInQueue(
                         CurrentQueueIndex,
                         SharedHttpClient.Instance,
-                        _lifetimeCts.Token);
+                        _lifetimeCts.Token,
+                        session);
                     break;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested || _session.IsStale(session))

@@ -5,6 +5,8 @@ internal sealed partial class CachingStreamSource
     /// <inheritdoc/>
     public async ValueTask<bool> SeekAsync(long positionMs, CancellationToken ct)
     {
+        using var owner = _resourceUsers.Enter();
+        if (!owner.IsHeld || _disposed) return false;
         if (_parser == null) return false;
 
         var seekInfo = _parser.FindSeekPosition(positionMs);
@@ -101,6 +103,8 @@ internal sealed partial class CachingStreamSource
     /// <param name="ct">Cancellation token (lifetime, NOT epoch).</param>
     internal async Task TryPrefetchChunkForSeekAsync(long positionMs, CancellationToken ct)
     {
+        using var owner = _resourceUsers.Enter();
+        if (!owner.IsHeld || _disposed) return;
         if (_cacheEntry == null || _parser == null) return;
 
         var seekInfo = _parser.FindSeekPosition(positionMs);
@@ -137,6 +141,8 @@ internal sealed partial class CachingStreamSource
     /// <param name="skipBytes">Number of bytes already requested by the synchronous critical path.</param>
     private async Task PreloadRangeForSeekFireAndForgetAsync(long targetBytePos, int skipBytes)
     {
+        using var owner = _resourceUsers.Enter();
+        if (!owner.IsHeld || _disposed) return;
         try
         {
             long epochAtStart = Interlocked.Read(ref _downloadEpoch);
