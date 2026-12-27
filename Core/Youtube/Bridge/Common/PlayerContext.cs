@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
 
 namespace LMP.Core.Youtube.Bridge.Common;
@@ -25,6 +26,7 @@ public sealed partial class PlayerContext
 {
     private const int MaxCachedVersions = 10;
     private const int MaxAgeDays = 14;
+    private static readonly ConcurrentDictionary<string, int> DiskInvalidationEpochs = new(StringComparer.Ordinal);
 
     /// <summary>
     /// A lightweight synchronization object (.NET 9+) that protects the script compilation
@@ -228,24 +230,27 @@ public sealed partial class PlayerContext
     /// <summary>
     /// Asynchronously writes the optimized JS version and STS timestamp to disk.
     /// </summary>
-    private async Task SavePreprocessedCacheAsync()
+    private async Task SavePreprocessedCacheAsync(int? capturedEpoch = null)
     {
         try
         {
             if (string.IsNullOrEmpty(PreprocessedJs)) return;
 
+            int epoch = capturedEpoch ?? GetDiskEpoch(Version);
             var prepPath = GetPreprocessedCachePath(Version);
             var stsPath = GetStsCachePath(Version);
             var cverPath = GetClientVersionCachePath(Version);
 
-            await AtomicFile.WriteTextAsync(prepPath, PreprocessedJs, createBackup: false).ConfigureAwait(false);
+            if (!await WriteTextIfEpochCurrentAsync(prepPath, PreprocessedJs, Version, epoch).ConfigureAwait(false))
+                return;
+
             if (!string.IsNullOrEmpty(Sts))
             {
-                await AtomicFile.WriteTextAsync(stsPath, Sts, createBackup: false).ConfigureAwait(false);
+                await WriteTextIfEpochCurrentAsync(stsPath, Sts, Version, epoch).ConfigureAwait(false);
             }
             if (!string.IsNullOrEmpty(ClientVersion))
             {
-                await AtomicFile.WriteTextAsync(cverPath, ClientVersion, createBackup: false).ConfigureAwait(false);
+                await WriteTextIfEpochCurrentAsync(cverPath, ClientVersion, Version, epoch).ConfigureAwait(false);
             }
         }
         catch (Exception ex)
@@ -262,25 +267,65 @@ public sealed partial class PlayerContext
     {
         try
         {
+            int epoch = GetDiskEpoch(Version);
             var path = GetCachePath(Version);
 
             if (!string.IsNullOrEmpty(BaseJs))
             {
-                await AtomicFile.WriteTextAsync(path, BaseJs, createBackup: false).ConfigureAwait(false);
+                if (!await WriteTextIfEpochCurrentAsync(path, BaseJs, Version, epoch).ConfigureAwait(false))
+                    return;
             }
 
             if (!string.IsNullOrEmpty(ClientVersion))
             {
                 var cverPath = GetClientVersionCachePath(Version);
-                await AtomicFile.WriteTextAsync(cverPath, ClientVersion, createBackup: false).ConfigureAwait(false);
+                if (!await WriteTextIfEpochCurrentAsync(cverPath, ClientVersion, Version, epoch).ConfigureAwait(false))
+                    return;
             }
 
-            await SavePreprocessedCacheAsync().ConfigureAwait(false);
+            await SavePreprocessedCacheAsync(epoch).ConfigureAwait(false);
             CleanupOldVersions();
         }
         catch (Exception ex)
         {
             Log.Debug($"[PlayerContext] Cache save failed: {ex.Message}");
+        }
+    }
+
+    private static int GetDiskEpoch(string version) =>
+        DiskInvalidationEpochs.GetValueOrDefault(version, 0);
+
+    private static async Task<bool> WriteTextIfEpochCurrentAsync(
+        string targetPath,
+        string content,
+        string version,
+        int epoch)
+    {
+        if (epoch != GetDiskEpoch(version))
+            return false;
+
+        var tempPath = $"{targetPath}.{epoch}.tmp";
+        try
+        {
+            var dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+
+            await File.WriteAllTextAsync(tempPath, content, CancellationToken.None).ConfigureAwait(false);
+
+            if (epoch != GetDiskEpoch(version))
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                return false;
+            }
+
+            File.Move(tempPath, targetPath, overwrite: true);
+            return true;
+        }
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            throw;
         }
     }
 
@@ -501,8 +546,8 @@ public sealed partial class PlayerContext
             var version = match.Groups[1].Value;
             string[] urls =
             [
-                $"https://www.youtube.com/s/player/{version}/tv-player-es6.vflset/en_US/base.js",
                 $"https://www.youtube.com/s/player/{version}/player_ias.vflset/en_US/base.js",
+                $"https://www.youtube.com/s/player/{version}/tv-player-es6.vflset/en_US/base.js",
                 $"https://www.youtube.com/s/player/{version}/player_es6.vflset/ru_RU/base.js"
             ];
 
@@ -521,6 +566,7 @@ public sealed partial class PlayerContext
 
     public static void ClearDiskCache(string version)
     {
+        DiskInvalidationEpochs.AddOrUpdate(version, 1, static (_, current) => current + 1);
         try
         {
             var prepPath = GetPreprocessedCachePath(version);

@@ -286,9 +286,8 @@ public static class CloudOutboxTests
             startPaused: true);
 
         pausedPump.MarkDirty(Owner, "pl_a");
-        await Task.Delay(100).ConfigureAwait(false);
-        TestAssert.Equal(0, Volatile.Read(ref written));
         TestAssert.False(await pausedPump.DrainAsync(100).ConfigureAwait(false));
+        TestAssert.Equal(0, Volatile.Read(ref written));
 
         pausedPump.Resume();
         TestAssert.True(await pausedPump.DrainAsync(5_000).ConfigureAwait(false));

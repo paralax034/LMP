@@ -522,7 +522,7 @@ public partial class QueueView : UserControl
             CopyHintService.Instance.Dismiss(CopyHintKind.RadioStatus);
         }
         if (e.PropertyName == nameof(QueueViewModel.RadioStatusHint) && IsHitTestVisible && IsEffectivelyVisible &&
-            _currentVm is { RadioError: true, IsEmpty: false } vm && _shownRadioFailureVersion != vm.RadioStatusVersion)
+            _currentVm is { RadioError: true } vm && _shownRadioFailureVersion != vm.RadioStatusVersion)
         {
             _shownRadioFailureVersion = vm.RadioStatusVersion;
             CopyHintService.Instance.Show(vm.RadioStatusHint, CopyHintKind.RadioStatus);

@@ -386,13 +386,13 @@ public sealed partial class NetworkManager : IDisposable
             DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact
         };
 
-        // 5. Update Client (HTTP/1.1, automatic redirects for GitHub Releases and S3 CDN)
+        // 5. Update Client (HTTP/1.1, explicit redirects and no cookies; only UpdateService uses this client)
         var updateHandler = CreateBaseSocketsHandler(effectiveProxy, hasExplicitProxy, TimeSpan.FromSeconds(10));
         updateHandler.PooledConnectionLifetime = TimeSpan.FromMinutes(2);
         updateHandler.PooledConnectionIdleTimeout = TimeSpan.FromSeconds(30);
         updateHandler.AutomaticDecompression = DecompressionMethods.All;
-        updateHandler.AllowAutoRedirect = true;
-        updateHandler.MaxAutomaticRedirections = 5;
+        updateHandler.AllowAutoRedirect = false;
+        updateHandler.UseCookies = false;
 
         var updateClient = new HttpClient(updateHandler) { Timeout = TimeSpan.FromSeconds(30) };
 

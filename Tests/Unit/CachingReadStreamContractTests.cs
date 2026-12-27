@@ -1,4 +1,5 @@
 using LMP.Tests.Framework;
+using static LMP.Tests.Unit.RamCacheFixture;
 using CachingStreamSource = LMP.Core.Audio.Sources.CachingStreamSource;
 using RamRangeBlock = LMP.Core.Audio.Sources.CachingStreamSource.RamRangeBlock;
 using SlidingRamCache = LMP.Core.Audio.Sources.CachingStreamSource.SlidingRamCache;
@@ -71,7 +72,7 @@ public static class CachingReadStreamContractTests
                 byte[] payload = new byte[2048];
                 for (int i = 0; i < payload.Length; i++)
                     payload[i] = (byte)(i * 3);
-                AddBlock(SourceRamCache(source), payload, 0, payload.Length);
+                AddBlock(SourceRamCache(source), 0, payload.Length, payload);
 
                 int syncRead = stream.Read(buffer, 0, buffer.Length);
                 TestAssert.Equal(buffer.Length, syncRead, "Sync Read must serve a RAM hit in full");
@@ -117,8 +118,8 @@ public static class CachingReadStreamContractTests
             data[i] = (byte)i;
 
         using var cache = new SlidingRamCache();
-        AddBlock(cache, data, 0, blockSize);
-        AddBlock(cache, data, blockSize, blockSize);
+        AddBlock(cache, 0, blockSize, data.AsSpan(0, blockSize));
+        AddBlock(cache, blockSize, blockSize, data.AsSpan(blockSize, blockSize));
 
         byte[] destination = new byte[512];
         Memory<byte> destinationMemory = destination;
@@ -196,19 +197,6 @@ public static class CachingReadStreamContractTests
         catch (OperationCanceledException)
         {
             return ReadOutcome.Canceled;
-        }
-    }
-
-    private static void AddBlock(SlidingRamCache cache, byte[] source, int offset, int length)
-    {
-        byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(length);
-        source.AsSpan(offset, length).CopyTo(rented);
-
-        var block = new RamRangeBlock(offset, rented, length);
-        if (!cache.TryAdd(block))
-        {
-            block.Dispose();
-            TestAssert.Fail($"Failed to add RAM block [{offset}, {offset + length})");
         }
     }
 }

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.IO.Compression;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -19,7 +18,10 @@ public sealed record UpdateCheckResult(
     string VersionName,
     string? ReleaseNotes,
     GitHubAssetDto? Asset,
-    string? ErrorMessage);
+    string? ErrorMessage)
+{
+    internal UpdatePackage? Package { get; init; }
+}
 
 /// <summary>
 /// Service for checking, downloading, and seamlessly applying application updates.
@@ -36,6 +38,16 @@ public sealed partial class UpdateService : IDisposable
     private readonly LibraryService _library;
     private readonly NetworkManager _networkManager;
     private readonly Lock _syncLock = new();
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly byte[] _publicKey;
+    private readonly UpdateFeedClient _feed;
+    private readonly Task _restoreTask;
+    private UpdatePackage? _pendingPackage;
+    private UpdatePackage? _readyPackage;
+    private UpdatePackage? _highestVerifiedPackage;
+    private int _highestCandidate;
+    private bool _isInstalling;
+    private bool _shutdownCancellationFinished;
 
     private Task<UpdateCheckResult>? _inFlightCheckTask;
     private bool _disposed;
@@ -64,32 +76,50 @@ public sealed partial class UpdateService : IDisposable
         _library = library;
         _networkManager = networkManager;
 
-        CheckExistingDownloadedPackage();
-        Log.Debug($"[UpdateService] Initialized via NetworkManager. Target repo: '{G.RepoSlug}', Current commit: #{G.Build.CommitCount}");
+        _publicKey = UpdateManifest.ReadPublicKey();
+        _feed = new UpdateFeedClient(() => _networkManager.UpdateClient, UpdateManifest.LoadDriveSource(), _publicKey);
+        // Verifying an existing archive can read tens of MB; never do that on the UI thread.
+        _restoreTask = Task.Run(CheckExistingDownloadedPackage);
+        Log.Debug($"[UpdateService] Initialized. Current commit: #{G.Build.CommitCount}");
+    }
+
+    private static int InstalledCommit
+    {
+        get
+        {
+#if DEBUG
+            // An emulated newer version can suppress a test update, but cannot authorize a downgrade.
+            return Math.Max(G.Build.CommitCount, DebugSimulatedCommitCount);
+#else
+            return G.Build.CommitCount;
+#endif
+        }
     }
 
     private void CheckExistingDownloadedPackage()
     {
+        if (!File.Exists(G.FilePath.UpdatePayloadZip)) return;
         try
         {
-            if (File.Exists(G.FilePath.UpdatePayloadZip))
+            using var local = UpdateStaging.OpenVerified(G.Folder.Update, _publicKey, InstalledCommit);
+            lock (_syncLock)
             {
-                var fileInfo = new FileInfo(G.FilePath.UpdatePayloadZip);
-                if (fileInfo.Length > 1024 * 1024)
-                {
-                    IsUpdateReadyToInstall = true;
-                    IsUpdateAvailable = false;
-                    Log.Info($"[UpdateService] Found ready-to-install update package on disk ({fileInfo.Length} bytes).");
-                }
-                else
-                {
-                    PurgeDownloadedPayload();
-                }
+                if (_disposed) return;
+                if (!ObservePackage(local.Package)) return;
+                _readyPackage = local.Package;
+                DownloadedCommitCount = local.Package.CommitCount;
+                IsUpdateReadyToInstall = true;
+                IsUpdateAvailable = false;
             }
+            Log.Info("[UpdateService] Found a verified ready-to-install update.");
+            NotifyStateChanged();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException
+            or JsonException or FormatException or ArgumentException or InvalidOperationException)
         {
-            Log.Warn($"[UpdateService] Failed to inspect existing update payload: {ex.Message}");
+            // An archive without a matching verification marker is not installable. Do not
+            // delete the user's staging directory or their previous package on startup.
+            Log.Warn("[UpdateService] Existing update package is unverified or stale; installation disabled.");
         }
     }
 
@@ -112,9 +142,9 @@ public sealed partial class UpdateService : IDisposable
                 AppJsonContext.Default.GitHubRepoInfoDto,
                 ct).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            Log.Debug($"[UpdateService] Failed to load repo info: {ex.Message}");
+            Log.Debug("[UpdateService] Repository information is unavailable.");
             return null;
         }
     }
@@ -128,12 +158,16 @@ public sealed partial class UpdateService : IDisposable
         bool ignoreCooldown = false,
         CancellationToken ct = default)
     {
+        await _restoreTask.WaitAsync(ct).ConfigureAwait(false);
         Task<UpdateCheckResult>? taskToAwait;
         bool isInitiator = false;
 
         lock (_syncLock)
         {
-            if (_inFlightCheckTask != null && !_inFlightCheckTask.IsCompleted)
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (IsDownloading || _isInstalling)
+                return LastCheckResult ?? new UpdateCheckResult(true, false, 0, string.Empty, null, null, null);
+            if (_inFlightCheckTask != null)
             {
                 Log.Info("[UpdateService] Update check already in progress. Reusing in-flight task.");
                 taskToAwait = _inFlightCheckTask;
@@ -162,7 +196,7 @@ public sealed partial class UpdateService : IDisposable
 
                 IsChecking = true;
                 isInitiator = true;
-                taskToAwait = ExecuteCheckForUpdatesInternalAsync(manual, ct);
+                taskToAwait = ExecuteCheckForUpdatesInternalAsync(ct);
                 _inFlightCheckTask = taskToAwait;
             }
         }
@@ -172,7 +206,7 @@ public sealed partial class UpdateService : IDisposable
 
         try
         {
-            return await taskToAwait.ConfigureAwait(false);
+            return await taskToAwait.WaitAsync(isInitiator ? CancellationToken.None : ct).ConfigureAwait(false);
         }
         finally
         {
@@ -182,226 +216,242 @@ public sealed partial class UpdateService : IDisposable
                 {
                     IsChecking = false;
                     _inFlightCheckTask = null;
+                    ReleaseShutdownIfIdle();
                 }
                 NotifyStateChanged();
             }
         }
     }
 
-    private async Task<UpdateCheckResult> ExecuteCheckForUpdatesInternalAsync(bool manual, CancellationToken ct)
+    private async Task<UpdateCheckResult> ExecuteCheckForUpdatesInternalAsync(CancellationToken ct)
     {
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        linkedCts.CancelAfter(TimeSpan.FromSeconds(20));
-
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
+        var token = linked.Token;
+        UpdateCheckResult result;
         try
         {
-            var settings = _library.Settings.Updates;
-            Log.Info($"[UpdateService] Starting update check (manual={manual}, repo='{G.RepoSlug}')...");
-
-            string url = $"https://api.github.com/repos/{G.RepoSlug}/releases?per_page=10";
-            using var request = CreateGitHubRequest(HttpMethod.Get, url);
-            using var response = await _networkManager.UpdateClient.SendAsync(request, linkedCts.Token).ConfigureAwait(false);
-
-            if (!response.IsSuccessStatusCode)
-            {
-                var errorMsg = $"GitHub API error: {(int)response.StatusCode} ({response.ReasonPhrase})";
-                Log.Warn($"[UpdateService] {errorMsg}");
-                var failResult = new UpdateCheckResult(false, false, 0, string.Empty, null, null, errorMsg);
-                ApplyCheckResult(failResult);
-                return failResult;
-            }
-
-            await using var stream = await response.Content.ReadAsStreamAsync(linkedCts.Token).ConfigureAwait(false);
-            var releases = await JsonSerializer.DeserializeAsync(
-                stream,
-                AppJsonContext.Default.ListGitHubReleaseDto,
-                linkedCts.Token).ConfigureAwait(false);
-
-            if (releases is null || releases.Count == 0)
-            {
-                Log.Warn("[UpdateService] No releases found in repository response.");
-                var noReleasesResult = new UpdateCheckResult(false, false, 0, string.Empty, null, null, "No releases found.");
-                ApplyCheckResult(noReleasesResult);
-                return noReleasesResult;
-            }
-
-            var resolved = ResolveCandidateRelease(releases);
-            if (resolved is null)
-            {
-                Log.Warn("[UpdateService] Could not resolve any valid release candidate from GitHub.");
-                var unresResult = new UpdateCheckResult(false, false, 0, string.Empty, null, null, "Unable to resolve release.");
-                ApplyCheckResult(unresResult);
-                return unresResult;
-            }
-
-            var (candidateRelease, remoteCommit) = resolved.Value;
-            int currentCommit = G.Build.CommitCount;
-
-#if DEBUG
-            if (DebugSimulatedCommitCount > 0)
-            {
-                Log.Info($"[UpdateService] [DEBUG OVERRIDE] Simulating local commit #{DebugSimulatedCommitCount} instead of real #{currentCommit}");
-                currentCommit = DebugSimulatedCommitCount;
-            }
-#endif
-
-            _library.UpdateSettings(s => s.Updates.LastUpdateCheckUtc = DateTime.UtcNow);
-
-            GitHubAssetDto? zipAsset = candidateRelease.Assets.FirstOrDefault(a =>
-                a.Name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
-
-            bool hasUpdate = remoteCommit > currentCommit && zipAsset != null;
-            string versionName = string.IsNullOrWhiteSpace(candidateRelease.Name)
-                ? candidateRelease.TagName
-                : candidateRelease.Name;
-
-            string? error = null;
-            if (remoteCommit > currentCommit && zipAsset == null)
-            {
-                error = LocalizationService.Instance["Settings_UpdateNoAssets"];
-                Log.Warn($"[UpdateService] Remote build #{remoteCommit} is newer, but no .zip asset was found in release '{candidateRelease.TagName}'.");
-            }
-            else if (hasUpdate)
-            {
-                Log.Info($"[UpdateService] Update available: '{versionName}' (remote #{remoteCommit} > local #{currentCommit}).");
-            }
-            else
-            {
-                Log.Info($"[UpdateService] Up to date (local #{currentCommit}, remote #{remoteCommit} '{versionName}').");
-            }
-
-            var result = new UpdateCheckResult(
-                IsSuccess: true,
-                HasUpdate: hasUpdate,
-                RemoteCommitCount: remoteCommit,
-                VersionName: versionName,
-                ReleaseNotes: candidateRelease.Body,
-                Asset: zipAsset,
-                ErrorMessage: error);
-
-            ApplyCheckResult(result);
-            return result;
+            result = await ResolveUpdateAsync(token).ConfigureAwait(false);
+            if (result.IsSuccess)
+                _library.UpdateSettings(s => s.Updates.LastUpdateCheckUtc = DateTime.UtcNow);
         }
         catch (OperationCanceledException)
         {
-            Log.Warn("[UpdateService] Update check timed out or was cancelled.");
-            var cancelResult = new UpdateCheckResult(false, false, 0, string.Empty, null, null, "Request timed out.");
-            ApplyCheckResult(cancelResult);
-            return cancelResult;
+            result = Failure("Update check cancelled.");
         }
-        catch (Exception ex)
+        catch (Exception)
         {
-            Log.Error($"[UpdateService] Update check exception: {ex.Message}");
-            var exResult = new UpdateCheckResult(false, false, 0, string.Empty, null, null, ex.Message);
-            ApplyCheckResult(exResult);
-            return exResult;
+            result = Failure("Update check failed.");
+        }
+        ApplyCheckResult(result);
+        return result;
+    }
+
+    private async Task<UpdateCheckResult> ResolveUpdateAsync(CancellationToken ct)
+    {
+        int installed = InstalledCommit;
+        string failure = "GitHub update metadata is unavailable.";
+        try
+        {
+            var releases = await _feed.ReadGitHubReleasesAsync(G.RepoSlug, ct).ConfigureAwait(false);
+            var candidate = releases == null ? null : ResolveCandidateRelease(releases);
+            if (candidate is { } resolved)
+            {
+                var (release, commit) = resolved;
+                string version = string.IsNullOrWhiteSpace(release.Name) ? release.TagName : release.Name;
+                if (version.Length > 256) version = $"Build #{commit}";
+                ObserveCandidate(commit);
+                int floor = CandidateFloor();
+                if (commit < floor)
+                    failure = "GitHub returned an older update than one already observed.";
+                else if (commit <= installed)
+                    return new UpdateCheckResult(true, false, commit, version, release.Body, null, null);
+                else
+                {
+                    foreach (var asset in release.Assets ?? [])
+                    {
+                        if (asset == null) continue;
+                        var package = UpdateManifest.FromGitHub(asset, commit, version, G.RepoSlug, release.TagName);
+                        if (package != null && ObservePackage(package))
+                        {
+                            ConfirmStoredGitHubPackage(package);
+                            return Available(package, release.Body);
+                        }
+                    }
+                    // Old releases without an API digest remain available manually, never for auto-install.
+                    var manualAsset = release.Assets?.FirstOrDefault(a => a != null && UpdateManifest.IsGitHubZipName(a.Name, commit));
+                    string link = manualAsset != null && UpdateManifest.IsId(release.TagName)
+                        ? $"https://github.com/{G.RepoSlug}/releases/download/{release.TagName}/{manualAsset.Name}"
+                        : $"https://github.com/{G.RepoSlug}/releases";
+                    failure = $"No verified update ZIP is available from GitHub. Manual download: {link}";
+                }
+            }
+        }
+        catch (UpdateFeedException ex) { failure = ex.Message; }
+
+        ct.ThrowIfCancellationRequested();
+        if (_feed.HasDrive)
+        {
+            try
+            {
+                var mirror = await _feed.ReadDriveLatestAsync(ct).ConfigureAwait(false);
+                int floor = CandidateFloor();
+                if (UpdateManifest.CanUseMirror(mirror, floor) && ObservePackage(mirror))
+                {
+                    if (mirror.CommitCount > installed) return Available(mirror, null);
+                    return new UpdateCheckResult(true, false, mirror.CommitCount, mirror.Version, null, null, null);
+                }
+                failure += " Drive has an older update.";
+            }
+            catch (UpdateFeedException ex) { failure += " " + ex.Message; }
+        }
+        return Failure(failure);
+    }
+
+    private int CandidateFloor()
+    {
+        lock (_syncLock) return Math.Max(_highestCandidate, InstalledCommit);
+    }
+
+    private void ObserveCandidate(int commit)
+    {
+        lock (_syncLock) _highestCandidate = Math.Max(_highestCandidate, commit);
+    }
+
+    private bool ObservePackage(UpdatePackage package)
+    {
+        lock (_syncLock)
+        {
+            if (package.CommitCount < _highestCandidate
+                || (_highestVerifiedPackage is { } known && known.CommitCount == package.CommitCount
+                    && !UpdateManifest.SameContent(known, package)))
+                return false;
+            _highestCandidate = package.CommitCount;
+            _highestVerifiedPackage = package;
+            return true;
         }
     }
+
+    private void ConfirmStoredGitHubPackage(UpdatePackage trusted)
+    {
+        if (!File.Exists(G.FilePath.UpdatePayloadZip)) return;
+        try
+        {
+            using var local = UpdateStaging.OpenVerified(G.Folder.Update, _publicKey, InstalledCommit, trusted);
+            if (local.Package.Source != UpdateSource.GitHub) return;
+            lock (_syncLock)
+            {
+                if (_disposed) return;
+                _readyPackage = local.Package;
+                DownloadedCommitCount = local.Package.CommitCount;
+                IsUpdateReadyToInstall = true;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException
+            or JsonException or FormatException or ArgumentException or InvalidOperationException)
+        {
+            // A previous or incomplete package cannot be promoted by a metadata check.
+        }
+    }
+
+    private static UpdateCheckResult Available(UpdatePackage package, string? notes) =>
+        new(true, true, package.CommitCount, package.Version, notes, package.ToDisplayAsset(), null) { Package = package };
+
+    private static UpdateCheckResult Failure(string error) =>
+        new(false, false, 0, string.Empty, null, null, error);
 
     private void ApplyCheckResult(UpdateCheckResult result)
     {
         lock (_syncLock)
         {
+            if (_disposed) return;
             LastCheckResult = result;
+            _pendingPackage = result.Package;
+            PendingAsset = result.Package != null ? result.Asset : null;
 
-            if (result.IsSuccess && result.HasUpdate && result.Asset != null)
+            // Do not delete the previous verified package here. A later successful
+            // download replaces it, and a failed download never turns partial bytes into Ready.
+            if (_readyPackage is { } ready && (ready.CommitCount < _highestCandidate
+                || (result.Package is { } newer && newer.CommitCount == ready.CommitCount
+                    && (newer.Size != ready.Size || newer.Sha256 != ready.Sha256))))
             {
-                if (IsUpdateReadyToInstall && result.RemoteCommitCount > DownloadedCommitCount)
-                {
-                    Log.Info($"[UpdateService] Newer update #{result.RemoteCommitCount} available while older #{DownloadedCommitCount} was downloaded. Invalidating stale package.");
-                    PurgeDownloadedPayload();
-                    IsUpdateReadyToInstall = false;
-                }
+                _readyPackage = null;
+                IsUpdateReadyToInstall = false;
+                DownloadedCommitCount = 0;
+            }
 
-                PendingAsset = result.Asset;
-                IsUpdateAvailable = !IsUpdateReadyToInstall;
-            }
-            else if (result.IsSuccess && !result.HasUpdate)
-            {
-                IsUpdateAvailable = false;
-            }
+            IsUpdateAvailable = _pendingPackage != null && !IsUpdateReadyToInstall;
         }
     }
 
-    /// <summary>
-    /// Streams the update archive download via the network stack with automatic redirect support in <see cref="NetworkManager.UpdateClient"/>.
-    /// </summary>
-    public async Task<string> DownloadUpdateAsync(
-        GitHubAssetDto asset,
-        IProgress<double>? progress,
+    /// <summary>Downloads the exact checked package, with authenticated-content fallback.</summary>
+    public async Task<string> DownloadUpdateAsync(GitHubAssetDto asset, IProgress<double>? progress,
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(asset);
-
+        await _restoreTask.WaitAsync(ct).ConfigureAwait(false);
+        UpdatePackage package;
         lock (_syncLock)
         {
-            if (IsDownloading)
-                throw new InvalidOperationException("Download already in progress.");
-
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (IsDownloading || IsChecking || _isInstalling)
+                throw new InvalidOperationException("Another update operation is in progress.");
+            if (!ReferenceEquals(asset, PendingAsset) || _pendingPackage is not { } current
+                || current.CommitCount <= InstalledCommit || current.CommitCount < _highestCandidate)
+                throw new InvalidOperationException("Update selection is missing or stale.");
+            package = current;
             IsDownloading = true;
             DownloadProgress = 0;
-            NotifyStateChanged();
         }
+        NotifyStateChanged();
 
-        Log.Info($"[UpdateService] Initiating download: '{asset.Name}' ({asset.Size / (1024 * 1024.0):F2} MB) from '{asset.BrowserDownloadUrl}'");
-
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _shutdown.Token);
+        var token = linked.Token;
         try
         {
-            if (Directory.Exists(G.Folder.Update))
+            StagedUpdate staged;
+            var reporter = new UpdateProgress(this, progress);
+            try
             {
-                Log.Debug($"[UpdateService] Cleaning existing update directory: {G.Folder.Update}");
-                Directory.Delete(G.Folder.Update, recursive: true);
+                staged = await _feed.DownloadAsync(package, G.Folder.Update, reporter, token).ConfigureAwait(false);
+            }
+            catch (UpdateFeedException) when (package.Source == UpdateSource.GitHub && _feed.HasDrive
+                && !token.IsCancellationRequested)
+            {
+                var mirror = await _feed.ReadDriveLatestAsync(token).ConfigureAwait(false);
+                if (!UpdateManifest.CanUseMirror(mirror, Math.Max(package.CommitCount, CandidateFloor()), package)
+                    || !ObservePackage(mirror))
+                    throw new UpdateFeedException("Drive mirror is older or conflicts with the selected GitHub update.");
+
+                package = mirror;
+                token.ThrowIfCancellationRequested();
+                lock (_syncLock)
+                {
+                    if (_disposed) throw new OperationCanceledException(token);
+                    _pendingPackage = mirror;
+                    LastCheckResult = Available(mirror, null);
+                    PendingAsset = LastCheckResult.Asset;
+                }
+                reporter.Report(0);
+                staged = await _feed.DownloadAsync(package, G.Folder.Update, reporter, token).ConfigureAwait(false);
             }
 
-            Directory.CreateDirectory(G.Folder.Update);
-
-            using var request = CreateGitHubRequest(HttpMethod.Get, asset.BrowserDownloadUrl);
-            using var response = await _networkManager.UpdateClient.SendAsync(
-                request,
-                HttpCompletionOption.ResponseHeadersRead,
-                ct).ConfigureAwait(false);
-
-            response.EnsureSuccessStatusCode();
-
-            long totalBytes = response.Content.Headers.ContentLength ?? asset.Size;
-            Log.Debug($"[UpdateService] Server confirmed stream size: {totalBytes} bytes. Writing to '{G.FilePath.UpdatePayloadZip}'");
-
-            await using var sourceStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            await using var fileStream = new FileStream(
-                G.FilePath.UpdatePayloadZip,
-                FileMode.Create,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 81920,
-                useAsync: true);
-
-            var buffer = new byte[81920];
-            long totalRead = 0;
-            int bytesRead;
-
-            while ((bytesRead = await sourceStream.ReadAsync(buffer.AsMemory(), ct).ConfigureAwait(false)) > 0)
+            using (staged)
             {
-                await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), ct).ConfigureAwait(false);
-                totalRead += bytesRead;
-
-                if (totalBytes > 0)
+                token.ThrowIfCancellationRequested();
+                lock (_syncLock)
                 {
-                    double percentage = Math.Clamp((double)totalRead / totalBytes * 100.0, 0, 100);
-                    DownloadProgress = percentage;
-                    progress?.Report(percentage);
-                    NotifyStateChanged();
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                    if (package.CommitCount <= InstalledCommit || package.CommitCount < _highestCandidate)
+                        throw new InvalidOperationException("Update was superseded before verification finished.");
+                    // Only a fully verified, current package can enter the ready state.
+                    staged.Promote(G.Folder.Update);
+                    _readyPackage = package;
+                    DownloadedCommitCount = package.CommitCount;
+                    IsUpdateReadyToInstall = true;
+                    IsUpdateAvailable = false;
+                    DownloadProgress = 100;
                 }
             }
-
-            lock (_syncLock)
-            {
-                DownloadedCommitCount = ParseCommitCountFromTag(asset.Name);
-                IsUpdateAvailable = false;
-                IsUpdateReadyToInstall = true;
-                DownloadProgress = 100;
-            }
-
-            Log.Info($"[UpdateService] Download complete. Successfully saved payload ({totalRead} bytes) to '{G.FilePath.UpdatePayloadZip}'");
             return G.FilePath.UpdatePayloadZip;
         }
         finally
@@ -409,202 +459,112 @@ public sealed partial class UpdateService : IDisposable
             lock (_syncLock)
             {
                 IsDownloading = false;
-                NotifyStateChanged();
+                ReleaseShutdownIfIdle();
             }
+            NotifyStateChanged();
         }
     }
 
-    /// <summary>
-    /// Extracts the archive, atomically replaces files, and launches the new process.
-    /// </summary>
+    private sealed class UpdateProgress(UpdateService owner, IProgress<double>? external) : IProgress<double>
+    {
+        public void Report(double value)
+        {
+            // Reserve 100% for verified, promoted bytes rather than the last untrusted read.
+            value = Math.Clamp(value, 0, 99.9);
+            owner.DownloadProgress = value;
+            external?.Report(value);
+            owner.NotifyStateChanged();
+        }
+    }
+
+    /// <summary>Revalidates the stored package and rolls back a failed file swap or launch.</summary>
     public void ApplyUpdateAndRestart()
     {
-        Log.Info($"[UpdateService] Starting in-place update application from '{G.FilePath.UpdatePayloadZip}'...");
-
-        if (!File.Exists(G.FilePath.UpdatePayloadZip))
+        UpdatePackage ready;
+        lock (_syncLock)
         {
-            Log.Error($"[UpdateService] Payload archive not found at '{G.FilePath.UpdatePayloadZip}'");
-            throw new FileNotFoundException("Update payload archive not found.", G.FilePath.UpdatePayloadZip);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (IsDownloading || IsChecking || _isInstalling || !IsUpdateReadyToInstall || _readyPackage is not { } selected)
+                throw new InvalidOperationException("No verified, ready update is available.");
+            ready = selected;
+            _isInstalling = true;
         }
 
-        if (Directory.Exists(G.Folder.UpdateExtracted))
-            Directory.Delete(G.Folder.UpdateExtracted, recursive: true);
-
-        Directory.CreateDirectory(G.Folder.UpdateExtracted);
-        Log.Debug($"[UpdateService] Extracting zip package into '{G.Folder.UpdateExtracted}'...");
-        ZipFile.ExtractToDirectory(G.FilePath.UpdatePayloadZip, G.Folder.UpdateExtracted, overwriteFiles: true);
-
-        string baseDir = AppContext.BaseDirectory;
-        string? currentExe = Environment.ProcessPath;
-        if (string.IsNullOrEmpty(currentExe))
-            currentExe = Path.Combine(baseDir, "LMP.exe");
-
-        var sourceFiles = Directory.GetFiles(G.Folder.UpdateExtracted, "*", SearchOption.AllDirectories);
-        Log.Info($"[UpdateService] Extracted {sourceFiles.Length} files. Performing in-place swap in '{baseDir}'...");
-
-        var movedFiles = new List<(string Target, string Backup)>(sourceFiles.Length);
-
+        string? extraction = null;
         try
         {
-            foreach (var file in sourceFiles)
+            VerifiedLocalUpdate local;
+            try
             {
-                string relativePath = Path.GetRelativePath(G.Folder.UpdateExtracted, file);
-                string targetPath = Path.Combine(baseDir, relativePath);
-                string? targetDir = Path.GetDirectoryName(targetPath);
-
-                if (!string.IsNullOrEmpty(targetDir) && !Directory.Exists(targetDir))
-                    Directory.CreateDirectory(targetDir);
-
-                if (File.Exists(targetPath))
+                local = UpdateStaging.OpenVerified(G.Folder.Update, _publicKey, InstalledCommit,
+                    ready.Source == UpdateSource.GitHub ? ready : null);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException
+                or JsonException or ArgumentException or FormatException or InvalidOperationException)
+            {
+                InvalidateReady();
+                throw new InvalidDataException("Local update verification failed. Download the update again.");
+            }
+            using (local)
+            {
+                if (local.Package.CommitCount < CandidateFloor() || local.Package.Name != ready.Name
+                    || local.Package.CommitCount != ready.CommitCount || local.Package.Sha256 != ready.Sha256
+                    || local.Package.Size != ready.Size || local.Package.Source != ready.Source)
                 {
-                    string backupPath = targetPath + ".old";
-                    File.Move(targetPath, backupPath, overwrite: true);
-                    movedFiles.Add((targetPath, backupPath));
-                    Log.Debug($"[UpdateService] Renamed occupied file: '{relativePath}' -> '{relativePath}.old'");
+                    InvalidateReady();
+                    throw new InvalidDataException("Stored update no longer matches the checked package.");
                 }
 
-                File.Move(file, targetPath, overwrite: true);
+                string baseDir = AppContext.BaseDirectory;
+                extraction = UpdateInstaller.Extract(local, baseDir);
+                string currentExe = Environment.ProcessPath ?? Path.Combine(baseDir, "LMP.exe");
+                UpdateInstaller.InstallExtracted(extraction, baseDir, G.Folder.Update, local.Package.CommitCount, () =>
+                {
+                    using var process = Process.Start(new ProcessStartInfo
+                    {
+                        FileName = currentExe,
+                        Arguments = $"--wait-pid={Environment.ProcessId}",
+                        WorkingDirectory = baseDir,
+                        UseShellExecute = false,
+                    }) ?? throw new IOException("Unable to start updated process.");
+                });
             }
-            Log.Info($"[UpdateService] All {sourceFiles.Length} binaries successfully replaced.");
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+                    desktop.Shutdown();
+                else Environment.Exit(0);
+            });
         }
-        catch (Exception ex)
+        finally
         {
-            Log.Error($"[UpdateService] File swap failed with exception: {ex.Message}. Initiating rollback of {movedFiles.Count} files...");
-            foreach (var (target, backup) in movedFiles)
-            {
-                try
-                {
-                    if (File.Exists(backup))
-                        File.Move(backup, target, overwrite: true);
-                }
-                catch (Exception rollbackEx)
-                {
-                    Log.Error($"[UpdateService] Rollback failed for '{target}': {rollbackEx.Message}");
-                }
-            }
-            throw;
+            if (extraction != null) UpdateInstaller.TryRemoveExtraction(extraction);
+            lock (_syncLock) _isInstalling = false;
+            NotifyStateChanged();
         }
-
-        int currentPid = Environment.ProcessId;
-        Log.Info($"[UpdateService] Launching updated executable '{currentExe}' with arguments '--wait-pid={currentPid}'...");
-
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = currentExe,
-            Arguments = $"--wait-pid={currentPid}",
-            WorkingDirectory = baseDir,
-            UseShellExecute = false
-        };
-
-        Process.Start(startInfo);
-        Log.Info("[UpdateService] New process spawned. Requesting desktop application shutdown...");
-
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
-            {
-                desktop.Shutdown();
-            }
-            else
-            {
-                Environment.Exit(0);
-            }
-        });
     }
 
-    /// <summary>
-    /// Cleans up stale backups (.old) and temporary directories on startup.
-    /// Uses a short retry loop to compensate for asynchronous handle release by the Windows NTFS kernel.
-    /// </summary>
+    private void InvalidateReady()
+    {
+        lock (_syncLock)
+        {
+            _readyPackage = null;
+            IsUpdateReadyToInstall = false;
+            DownloadedCommitCount = 0;
+            IsUpdateAvailable = _pendingPackage != null;
+        }
+    }
+
+    /// <summary>Only clean backups named by a prior successfully launched update.</summary>
     public static void CleanupPendingOldFiles() =>
-        CleanupPendingOldFiles(AppContext.BaseDirectory, G.Folder.Update);
+        CleanupPendingOldFiles(AppContext.BaseDirectory, G.Folder.Update, G.Build.CommitCount);
 
-    /// <summary>
-    /// Cleans up <c>.old</c> binaries in <paramref name="baseDir"/> and the extraction directory <paramref name="updateDir"/>.
-    /// Explicit paths allow tests to run in a temporary folder without touching the app directory or the actual <c>%LOCALAPPDATA%/LMP</c>.
-    /// </summary>
-    /// <param name="baseDir">Executable directory containing <c>.old</c> copies.</param>
-    /// <param name="updateDir">Temporary directory of the downloaded update.</param>
-    public static void CleanupPendingOldFiles(string baseDir, string updateDir)
-    {
-        try
-        {
-            var oldFiles = Directory.GetFiles(baseDir, "*.old", SearchOption.TopDirectoryOnly);
-            if (oldFiles.Length == 0) return;
+    public static void CleanupPendingOldFiles(string baseDir, string updateDir) =>
+        CleanupPendingOldFiles(baseDir, updateDir, G.Build.CommitCount);
 
-            Log.Info($"[UpdateService] Found {oldFiles.Length} obsolete .old binaries. Cleaning up...");
-            foreach (var oldFile in oldFiles)
-            {
-                bool deleted = false;
-                for (int attempt = 1; attempt <= 4; attempt++)
-                {
-                    try
-                    {
-                        File.Delete(oldFile);
-                        Log.Debug($"[UpdateService] Pruned obsolete binary: '{Path.GetFileName(oldFile)}' (attempt {attempt})");
-                        deleted = true;
-                        break;
-                    }
-                    catch (IOException)
-                    {
-                        if (attempt < 4) Thread.Sleep(100 * attempt);
-                    }
-                    catch (UnauthorizedAccessException)
-                    {
-                        if (attempt < 4) Thread.Sleep(100 * attempt);
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Debug($"[UpdateService] Could not prune file '{Path.GetFileName(oldFile)}': {ex.Message}");
-                        break;
-                    }
-                }
-
-                if (!deleted)
-                    Log.Debug($"[UpdateService] File '{Path.GetFileName(oldFile)}' still locked by OS driver. Will be pruned on next launch.");
-            }
-
-            if (Directory.Exists(updateDir))
-            {
-                try
-                {
-                    Directory.Delete(updateDir, recursive: true);
-                    Log.Debug($"[UpdateService] Pruned temporary update directory '{updateDir}'");
-                }
-                catch { }
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Warn($"[UpdateService] Startup cleanup pass encountered an error: {ex.Message}");
-        }
-    }
-
-    /// <summary>
-    /// Permanently deletes the downloaded local update archive and extracted files
-    /// if a newer release appears in the repository before applying the previous one.
-    /// </summary>
-    private static void PurgeDownloadedPayload()
-    {
-        try
-        {
-            if (File.Exists(G.FilePath.UpdatePayloadZip))
-            {
-                File.Delete(G.FilePath.UpdatePayloadZip);
-                Log.Info($"[UpdateService] Stale update payload purged: {G.FilePath.UpdatePayloadZip}");
-            }
-
-            if (Directory.Exists(G.Folder.UpdateExtracted))
-            {
-                Directory.Delete(G.Folder.UpdateExtracted, recursive: true);
-                Log.Info($"[UpdateService] Stale extracted directory pruned: {G.Folder.UpdateExtracted}");
-            }
-        }
-        catch (Exception ex)
-        {
-            Log.Warn($"[UpdateService] Failed to purge stale update files: {ex.Message}");
-        }
-    }
+    public static void CleanupPendingOldFiles(string baseDir, string updateDir, int installedCommit) =>
+        UpdateInstaller.CleanupCommittedBackups(baseDir, updateDir, installedCommit);
 
     private static HttpRequestMessage CreateGitHubRequest(HttpMethod method, string url)
     {
@@ -621,6 +581,7 @@ public sealed partial class UpdateService : IDisposable
 
         foreach (var release in releases)
         {
+            if (release == null) continue;
             int commit = ExtractCommitCountFromRelease(release);
             if (commit > highestCommit)
             {
@@ -695,10 +656,27 @@ public sealed partial class UpdateService : IDisposable
         StateChanged?.Invoke();
     }
 
+    private void ReleaseShutdownIfIdle()
+    {
+        if (_shutdownCancellationFinished && !IsChecking && !IsDownloading)
+            _shutdown.Dispose();
+    }
+
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        Log.Debug("[UpdateService] Disposed.");
+        lock (_syncLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+        try { _shutdown.Cancel(); }
+        finally
+        {
+            lock (_syncLock)
+            {
+                _shutdownCancellationFinished = true;
+                ReleaseShutdownIfIdle();
+            }
+        }
     }
 }

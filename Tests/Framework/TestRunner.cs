@@ -8,6 +8,8 @@ namespace LMP.Tests.Framework;
 public sealed class TestRunner
 {
     private readonly IServiceProvider _services;
+    private sealed record PendingDrain(string TestId, Task Completion);
+    private PendingDrain? _pendingDrain;
 
     /// <summary>Invoked before executing each test.</summary>
     public event Action<TestDescriptor>? TestStarting;
@@ -23,10 +25,31 @@ public sealed class TestRunner
     /// <summary>Runs a single test.</summary>
     public async Task<TestResult> RunAsync(TestDescriptor descriptor, CancellationToken ct = default)
     {
+        string? blocked = GetBlockReason(ct);
+        if (blocked != null)
+            return CompleteWithoutRun(descriptor, blocked);
+
         TestStarting?.Invoke(descriptor);
-
         var result = await ExecuteTestAsync(descriptor, ct).ConfigureAwait(false);
+        TestCompleted?.Invoke(descriptor, result);
+        return result;
+    }
 
+    private string? GetBlockReason(CancellationToken ct) =>
+        ct.IsCancellationRequested ? "Cancelled before execution"
+        : _pendingDrain is { Completion.IsCompleted: false } pending
+            ? $"Previous test '{pending.TestId}' is still draining"
+            : null;
+
+    private TestResult CompleteWithoutRun(TestDescriptor descriptor, string reason)
+    {
+        var result = new TestResult
+        {
+            TestId = descriptor.Id,
+            State = TestRunState.NotRun,
+            Duration = TimeSpan.Zero,
+            ErrorMessage = reason,
+        };
         TestCompleted?.Invoke(descriptor, result);
         return result;
     }
@@ -37,27 +60,31 @@ public sealed class TestRunner
         CancellationToken ct = default)
     {
         var results = new List<TestResult>(tests.Count);
+        string? blocked = GetBlockReason(ct);
 
         for (int i = 0; i < tests.Count; i++)
         {
             var test = tests[i];
-            if (ct.IsCancellationRequested)
+            if (blocked != null)
             {
-                results.Add(new TestResult
-                {
-                    TestId = test.Id,
-                    State = TestRunState.Skipped,
-                    Duration = TimeSpan.Zero,
-                    ErrorMessage = "Cancelled",
-                });
+                results.Add(CompleteWithoutRun(test, blocked));
                 continue;
             }
 
+            var before = _pendingDrain;
             var result = await RunAsync(test, ct).ConfigureAwait(false);
             results.Add(result);
+
+            // An interrupted owner makes this batch incomplete even if it exits before the next item.
+            // A new, intentional run can start after the previous owner has finished draining.
+            if (_pendingDrain is { } pending && !ReferenceEquals(before, pending))
+                blocked = $"Previous test '{pending.TestId}' did not finish within the run deadline";
+            else if (result.State == TestRunState.NotRun)
+                blocked = result.ErrorMessage;
         }
 
-        MemoryHelpers.SchedulePostHeavyWorkCleanup(1500);
+        if (_pendingDrain is not { Completion.IsCompleted: false })
+            MemoryHelpers.SchedulePostHeavyWorkCleanup(1500);
         return results;
     }
 
@@ -85,18 +112,22 @@ public sealed class TestRunner
         CancellationToken externalCt)
     {
         var sw = Stopwatch.StartNew();
+        CancellationTokenSource? timeoutCts = null;
+        CancellationTokenSource? linkedCts = null;
+        Task? task = null;
 
         try
         {
-            using var timeoutCts = descriptor.TimeoutSeconds > 0
+            timeoutCts = descriptor.TimeoutSeconds > 0
                 ? new CancellationTokenSource(TimeSpan.FromSeconds(descriptor.TimeoutSeconds))
                 : new CancellationTokenSource();
 
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
                 externalCt, timeoutCts.Token);
 
             // The method call is ALWAYS offloaded to the thread pool to avoid blocking the Avalonia UI dispatcher
-            var task = Task.Run(() => descriptor.Invoke(_services, linkedCts.Token), linkedCts.Token);
+            var token = linkedCts.Token;
+            task = Task.Run(() => descriptor.Invoke(_services, token), token);
             try
             {
                 await task.WaitAsync(linkedCts.Token).ConfigureAwait(false);
@@ -164,6 +195,32 @@ public sealed class TestRunner
                 Duration = sw.Elapsed,
                 ErrorMessage = inner.Message,
             };
+        }
+        finally
+        {
+            if (task is { IsCompleted: false })
+            {
+                // A timeout/cancellation stops waiting, not necessarily the underlying work.
+                // Keep its token sources alive and prevent subsequent tests from running over it.
+                _pendingDrain = new PendingDrain(descriptor.Id, DrainAsync(task, linkedCts!, timeoutCts!));
+            }
+            else
+            {
+                // The task may have faulted just as the runner's wait was cancelled.
+                _ = task?.Exception;
+                linkedCts?.Dispose();
+                timeoutCts?.Dispose();
+            }
+        }
+    }
+
+    private static async Task DrainAsync(Task task, CancellationTokenSource linked, CancellationTokenSource timeout)
+    {
+        try { await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
+        finally
+        {
+            linked.Dispose();
+            timeout.Dispose();
         }
     }
 }

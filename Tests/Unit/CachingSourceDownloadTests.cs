@@ -1,9 +1,9 @@
-using System.Buffers;
 using System.Diagnostics;
 using LMP.Core.Audio.Cache;
 using LMP.Core.Audio.Sources;
 using LMP.Tests.Framework;
 using static LMP.Core.Audio.Sources.CachingStreamSource;
+using static LMP.Tests.Unit.RamCacheFixture;
 
 namespace LMP.Tests.Unit;
 
@@ -358,23 +358,6 @@ public static class CachingSourceDownloadTests
                 RequestMessage = request
             });
         }
-    }
-
-    private static void AddBlock(SlidingRamCache cache, long offset, int length)
-    {
-        if (!TryAddBlock(cache, offset, length))
-            TestAssert.Fail($"Failed to add RAM block [{offset}, {offset + length})");
-    }
-
-    private static bool TryAddBlock(SlidingRamCache cache, long offset, int length)
-    {
-        byte[] rented = ArrayPool<byte>.Shared.Rent(length);
-        var block = new RamRangeBlock(offset, rented, length);
-        if (cache.TryAdd(block))
-            return true;
-
-        block.Dispose();
-        return false;
     }
 
     /// <summary>

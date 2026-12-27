@@ -136,11 +136,12 @@ public sealed class StreamClient
             }
         }
 
-        // Local memoization of the decrypted (and failed) n-token within a single PlayerResponse
-        // (all audio streams in the same response share the same input n parameter).
+        // Local memoization of the decrypted (and failed) n-token / sig solver state within a single PlayerResponse
+        // (all audio streams in the same response share the same input n parameter and player solver).
         string? lastRawNToken = null;
         string? lastDecryptedNToken = null;
         string? lastFailedRawNToken = null;
+        bool sigSolverFailed = false;
 
         for (int i = 0; i < rawList.Count; i++)
         {
@@ -173,6 +174,11 @@ public sealed class StreamClient
 
             if (!string.IsNullOrWhiteSpace(streamData.Signature))
             {
+                if (sigSolverFailed)
+                {
+                    continue;
+                }
+
                 Log.Debug($"[StreamClient] itag={itag} needs signature decryption");
                 try
                 {
@@ -182,6 +188,7 @@ public sealed class StreamClient
                     if (string.IsNullOrWhiteSpace(decryptedSig)
                         || string.Equals(decryptedSig, streamData.Signature, StringComparison.Ordinal))
                     {
+                        sigSolverFailed = true;
                         Log.Error($"[StreamClient] itag={itag} sig decryption returned unchanged/empty signature — skipping stream");
                         continue;
                     }
@@ -193,6 +200,7 @@ public sealed class StreamClient
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
                 {
+                    sigSolverFailed = true;
                     Log.Error($"[StreamClient] itag={itag} sig decryption failed: {ex.GetType().Name}");
                     continue;
                 }

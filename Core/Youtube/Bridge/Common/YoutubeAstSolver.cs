@@ -226,6 +226,7 @@ public static partial class YoutubeAstSolver
         var declaredToStmt = new Dictionary<string, List<Statement>>(plainStatements.Count, StringComparer.Ordinal);
         var tempDeclared = new HashSet<string>(16, StringComparer.Ordinal);
         var requiredIdentifiers = new HashSet<string>(32, StringComparer.Ordinal);
+        var prototypeAliases = new Dictionary<string, (string Owner, Statement AliasStmt)>(StringComparer.Ordinal);
         var nSolvers = new List<string>(2);
         var sigSolvers = new List<string>(2);
         int solverCount = 0;
@@ -234,7 +235,8 @@ public static partial class YoutubeAstSolver
         {
             var stmt = plainStatements[i];
             tempDeclared.Clear();
-            CollectDeclaredIdentifiers(stmt, tempDeclared);
+            RecordPrototypeAlias(stmt, globalStringTables, prototypeAliases);
+            CollectDeclaredIdentifiers(stmt, tempDeclared, globalStringTables, prototypeAliases, out var aliasedProtoStmt);
 
             foreach (var name in tempDeclared)
             {
@@ -242,6 +244,10 @@ public static partial class YoutubeAstSolver
                 {
                     list = [];
                     declaredToStmt[name] = list;
+                }
+                if (aliasedProtoStmt is not null && !list.Contains(aliasedProtoStmt))
+                {
+                    list.Add(aliasedProtoStmt);
                 }
                 list.Add(stmt);
             }
@@ -361,11 +367,77 @@ public static partial class YoutubeAstSolver
     }
 
     /// <summary>
+    /// Tracks sequential Closure Compiler prototype aliases (e.g. <c>g.k = Base.prototype;</c>
+    /// or <c>var p = Base.prototype;</c>) so subsequent alias assignments retain both the
+    /// alias setup and the method definition when <c>Base</c> is kept by tree-shaking.
+    /// </summary>
+    private static void RecordPrototypeAlias(
+        Statement stmt,
+        Dictionary<string, string?[]> globalStringTables,
+        Dictionary<string, (string Owner, Statement AliasStmt)> prototypeAliases)
+    {
+        if (stmt is ExpressionStatement
+        {
+            Expression: AssignmentExpression { Operator: Operator.Assignment } ae
+        })
+        {
+            var aliasPath = GetMemberPath(ae.Left);
+            if (aliasPath is null) return;
+
+            if (ae.Right is MemberExpression rightMe && TryGetExactPrototypeOwner(rightMe, globalStringTables) is { } owner)
+            {
+                prototypeAliases[aliasPath] = (owner, stmt);
+            }
+            else
+            {
+                prototypeAliases.Remove(aliasPath);
+            }
+        }
+        else if (stmt is VariableDeclaration vd)
+        {
+            for (int i = 0; i < vd.Declarations.Count; i++)
+            {
+                var decl = vd.Declarations[i];
+                if (decl.Id is not Identifier id) continue;
+
+                if (decl.Init is MemberExpression initMe && TryGetExactPrototypeOwner(initMe, globalStringTables) is { } owner)
+                {
+                    prototypeAliases[id.Name] = (owner, stmt);
+                }
+                else
+                {
+                    prototypeAliases.Remove(id.Name);
+                }
+            }
+        }
+    }
+
+    private static string? TryGetExactPrototypeOwner(
+        MemberExpression me,
+        Dictionary<string, string?[]> globalStringTables)
+    {
+        bool isPrototypeSegment = me.Computed
+            ? string.Equals(
+                TryResolveStringConstant(me.Property, globalStringTables, localStringTables: null),
+                "prototype",
+                StringComparison.Ordinal)
+            : me.Property is Identifier { Name: "prototype" };
+
+        return isPrototypeSegment ? GetMemberPath(me.Object) : null;
+    }
+
+    /// <summary>
     /// Recursively collects identifiers declared or initialized within the scope of a node.
     /// Prevents false capture of used variables from right-hand side expressions.
     /// </summary>
-    private static void CollectDeclaredIdentifiers(Node? node, HashSet<string> declared)
+    private static void CollectDeclaredIdentifiers(
+        Node? node,
+        HashSet<string> declared,
+        Dictionary<string, string?[]> globalStringTables,
+        Dictionary<string, (string Owner, Statement AliasStmt)> prototypeAliases,
+        out Statement? aliasedProtoStmt)
     {
+        aliasedProtoStmt = null;
         if (node is null) return;
 
         switch (node)
@@ -373,11 +445,11 @@ public static partial class YoutubeAstSolver
             case VariableDeclaration vd:
                 foreach (var decl in vd.Declarations)
                 {
-                    CollectDeclaredIdentifiers(decl.Id, declared);
+                    CollectDeclaredIdentifiers(decl.Id, declared, globalStringTables, prototypeAliases, out _);
                 }
                 break;
             case VariableDeclarator vdr:
-                CollectDeclaredIdentifiers(vdr.Id, declared);
+                CollectDeclaredIdentifiers(vdr.Id, declared, globalStringTables, prototypeAliases, out _);
                 break;
             case FunctionDeclaration fd:
                 if (fd.Id is not null)
@@ -394,11 +466,20 @@ public static partial class YoutubeAstSolver
             case ExpressionStatement es:
                 if (es.Expression is AssignmentExpression ae && ae.Operator == Operator.Assignment)
                 {
-                    if (ae.Left is MemberExpression me && !me.Computed)
+                    if (ae.Left is MemberExpression me)
                     {
-                        var path = GetMemberPath(me);
+                        var path = !me.Computed ? GetMemberPath(me) : null;
                         if (path is not null)
                         {
+                            // Bind sequential prototype alias writes (e.g. g.k.foo = ...) to the current owner.
+                            if (GetMemberPath(me.Object) is { } objPath
+                                && prototypeAliases.TryGetValue(objPath, out var aliasEntry))
+                            {
+                                declared.Add(aliasEntry.Owner);
+                                aliasedProtoStmt = aliasEntry.AliasStmt;
+                                break;
+                            }
+
                             declared.Add(path);
                             // Bind prototype assignments (e.g. Base.prototype.addOnDisposeCallback = ...)
                             // to their owning constructor so tree-shaking retains them with Base/Sub.
@@ -410,8 +491,25 @@ public static partial class YoutubeAstSolver
                             }
                             break;
                         }
+
+                        if (TryGetPrototypeOwner(me, globalStringTables) is { } protoOwner)
+                        {
+                            // Bind computed prototype assignments (e.g. g.ur[aa[9]][aa[19]] = ..., g.ur[aa[9]].foo = ...)
+                            // to their owning constructor so tree-shaking does not drop Uri.prototype.set/get/clone.
+                            declared.Add(protoOwner);
+                            break;
+                        }
+
+                        // Bind computed writes on a prototype alias (e.g. g.k[aa[19]] = ...) to the current owner.
+                        if (GetMemberPath(me.Object) is { } computedObjPath
+                            && prototypeAliases.TryGetValue(computedObjPath, out var computedAlias))
+                        {
+                            declared.Add(computedAlias.Owner);
+                            aliasedProtoStmt = computedAlias.AliasStmt;
+                            break;
+                        }
                     }
-                    CollectDeclaredIdentifiers(ae.Left, declared);
+                    CollectDeclaredIdentifiers(ae.Left, declared, globalStringTables, prototypeAliases, out _);
                 }
                 else if (IsPrototypeInheritanceCall(es.Expression, out var inheritedTarget) && inheritedTarget is not null)
                 {
@@ -419,7 +517,7 @@ public static partial class YoutubeAstSolver
                 }
                 break;
             case AssignmentExpression aee when aee.Operator == Operator.Assignment:
-                CollectDeclaredIdentifiers(aee.Left, declared);
+                CollectDeclaredIdentifiers(aee.Left, declared, globalStringTables, prototypeAliases, out _);
                 break;
             case MemberExpression me:
                 var fullPath = GetMemberPath(me);
@@ -439,23 +537,52 @@ public static partial class YoutubeAstSolver
             case ObjectPattern op:
                 foreach (var prop in op.Properties)
                 {
-                    if (prop is Property p) CollectDeclaredIdentifiers(p.Value, declared);
-                    else if (prop is RestElement r) CollectDeclaredIdentifiers(r.Argument, declared);
+                    if (prop is Property p) CollectDeclaredIdentifiers(p.Value, declared, globalStringTables, prototypeAliases, out _);
+                    else if (prop is RestElement r) CollectDeclaredIdentifiers(r.Argument, declared, globalStringTables, prototypeAliases, out _);
                 }
                 break;
             case ArrayPattern ap:
                 foreach (var el in ap.Elements)
                 {
-                    CollectDeclaredIdentifiers(el, declared);
+                    CollectDeclaredIdentifiers(el, declared, globalStringTables, prototypeAliases, out _);
                 }
                 break;
             case AssignmentPattern asp:
-                CollectDeclaredIdentifiers(asp.Left, declared);
+                CollectDeclaredIdentifiers(asp.Left, declared, globalStringTables, prototypeAliases, out _);
                 break;
             case RestElement re:
-                CollectDeclaredIdentifiers(re.Argument, declared);
+                CollectDeclaredIdentifiers(re.Argument, declared, globalStringTables, prototypeAliases, out _);
                 break;
         }
+    }
+
+    /// <summary>
+    /// Extracts the owning constructor path for computed prototype assignments such as
+    /// <c>g.ur[aa[9]][aa[19]] = ...</c>, <c>g.ur.prototype[aa[19]] = ...</c>, or <c>g.ur["prototype"]["set"] = ...</c>.
+    /// </summary>
+    private static string? TryGetPrototypeOwner(
+        MemberExpression member,
+        Dictionary<string, string?[]> globalStringTables)
+    {
+        Node? current = member;
+        while (current is MemberExpression me)
+        {
+            bool isPrototypeSegment = me.Computed
+                ? string.Equals(
+                    TryResolveStringConstant(me.Property, globalStringTables, localStringTables: null),
+                    "prototype",
+                    StringComparison.Ordinal)
+                : me.Property is Identifier { Name: "prototype" };
+
+            if (isPrototypeSegment)
+            {
+                return GetMemberPath(me.Object);
+            }
+
+            current = me.Object;
+        }
+
+        return null;
     }
 
     private static string? GetRootIdentifier(Node? node)
@@ -936,8 +1063,10 @@ public static partial class YoutubeAstSolver
                 try {
                   if (typeof url[hintKey] === "function") {
                     url[hintKey]();
-                    const sOk = !needS || url.get("s") !== decodedSig;
-                    const nOk = !needN || url.get("n") !== n;
+                    const sAfter = url.get("s");
+                    const nAfter = url.get("n");
+                    const sOk = !needS || (typeof sAfter === "string" && sAfter.length > 0 && sAfter !== decodedSig);
+                    const nOk = !needN || (typeof nAfter === "string" && nAfter.length > 0 && nAfter !== n);
                     if (sOk && nOk) {
                       solved = true;
                     }
@@ -955,8 +1084,10 @@ public static partial class YoutubeAstSolver
                     try {
                       if (typeof url[key] === "function") {
                         url[key]();
-                        const sChanged = decodedSig !== undefined && url.get("s") !== decodedSig;
-                        const nChanged = n !== undefined && url.get("n") !== n;
+                        const sAfter = url.get("s");
+                        const nAfter = url.get("n");
+                        const sChanged = needS && typeof sAfter === "string" && sAfter.length > 0 && sAfter !== decodedSig;
+                        const nChanged = needN && typeof nAfter === "string" && nAfter.length > 0 && nAfter !== n;
                         if (sChanged || nChanged) {
                           if (nChanged) cachedNKey = key;
                           if (sChanged) cachedSigKey = key;

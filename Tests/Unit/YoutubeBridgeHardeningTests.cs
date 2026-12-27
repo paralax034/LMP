@@ -156,6 +156,155 @@ public static class YoutubeBridgeHardeningTests
         return Task.CompletedTask;
     }
 
+    [TestMethod(TestCategory.Unit, "AST Solver: preserves computed, mixed, literal, and aliased prototype methods", Group = TestGroups.System)]
+    public static Task TestAstSolverComputedPrototypeAssignmentsAsync()
+    {
+        const string syntheticBaseJs = """
+            var _yt_player={};
+            (function(g){
+              var window=this;
+              var aa;
+              aa="prototype{set{get{params{clone".split("{");
+              var _cfg={signatureTimestamp:20802};
+              g.ur=function(a){this[aa[3]]={s:a||""};};
+              AP=function(a,b,c){
+                a=new g.ur(c);
+                a.set("alr","yes");
+                c&&a[aa[1]](b,"sig_"+c);
+                return a;
+              };
+              g.ur[aa[0]][aa[1]]=function(k,v){this[aa[3]][k]=v;};
+              g.ur[aa[0]][aa[2]]=function(k){return this[aa[3]][k]||null;};
+              g.ur["prototype"]["has"]=function(k){return k in this[aa[3]];};
+              g.ur.prototype[aa[4]]=function(){return this[aa[3]];};
+              g.k=g.ur.prototype;
+              g.k.aliasHelper=function(v){return "ok_"+v;};
+              g.k=Object.prototype;
+              g.ur[aa[0]].aaaWipe=function(){
+                if(this[aa[2]]("n"))this[aa[1]]("n","");
+                if(this[aa[2]]("s"))this[aa[1]]("s","");
+              };
+              g.ur[aa[0]].decipher=function(){
+                var n=this[aa[2]]("n");
+                if(n&&this.has("n"))this[aa[1]]("n",this.aliasHelper(n));
+              };
+            })(_yt_player);
+            """;
+
+        string preprocessed = YoutubeAstSolver.PreprocessPlayer(syntheticBaseJs);
+
+        TestAssert.True(preprocessed.Contains("g.ur[aa[0]][aa[1]]=", StringComparison.Ordinal),
+            "Computed prototype setter g.ur[aa[0]][aa[1]] must be retained by tree-shaking");
+        TestAssert.True(preprocessed.Contains("g.ur[aa[0]][aa[2]]=", StringComparison.Ordinal),
+            "Computed prototype getter g.ur[aa[0]][aa[2]] must be retained by tree-shaking");
+        TestAssert.True(preprocessed.Contains("g.ur[\"prototype\"][\"has\"]=", StringComparison.Ordinal),
+            "Literal prototype method g.ur[\"prototype\"][\"has\"] must be retained");
+        TestAssert.True(preprocessed.Contains("g.ur.prototype[aa[4]]=", StringComparison.Ordinal),
+            "Mixed dot+computed prototype method g.ur.prototype[aa[4]] must be retained");
+        TestAssert.True(preprocessed.Contains("g.k=g.ur.prototype;", StringComparison.Ordinal)
+            && preprocessed.Contains("g.k.aliasHelper=", StringComparison.Ordinal),
+            "Sequential prototype alias setup and method assignment must both be retained");
+
+        var (handle, bytecode) = QuickJsNative.CreateMinimalContextWithBytecode(preprocessed);
+        TestAssert.True(handle != IntPtr.Zero, "Minimal QuickJS context must compile computed-prototype player");
+        TestAssert.True(bytecode is { Length: > 0 }, "Compiled bytecode must be returned");
+
+        try
+        {
+            TestAssert.Equal("ok_abc123", QuickJsNative.CallFunction(handle, "n", "abc123"));
+            TestAssert.Equal("ok_xyz789", QuickJsNative.CallFunction(handle, "n", "xyz789"));
+            TestAssert.Equal("sig_s1", QuickJsNative.CallFunction(handle, "sig", "s1"));
+            TestAssert.Equal("sig_s2", QuickJsNative.CallFunction(handle, "sig", "s2"));
+        }
+        finally
+        {
+            QuickJsNative.DestroyContext(handle);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    [TestMethod(TestCategory.Unit, "StreamClient: stops retrying broken sig solver across remaining itags in same response", Group = TestGroups.System)]
+    public static async Task TestStreamClientSigFailureMemoizedPerResponseAsync()
+    {
+        Directory.CreateDirectory(G.Folder.NTokenCache);
+        const string brokenVersion = "dead0004";
+        string prepPath = Path.Combine(G.Folder.NTokenCache, $"player_{brokenVersion}_preprocessed.js");
+        string stsPath = Path.Combine(G.Folder.NTokenCache, $"player_{brokenVersion}_sts.txt");
+        string bcPath = PlayerContext.GetBytecodeCachePath(brokenVersion);
+        string nCachePath = Path.Combine(Path.GetTempPath(), $"lmp_test_sc_n_{Guid.NewGuid():N}.json");
+        string sCachePath = Path.Combine(Path.GetTempPath(), $"lmp_test_sc_s_{Guid.NewGuid():N}.json");
+        var prevVisitor = YoutubeClientUtils.VisitorData;
+        YoutubeClientUtils.VisitorData = "CgtVbml0VGVzdFZpc2l0b3I%3D";
+        Core.Youtube.Videos.VideoController.ResetBotDetectionState();
+
+        try
+        {
+            await File.WriteAllTextAsync(prepPath, "globalThis._result = { n: () => null, sig: () => null };").ConfigureAwait(false);
+            await File.WriteAllTextAsync(stsPath, "20810").ConfigureAwait(false);
+
+            var manager = new CountingManager(brokenVersion);
+            using var jsService = new JsDecryptionService(manager);
+            using var nDecryptor = new NTokenDecryptor(jsService, nCachePath);
+            using var sigDecryptor = new SigCipherDecryptor(jsService, sCachePath);
+            using var handler = new MultiSignedAudioHandler();
+            using var http = new HttpClient(handler);
+            var streamClient = new StreamClient(http, nDecryptor, sigDecryptor, isAuthenticatedCheck: () => true);
+
+            bool threw = false;
+            try
+            {
+                _ = await streamClient.GetManifestAsync(Core.Youtube.Videos.VideoId.Parse("dQw4w9WgXcQ"), CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Core.Youtube.Exceptions.VideoUnplayableException)
+            {
+                threw = true;
+            }
+            catch (Core.Youtube.Exceptions.BotDetectionException)
+            {
+                threw = true;
+            }
+
+            TestAssert.True(threw, "StreamClient must fail when all signed streams fail decryption");
+            TestAssert.Equal(2, manager.Calls,
+                $"Expected exactly 2 load calls (initial + 1 retry) for 3 signed itags in one response, got {manager.Calls}");
+            await Task.Delay(50).ConfigureAwait(false);
+        }
+        finally
+        {
+            YoutubeClientUtils.VisitorData = prevVisitor;
+            Core.Youtube.Videos.VideoController.ResetBotDetectionState();
+            DeleteFiles([prepPath, stsPath, bcPath, nCachePath, sCachePath]);
+        }
+    }
+
+    private sealed class MultiSignedAudioHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string body = request.Content != null ? await request.Content.ReadAsStringAsync(ct).ConfigureAwait(false) : "";
+            string json = body.Contains("\"WEB_REMIX\"", StringComparison.Ordinal)
+                ? """
+                  {
+                    "playabilityStatus": {"status": "OK"},
+                    "streamingData": {
+                      "adaptiveFormats": [
+                        {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 128000, "signatureCipher": "s=encSig1&sp=sig&url=https%3A%2F%2Frr1.test%2Fvideoplayback%3Fitag%3D140%26clen%3D100000"},
+                        {"itag": 250, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 70000, "signatureCipher": "s=encSig2&sp=sig&url=https%3A%2F%2Frr1.test%2Fvideoplayback%3Fitag%3D250%26clen%3D80000"},
+                        {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "signatureCipher": "s=encSig3&sp=sig&url=https%3A%2F%2Frr1.test%2Fvideoplayback%3Fitag%3D251%26clen%3D120000"}
+                      ]
+                    }
+                  }
+                  """
+                : """{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you’re not a bot"}}""";
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+            };
+        }
+    }
+
     [TestMethod(TestCategory.Unit, "Decryptors: fail loudly after retry and block encrypted n-token manifests", Group = TestGroups.System)]
     public static async Task TestDecryptorFailLoudAndEncryptedManifestGuardAsync()
     {

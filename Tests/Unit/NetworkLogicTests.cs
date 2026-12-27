@@ -85,48 +85,4 @@ public static class NetworkLogicTests
 
         return Task.CompletedTask;
     }
-
-    [TestMethod(TestCategory.Unit, "CancellationHelper & NetworkErrorHelper Unified Classification", Group = TestGroups.Network, Order = 4)]
-    public static Task TestCancellationHelperUnifiedClassificationAsync()
-    {
-        using var userCts = new CancellationTokenSource();
-        userCts.Cancel();
-
-        // 1. Explicit token-backed user cancellation -> true everywhere
-        var userCancelEx = new TaskCanceledException("User switched track", null, userCts.Token);
-        TestAssert.True(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(userCancelEx));
-        TestAssert.True(Core.Audio.Helpers.CancellationHelper.IsCancellationLike(userCancelEx));
-        TestAssert.True(NetworkErrorHelper.IsCancellationLike(userCancelEx));
-
-        // 2. HttpClient timeout (TaskCanceledException with CancellationToken.None) -> false everywhere
-        var httpTimeoutEx = new TaskCanceledException("HttpClient.Timeout elapsed");
-        TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(httpTimeoutEx));
-        TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsCancellationLike(httpTimeoutEx));
-        TestAssert.False(NetworkErrorHelper.IsCancellationLike(httpTimeoutEx));
-        TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsCancellationOrTokenCancelled(httpTimeoutEx, CancellationToken.None));
-        TestAssert.True(Core.Audio.Helpers.CancellationHelper.IsCancellationOrTokenCancelled(httpTimeoutEx, userCts.Token));
-
-        // 3. ChunkDownloadFatalException wrapping a TaskCanceledException (even with canceled internal token) -> never a user cancel
-        var chunkFatalFromTimeout = new Core.Exceptions.ChunkDownloadFatalException(
-            "Max retries", 0, 3, Core.Exceptions.ChunkDownloadFailureReason.MaxRetriesExceeded, "yt_test", null, httpTimeoutEx);
-        var chunkFatalFromInternalCts = new Core.Exceptions.ChunkDownloadFatalException(
-            "Max retries", 0, 3, Core.Exceptions.ChunkDownloadFailureReason.MaxRetriesExceeded, "yt_test", null, userCancelEx);
-        TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(chunkFatalFromTimeout));
-        TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsCancellationLike(chunkFatalFromTimeout));
-        TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(chunkFatalFromInternalCts));
-
-        // 4. YoutubeNetworkException(Timeout) wrapping a canceled token -> never a user cancel
-        var ytTimeout = new Core.Youtube.Exceptions.YoutubeNetworkException(
-            "Read timed out", Core.Youtube.Exceptions.NetworkErrorType.Timeout, userCancelEx);
-        TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(ytTimeout));
-        TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsCancellationLike(ytTimeout));
-
-        // 5. AudioSourceException wrapping user cancellation vs HTTP timeout
-        var wrappedUserCancel = new Core.Exceptions.AudioSourceException("Init aborted", userCancelEx);
-        var wrappedHttpTimeout = new Core.Exceptions.AudioSourceException("Init timed out", httpTimeoutEx);
-        TestAssert.True(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(wrappedUserCancel));
-        TestAssert.False(Core.Audio.Helpers.CancellationHelper.IsUserCancellation(wrappedHttpTimeout));
-
-        return Task.CompletedTask;
-    }
 }

@@ -58,6 +58,20 @@
             "problemMatcher": []
         },
         {
+            "label": "publish: dev (GitHub + Drive)",
+            "type": "shell",
+            "command": "python Tools\\publish_dev.py --drive",
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
+            "label": "publish: retry Drive (no build)",
+            "type": "shell",
+            "command": "python Tools\\publish_dev.py --drive-only",
+            "group": "build",
+            "problemMatcher": []
+        },
+        {
             "label": "tool: asm-audit",
             "type": "shell",
             "command": "python Tools\\audit_asm.py",

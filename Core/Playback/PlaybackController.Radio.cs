@@ -104,7 +104,9 @@ public sealed partial class PlaybackController
     public TrackInfo? PendingRadioSeedTrack => _pendingRadioSeedTrack ?? _retry?.Plan.Anchor.SeedTrack;
     public RadioWork Work { get; private set; }
     private RadioIssue _radioIssue;
+    private bool _radioIssueHasFilters;
     internal RadioIssue LastRadioIssue => Work is RadioWork.Empty or RadioWork.Failed ? _radioIssue : RadioIssue.None;
+    internal bool LastRadioIssueHasFilters => Work is RadioWork.Empty or RadioWork.Failed && _radioIssueHasFilters;
     public RadioSession? Station => _audio.Station;
 
     public (RadioSession? Station, RadioOwnerContext Owner,
@@ -714,6 +716,148 @@ public sealed partial class PlaybackController
         }
     }
 
+    /// <summary>
+    /// Selects up to <paramref name="maxSeeds"/> candidate neighbor video IDs from an unfiltered mix
+    /// when a track's filtered <c>RDAT</c> request returns only the seed row.
+    /// Same-artist tracks are prioritized so the resulting station stays close to the chosen track.
+    /// </summary>
+    internal static List<string> SelectFilteredFallbackSeeds(
+        RadioSession plan,
+        IReadOnlyList<TrackInfo> unfilteredTracks,
+        RadioDirectionSnapshot? direction = null,
+        int maxSeeds = 3)
+    {
+        var anchor = plan.Anchor;
+        string seedRawId = anchor.SeedVideoId;
+        string? anchorChannel = anchor.SeedTrack.ChannelId;
+        string anchorAuthor = anchor.SeedTrack.Author;
+
+        var seen = new HashSet<string>(plan.UsedReseedVideoIds, StringComparer.Ordinal)
+        {
+            seedRawId
+        };
+
+        var sameArtist = new List<string>(maxSeeds);
+        var others = new List<string>(maxSeeds);
+
+        for (int i = 0; i < unfilteredTracks.Count; i++)
+        {
+            var track = unfilteredTracks[i];
+            if (!RadioAnchor.IsUsableSeed(track))
+                continue;
+            if (direction?.Blocks(anchor.DirectionKey, track.Id) == true)
+                continue;
+
+            string rawId = track.GetRawId();
+            if (!seen.Add(rawId))
+                continue;
+
+            bool matchesArtist = (!string.IsNullOrWhiteSpace(anchorChannel) &&
+                                  string.Equals(anchorChannel, track.ChannelId, StringComparison.Ordinal))
+                              || (!string.IsNullOrWhiteSpace(anchorAuthor) &&
+                                  string.Equals(anchorAuthor, track.Author, StringComparison.OrdinalIgnoreCase));
+
+            if (matchesArtist)
+            {
+                if (sameArtist.Count < maxSeeds)
+                    sameArtist.Add(rawId);
+            }
+            else if (others.Count < maxSeeds)
+            {
+                others.Add(rawId);
+            }
+
+            if (sameArtist.Count >= maxSeeds)
+                break;
+        }
+
+        if (sameArtist.Count < maxSeeds)
+        {
+            for (int i = 0; i < others.Count && sameArtist.Count < maxSeeds; i++)
+                sameArtist.Add(others[i]);
+        }
+
+        return sameArtist;
+    }
+
+    internal static async Task<(RadioSession Plan, YtmRadioPage Page, RadioSession Updated, int Attempts)?>
+        TryFilteredNeighborReseedAsync(
+            IRadioMetadataProvider provider,
+            RadioSession plan,
+            RadioDirectionSnapshot? direction,
+            CancellationToken ct)
+    {
+        if (plan.ActiveFilters.Count == 0 || ct.IsCancellationRequested)
+            return null;
+
+        string baseMixId = string.Concat(YtmRadioPlaylistIdBuilder.TrackMixPrefix, plan.Anchor.SeedVideoId);
+        YtmRadioPage? unfiltered;
+        try
+        {
+            unfiltered = await provider.GetRadioPageAsync(new(plan.Anchor.SeedVideoId, baseMixId), ct)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            Log.Warn($"[Radio] Filtered fallback base mix unavailable: {ex.GetType().Name}");
+            return null;
+        }
+
+        if (unfiltered == null || unfiltered.IsFallbackQueue || unfiltered.Tracks.Count == 0)
+            return null;
+
+        var candidates = SelectFilteredFallbackSeeds(plan, unfiltered.Tracks, direction, maxSeeds: 3);
+        if (candidates.Count == 0)
+            return null;
+
+        YtmFilterToken[] filters = [.. plan.ActiveFilters];
+        var used = new List<string>(plan.UsedReseedVideoIds);
+        int attempts = 0;
+
+        for (int i = 0; i < candidates.Count; i++)
+        {
+            if (ct.IsCancellationRequested)
+                return null;
+
+            string neighborId = candidates[i];
+            attempts++;
+            used.Add(neighborId);
+
+            var neighborPlan = plan with
+            {
+                ActivePlaylistId = YtmRadioPlaylistIdBuilder.Build(neighborId, basePlaylistId: null, filters),
+                ContinuationToken = null,
+                UsedReseedVideoIds = [.. used]
+            };
+
+            var neighborPage = await ReadAutoReseedPageAsync(provider, neighborId, neighborPlan, ct)
+                .ConfigureAwait(false);
+            if (neighborPage == null)
+                continue;
+
+            var validated = neighborPlan.WithRadioPage(neighborPage, isContinuation: false);
+            if (validated == null)
+                continue;
+
+            bool hasTrack = false;
+            for (int j = 0; j < neighborPage.Tracks.Count; j++)
+            {
+                var t = neighborPage.Tracks[j];
+                if (t.Id == plan.Anchor.SeedTrack.Id)
+                    continue;
+                if (direction?.Blocks(plan.Anchor.DirectionKey, t.Id) == true)
+                    continue;
+                hasTrack = true;
+                break;
+            }
+
+            if (hasTrack)
+                return (neighborPlan, neighborPage, validated, attempts);
+        }
+
+        return null;
+    }
+
     internal static RadioWork RadioNoSuggestionsResult(bool reserveAppended, bool unavailable = false) =>
         reserveAppended ? RadioWork.Idle : unavailable ? RadioWork.Failed : RadioWork.Empty;
 
@@ -800,8 +944,8 @@ public sealed partial class PlaybackController
         bool reserveAppended = false;
         RadioIssue issue = RadioIssue.None;
         var admission = new RadioAdmission();
-        int received = 0, candidates = 0, seedRows = 0, blocked = 0, reseeds = 0;
-        bool fallback = false, cursor = false;
+        int received = 0, candidates = 0, seedRows = 0, blocked = 0, reseeds = 0, chipCount = 0, contLen = 0;
+        bool fallback = false, cursor = false, isInfinite = false;
         string validation = "not-checked";
         bool usedContinuation = UsesRadioContinuation(plan, action);
         string? retryReseed = action == RadioWork.Adding ? plan.PendingFailedReseed : null;
@@ -984,6 +1128,35 @@ public sealed partial class PlaybackController
             else
             {
                 page = await ReadAnchoredRadioPageAsync(provider, plan, action, request.Token).ConfigureAwait(false);
+
+                // When YouTube hasn't indexed a filtered mood/energy embedding for the exact seed track,
+                // it returns only the seed row (plus a dead continuation loop). Try up to 3 neighbors from
+                // the track's own unfiltered mix (same artist first) while keeping the original anchor.
+                if (tuneTarget == null && plan.ActiveFilters.Count > 0 && page != null && !page.IsFallbackQueue)
+                {
+                    RadioDirectionSnapshot? probeDirection;
+                    bool needsNeighborFallback;
+                    lock (_radioGate)
+                    {
+                        if (!IsCurrentRequest()) { result = RadioWork.Interrupted; return; }
+                        probeDirection = DirectionSnapshotLocked(owner);
+                        var initialEligible = EligibleTracks(page.Tracks, probeDirection);
+                        needsNeighborFallback = initialEligible.Length == 0 && blocked == 0
+                            && ValidateRadioPage(plan, page, continuation: false, tuning: false, out _) == RadioIssue.None;
+                    }
+
+                    if (needsNeighborFallback)
+                    {
+                        var fallbackHit = await TryFilteredNeighborReseedAsync(
+                            provider, plan, probeDirection, request.Token).ConfigureAwait(false);
+                        if (fallbackHit is { } hit)
+                        {
+                            pagePlan = hit.Plan;
+                            page = hit.Page;
+                            reseeds += hit.Attempts;
+                        }
+                    }
+                }
             }
             Task<bool>? anchoredCommit = null;
             lock (_radioGate)
@@ -992,7 +1165,10 @@ public sealed partial class PlaybackController
                 received = page?.Tracks.Count ?? 0;
                 candidates = blocked = seedRows = 0;
                 fallback = page?.IsFallbackQueue == true;
-                cursor = !string.IsNullOrEmpty(page?.ContinuationToken);
+                isInfinite = page?.IsInfinite == true;
+                chipCount = page?.Chips.Count ?? 0;
+                contLen = page?.ContinuationToken?.Length ?? 0;
+                cursor = contLen > 0;
                 issue = ValidateRadioPage(pagePlan, page, usedContinuation, tuneTarget != null, out var updatedPlan);
                 validation = issue == RadioIssue.StyleMismatch ? "mismatch" :
                     updatedPlan == null || usedContinuation ? "not-checked" : "accepted";
@@ -1135,7 +1311,8 @@ public sealed partial class PlaybackController
                     }
                     _retry = retryable ? new(retryPlan, action, version, owner, isFilterEdit, tuneTarget) : null;
                     _radioIssue = showFailure ? issue : RadioIssue.None;
-                    Log.Info($"[Radio] action={action} tune={tuneTarget != null} filters={plan.ActiveFilters.Count} validation={validation} fallback={fallback} cursor={cursor} continuation={usedContinuation} reseeds={reseeds} parsed={received} seedRows={seedRows} directionBlocked={blocked} candidates={candidates} admitted={admission.Count} advanced={cursorAdvanced != null} reserve={reserveAppended} result={result} reason={issue} visible={showFailure} retry={retryable}");
+                    _radioIssueHasFilters = showFailure && plan.ActiveFilters.Count > 0;
+                    Log.Info($"[Radio] action={action} tune={tuneTarget != null} pid={plan.ActivePlaylistId} filters={plan.ActiveFilters.Count} validation={validation} fallback={fallback} inf={isInfinite} chips={chipCount} cursor={cursor} contLen={contLen} continuation={usedContinuation} reseeds={reseeds} parsed={received} seedRows={seedRows} directionBlocked={blocked} candidates={candidates} admitted={admission.Count} advanced={cursorAdvanced != null} reserve={reserveAppended} result={result} reason={issue} visible={showFailure} retry={retryable}");
                     _pendingRadioTitle = null;
                     _pendingRadioSeedTrack = null;
                     _pendingFilterEdit = null;

@@ -1152,4 +1152,69 @@ public static class RadioQueueTests
         return Task.CompletedTask;
     }
 
+    [TestMethod(TestCategory.Unit, "Radio: filtered fallback prioritizes same-artist neighbors and preserves anchor", Group = TestGroups.Playlists)]
+    public static async Task TestFilteredNeighborReseedAsync()
+    {
+        TestAssert.True(YtmRadioFilterCatalog.TryGetKnown("pY", out var popular));
+        var anchorTrack = new TrackInfo { Id = "S8YiH5pajQ0", Title = "На луне", Author = "Midix", ChannelId = "UC_MIDIX" };
+        var otherArtist = new TrackInfo { Id = "xIozGIl6lxI", Title = "Вечно", Author = "sqaute", ChannelId = "UC_OTHER" };
+        var sameArtist = new TrackInfo { Id = "tssIb-YdysY", Title = "Запах крови", Author = "Midix", ChannelId = "UC_MIDIX" };
+        var thirdTrack = new TrackInfo { Id = "x57QTKe-f3I", Title = "лицемер", Author = "volhey", ChannelId = "UC_THIRD" };
+        var resultTrack = new TrackInfo { Id = "ZhAdNW1lyho", Title = "что тебя гложет", Author = "k0vertessence", ChannelId = "UC_FOURTH" };
+
+        var plan = new RadioSession(RadioAnchor.ForTrack(anchorTrack))
+        {
+            ActiveFilters = [popular],
+            ActivePlaylistId = YtmRadioPlaylistIdBuilder.Build(anchorTrack.Id, null, [popular])
+        };
+
+        var ordered = PlaybackController.SelectFilteredFallbackSeeds(
+            plan, [anchorTrack, otherArtist, sameArtist, thirdTrack], direction: null, maxSeeds: 3);
+        TestAssert.Equal(3, ordered.Count);
+        TestAssert.Equal(sameArtist.GetRawId(), ordered[0]);
+        TestAssert.Equal(otherArtist.GetRawId(), ordered[1]);
+        TestAssert.Equal(thirdTrack.GetRawId(), ordered[2]);
+
+        var provider = new FakeNeighborRadioProvider(req =>
+        {
+            if (req.PlaylistId == "RDAMVMS8YiH5pajQ0")
+                return new YtmRadioPage([anchorTrack, otherArtist, sameArtist, thirdTrack], null, [], req.PlaylistId, true, false);
+            if (req.PlaylistId == "RDATpYvtssIb-YdysY")
+                return new YtmRadioPage([sameArtist, resultTrack], "next_cur", [], "RDATpYvtssIb-YdysY", false, false);
+            return null;
+        });
+
+        var hit = await PlaybackController.TryFilteredNeighborReseedAsync(provider, plan, direction: null, CancellationToken.None)
+            .ConfigureAwait(false);
+        TestAssert.True(hit.HasValue);
+        TestAssert.Equal(1, hit!.Value.Attempts);
+        TestAssert.Equal("RDATpYvtssIb-YdysY", hit.Value.Plan.ActivePlaylistId);
+        TestAssert.Equal(anchorTrack.GetRawId(), hit.Value.Plan.Anchor.SeedVideoId);
+        TestAssert.Equal(2, hit.Value.Page.Tracks.Count);
+        TestAssert.Equal("next_cur", hit.Value.Updated.ContinuationToken);
+
+        // A neighbor returning mismatched/unfiltered RDAMVM must be rejected.
+        var badProvider = new FakeNeighborRadioProvider(req =>
+        {
+            if (req.PlaylistId == "RDAMVMS8YiH5pajQ0")
+                return new YtmRadioPage([anchorTrack, sameArtist], null, [], req.PlaylistId, true, false);
+            if (req.PlaylistId == "RDATpYvtssIb-YdysY")
+                return new YtmRadioPage([sameArtist, resultTrack], null, [], "RDAMVMtssIb-YdysY", true, false);
+            return null;
+        });
+
+        var miss = await PlaybackController.TryFilteredNeighborReseedAsync(badProvider, plan, direction: null, CancellationToken.None)
+            .ConfigureAwait(false);
+        TestAssert.False(miss.HasValue);
+    }
+
+    private sealed class FakeNeighborRadioProvider(Func<YtmRadioRequest, YtmRadioPage?> onPage) : IRadioMetadataProvider
+    {
+        public Task<YtmRadioPage?> GetRadioPageAsync(YtmRadioRequest request, CancellationToken ct) =>
+            Task.FromResult(onPage(request));
+
+        public Task<YtmRadioPage?> GetRadioContinuationAsync(string continuationToken, CancellationToken ct) =>
+            Task.FromResult<YtmRadioPage?>(null);
+    }
+
 }

@@ -50,28 +50,50 @@ public static class NetworkArchitectureTests
         return Task.CompletedTask;
     }
 
-    [TestMethod(TestCategory.Unit, "Network errors: explicit timeout is not user cancellation or TLS failure", Group = TestGroups.Network)]
+    [TestMethod(TestCategory.Unit, "Network errors: cancellation, wrappers and typed timeout classification", Group = TestGroups.Network)]
     public static Task TestTypedTimeoutAndCancellationAsync()
     {
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
 
-        var timeout = new TaskCanceledException("Synthetic internal timeout",
+        var userCancellation = new TaskCanceledException("Synthetic caller cancellation", null, cancelled.Token);
+        var tokenlessTimeout = new TaskCanceledException("Synthetic HTTP timeout");
+        var explicitTimeout = new TaskCanceledException("Synthetic internal timeout",
             new TimeoutException("Synthetic timed deadline"), cancelled.Token);
-        TestAssert.True(NetworkErrorHelper.IsTimeoutFailure(timeout));
-        TestAssert.False(CancellationHelper.IsUserCancellation(timeout));
-        TestAssert.False(NetworkErrorHelper.IsCancellationLike(timeout));
-        TestAssert.False(NetworkErrorHelper.IsSslOrTlsHandshakeFailure(timeout));
-        TestAssert.Equal("timeout", NetworkErrorHelper.DescribeTransportFailure(timeout));
-        // Explicit caller cancellation still wins when the caller provides its own token.
-        TestAssert.True(CancellationHelper.IsCancellationOrTokenCancelled(timeout, cancelled.Token));
-
-        var userCancellation = new OperationCanceledException("Synthetic cancellation",
+        var abortIo = new OperationCanceledException("Synthetic caller abort",
             new IOException("Synthetic abort"), cancelled.Token);
-        TestAssert.True(CancellationHelper.IsUserCancellation(userCancellation));
-        TestAssert.False(NetworkErrorHelper.IsTimeoutFailure(userCancellation));
-        TestAssert.False(NetworkErrorHelper.IsSslOrTlsHandshakeFailure(userCancellation));
 
+        // Union of the old unified-classification check and typed-timeout regression.
+        (Exception Error, bool IsUserCancellation)[] cases =
+        [
+            (userCancellation, true),
+            (tokenlessTimeout, false),
+            (explicitTimeout, false),
+            (abortIo, true),
+            (new Core.Exceptions.ChunkDownloadFatalException("Synthetic exhaustion", 0, 3,
+                Core.Exceptions.ChunkDownloadFailureReason.MaxRetriesExceeded, "fixture", null, tokenlessTimeout), false),
+            (new Core.Exceptions.ChunkDownloadFatalException("Synthetic exhaustion", 0, 3,
+                Core.Exceptions.ChunkDownloadFailureReason.MaxRetriesExceeded, "fixture", null, userCancellation), false),
+            (new YoutubeNetworkException("Synthetic typed timeout", NetworkErrorType.Timeout, userCancellation), false),
+            (new Core.Exceptions.AudioSourceException("Synthetic init abort", userCancellation), true),
+            (new Core.Exceptions.AudioSourceException("Synthetic init timeout", tokenlessTimeout), false)
+        ];
+
+        foreach (var (error, expected) in cases)
+        {
+            string context = error.GetType().Name + ": " + error.Message;
+            TestAssert.Equal(expected, CancellationHelper.IsUserCancellation(error), context);
+            TestAssert.Equal(expected, CancellationHelper.IsCancellationLike(error), context);
+            TestAssert.Equal(expected, NetworkErrorHelper.IsCancellationLike(error), context);
+            TestAssert.Equal(expected, CancellationHelper.IsCancellationOrTokenCancelled(error, CancellationToken.None), context);
+            TestAssert.True(CancellationHelper.IsCancellationOrTokenCancelled(error, cancelled.Token), context);
+        }
+
+        TestAssert.True(NetworkErrorHelper.IsTimeoutFailure(explicitTimeout));
+        TestAssert.False(NetworkErrorHelper.IsSslOrTlsHandshakeFailure(explicitTimeout));
+        TestAssert.Equal("timeout", NetworkErrorHelper.DescribeTransportFailure(explicitTimeout));
+        TestAssert.False(NetworkErrorHelper.IsTimeoutFailure(abortIo));
+        TestAssert.False(NetworkErrorHelper.IsSslOrTlsHandshakeFailure(abortIo));
         TestAssert.True(NetworkErrorHelper.IsTimeoutFailure(new SocketException((int)SocketError.TimedOut)));
         TestAssert.False(NetworkErrorHelper.IsSslOrTlsHandshakeFailure(new TimeoutException()));
         return Task.CompletedTask;

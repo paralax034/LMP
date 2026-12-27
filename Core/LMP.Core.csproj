@@ -49,4 +49,12 @@
     <ProjectReference Include="..\SharpJaad.AAC\SharpJaad.AAC.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="Integrations\Updates\DriveUpdatePublicKey.spki" LogicalName="LMP.DriveUpdatePublicKey.spki" />
+    <!-- Optional public read-only Drive API configuration; never embed an OAuth credential. -->
+    <EmbeddedResource Include="$(LOCALAPPDATA)\LMP-Publisher\drive-update-source.json"
+                      LogicalName="LMP.DriveUpdateSource.json"
+                      Condition="'$(DisableDriveUpdateSource)' != 'true' And '$(LOCALAPPDATA)' != '' And Exists('$(LOCALAPPDATA)\LMP-Publisher\drive-update-source.json')" />
+  </ItemGroup>
+
 </Project>

@@ -29,6 +29,7 @@ public sealed class JsDecryptionService : IDisposable
     private IntPtr _handle = IntPtr.Zero;
     private volatile string? _currentPlayerVersion;
     private volatile bool _initialized;
+    private int _invalidationEpoch;
     private readonly OperationLifetime _lifetime = new();
 
     /// <summary>Serializes all native calls: QuickJS is not thread-safe.</summary>
@@ -201,6 +202,7 @@ public sealed class JsDecryptionService : IDisposable
     /// </remarks>
     public void InvalidatePlayerContextAndBytecode()
     {
+        Interlocked.Increment(ref _invalidationEpoch);
         var version = _currentPlayerVersion;
 
         _initialized = false;
@@ -293,7 +295,8 @@ public sealed class JsDecryptionService : IDisposable
 
             if (bytecode is { Length: > 0 })
             {
-                _ = SaveBytecodeCacheAsync(bytecodePath, bytecode);
+                int saveEpoch = Volatile.Read(ref _invalidationEpoch);
+                _ = SaveBytecodeCacheAsync(bytecodePath, bytecode, saveEpoch);
             }
         }
 
@@ -360,15 +363,32 @@ public sealed class JsDecryptionService : IDisposable
         }
     }
 
-    private static async Task SaveBytecodeCacheAsync(string bytecodePath, byte[] bytecode)
+    private async Task SaveBytecodeCacheAsync(string bytecodePath, byte[] bytecode, int epoch)
     {
+        var tempPath = $"{bytecodePath}.{epoch}.tmp";
         try
         {
-            await File.WriteAllBytesAsync(bytecodePath, bytecode, CancellationToken.None).ConfigureAwait(false);
+            if (epoch != Volatile.Read(ref _invalidationEpoch))
+                return;
+
+            var dir = Path.GetDirectoryName(bytecodePath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+
+            await File.WriteAllBytesAsync(tempPath, bytecode, CancellationToken.None).ConfigureAwait(false);
+
+            if (epoch != Volatile.Read(ref _invalidationEpoch))
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                return;
+            }
+
+            File.Move(tempPath, bytecodePath, overwrite: true);
             Log.Info($"[JsDecryptionService] Bytecode cached: {bytecode.Length / 1024}KB");
         }
         catch (Exception ex)
         {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
             Log.Warn($"[JsDecryptionService] Bytecode save failed: {ex.Message}");
         }
     }

@@ -150,14 +150,25 @@ public static class CipherTests
         for (int i = 0; i < versions.Length; i++)
         {
             var version = versions[i];
-            var context = PlayerContext.LoadFromCacheNoExpiry(version);
+            var context = PlayerContext.LoadFromCacheNoExpiry(version, requireRawBaseJs: true)
+                       ?? PlayerContext.LoadFromCacheNoExpiry(version, requireRawBaseJs: false);
             if (context is null)
             {
                 Log.Warn($"  ⊘ Skipped: no cached player artifacts for {version}");
                 continue;
             }
 
-            var fixedManager = new FixedPlayerContextManager(context);
+            // Re-run current AST solver when raw base.js exists so regressions cannot hide behind stale bytecode.
+            var testContext = !string.IsNullOrEmpty(context.BaseJs)
+                ? new PlayerContext(
+                    version,
+                    string.Empty,
+                    preprocessedJs: YoutubeAstSolver.PreprocessPlayer(context.BaseJs),
+                    sts: context.Sts,
+                    clientVersion: context.ClientVersion)
+                : context;
+
+            var fixedManager = new FixedPlayerContextManager(testContext);
             using var jsService = new JsDecryptionService(fixedManager);
 
             await jsService.EnsureInitializedAsync(ct).ConfigureAwait(false);
@@ -234,8 +245,12 @@ public static class CipherTests
         await Task.WhenAll(nTask, sigTask).ConfigureAwait(false);
         sw.Stop();
 
-        TestAssert.True(sigTask.Result != sigToken || nTask.Result != nToken,
-            "Both n and sig returned unchanged — QuickJS execution failed");
+        TestAssert.NotNullOrEmpty(nTask.Result, "Concurrent n-token decryption returned null/empty");
+        TestAssert.False(string.Equals(nTask.Result, nToken, StringComparison.Ordinal),
+            "Concurrent n-token decryption returned unchanged token");
+        TestAssert.NotNullOrEmpty(sigTask.Result, "Concurrent signature decryption returned null/empty");
+        TestAssert.False(string.Equals(sigTask.Result, sigToken, StringComparison.Ordinal),
+            "Concurrent signature decryption returned unchanged signature");
 
         Log.Info($"[SigCipher] Concurrent calls completed in {sw.ElapsedMilliseconds}ms");
     }

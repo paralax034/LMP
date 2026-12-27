@@ -168,6 +168,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
                 RadioWork.Failed => L["Radio_Unavailable"],
                 RadioWork.Empty when PlayerControl.LastRadioIssue == RadioIssue.Exhausted => L["Radio_ExhaustedHint"],
                 RadioWork.Empty when PlayerControl.LastRadioIssue is RadioIssue.Filtered or RadioIssue.NoEligible => L["Radio_NoEligibleHint"],
+                RadioWork.Empty when PlayerControl.LastRadioIssueHasFilters => L["Radio_EmptyFilteredHint"],
                 RadioWork.Empty => L[IsEmpty ? "Radio_EmptyHint" : "Radio_EmptyQueueUnchanged"],
                 RadioWork.Interrupted => L["Radio_InterruptedHint"],
                 _ => RadioStatus

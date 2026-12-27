@@ -122,9 +122,8 @@ public static class LoggerTests
 #endif
                 logPath = processor.LogFilePath;
 
-                // Two identical messages at different timestamps -> collapsed with repeated 1x
+                // Two consecutive identical messages -> collapsed with repeated 1x
                 processor.EnqueueUtf8(LogLevel.Error, "Socket timeout on CDN node"u8);
-                Thread.Sleep(5);
                 processor.EnqueueUtf8(LogLevel.Error, "Socket timeout on CDN node"u8);
 
                 // Intervening message B -> breaks consecutive run, then A again -> A is NOT merged across B

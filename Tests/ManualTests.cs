@@ -175,10 +175,20 @@ public static class ManualTests
         Console.WriteLine(new string('=', 70));
 
         var runner = new TestRunner(AppEntry.Services);
-        int passed = 0, failed = 0, skipped = 0;
+        int passed = 0, failed = 0, skipped = 0, notRun = 0;
+        TestCategory? currentCategory = null;
 
+        void PrintCategory(TestDescriptor descriptor)
+        {
+            if (currentCategory == descriptor.Category) return;
+            currentCategory = descriptor.Category;
+            Console.WriteLine($"\n▶ {FormatCategoryHeader(descriptor.Category)}\n");
+        }
+
+        runner.TestStarting += PrintCategory;
         runner.TestCompleted += (descriptor, result) =>
         {
+            PrintCategory(descriptor); // Unstarted tests have a completion but no starting event.
             var icon = result.State switch
             {
                 TestRunState.Passed => "✓",
@@ -196,43 +206,21 @@ public static class ManualTests
                 case TestRunState.Passed: Interlocked.Increment(ref passed); break;
                 case TestRunState.Failed: Interlocked.Increment(ref failed); break;
                 case TestRunState.Skipped: Interlocked.Increment(ref skipped); break;
+                case TestRunState.NotRun: Interlocked.Increment(ref notRun); break;
             }
         };
 
-        TestCategory? currentCategory = null;
-        var batch = new List<TestDescriptor>(matched.Count);
-
-        for (int i = 0; i < matched.Count; i++)
-        {
-            var test = matched[i];
-            if (currentCategory != test.Category)
-            {
-                if (batch.Count > 0)
-                {
-                    await runner.RunBatchAsync(batch, ct).ConfigureAwait(false);
-                    batch.Clear();
-                }
-
-                currentCategory = test.Category;
-                Console.WriteLine($"\n▶ {FormatCategoryHeader(currentCategory.Value)}\n");
-            }
-
-            batch.Add(test);
-        }
-
-        if (batch.Count > 0)
-        {
-            await runner.RunBatchAsync(batch, ct).ConfigureAwait(false);
-        }
+        await runner.RunBatchAsync(matched, ct).ConfigureAwait(false);
 
         sw.Stop();
 
         Console.WriteLine("\n" + new string('=', 70));
-        Console.WriteLine($"  RESULTS: {passed} passed, {failed} failed, {skipped} skipped ({sw.Elapsed.TotalSeconds:F1}s)");
+        string omitted = notRun > 0 ? $", {notRun} not run" : "";
+        Console.WriteLine($"  RESULTS: {passed} passed, {failed} failed, {skipped} skipped{omitted} ({sw.Elapsed.TotalSeconds:F1}s)");
         Console.WriteLine(new string('=', 70));
         Console.WriteLine($"  Full log: {Log.CurrentLogFile}\n");
 
-        return failed > 0 ? 1 : 0;
+        return failed > 0 || notRun > 0 || ct.IsCancellationRequested ? 1 : 0;
     }
 
     private static bool TryMatchPrefix(
