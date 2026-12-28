@@ -21,7 +21,13 @@ public partial class QueueView : UserControl
     private long? _shownRadioFailureVersion;
     private TrackListControl? _trackList;
     private ScrollViewer? _scrollViewer;
-    private long _scrollRequestRevision;
+    private long _scrollIntentRevision;
+    private QueueViewModel.QueueScrollRequest? _pendingFollow;
+    private readonly Action _dispatchFollow;
+    private bool _followScheduled, _openQueueScheduled;
+    private string? _lastStationFollowedTrackId;
+    private long _lastStationFollowedLifecycle;
+    private QueueViewModel.QueueScrollInput _lastStationFollowedInput, _openQueueInput;
     private AmbientBackdrop? _ambientBackdrop;
     private QueueViewModel? _currentVm;
     private MenuFlyout? _openRadioFlyout;
@@ -38,6 +44,7 @@ public partial class QueueView : UserControl
 
     public QueueView()
     {
+        _dispatchFollow = DispatchFollow;
         InitializeComponent();
         if (this.FindControl<Grid>("RadioRow") is { } row)
         {
@@ -58,11 +65,12 @@ public partial class QueueView : UserControl
         // Page navigation is detected by the activation of IsHitTestVisible (an InputElement property).
         if (change.Property == IsHitTestVisibleProperty || change.Property == IsVisibleProperty)
         {
-            Interlocked.Increment(ref _scrollRequestRevision);
-            if (change.GetNewValue<bool>())
-                ScheduleScrollToPlayingTrack(ensureVisible: false);
-            else
+            if (change.Property == IsHitTestVisibleProperty && change.GetNewValue<bool>())
+                ScheduleOpenQueueFollow();
+            else if (!change.GetNewValue<bool>())
             {
+                Interlocked.Increment(ref _scrollIntentRevision);
+                CancelFollow();
                 CloseOpenRadioFlyout();
                 CloseQueueFilter();
                 CloseRadioMemory();
@@ -73,7 +81,7 @@ public partial class QueueView : UserControl
     protected override void OnDataContextChanged(EventArgs e)
     {
         base.OnDataContextChanged(e);
-        Interlocked.Increment(ref _scrollRequestRevision);
+        CancelFollow();
         CloseOpenRadioFlyout();
         CloseQueueFilter();
         CloseRadioMemory();
@@ -89,6 +97,13 @@ public partial class QueueView : UserControl
 
         _ambientBackdrop = this.FindControl<AmbientBackdrop>("AmbientBackdrop");
         _scrollViewer = this.FindControl<ScrollViewer>("QueueScrollViewer");
+        if (_scrollViewer is { } scroll)
+        {
+            scroll.AddHandler(PointerWheelChangedEvent, OnManualQueueScroll, RoutingStrategies.Tunnel, handledEventsToo: true);
+            scroll.AddHandler(PointerPressedEvent, OnManualQueueScroll, RoutingStrategies.Tunnel, handledEventsToo: true);
+            scroll.AddHandler(KeyDownEvent, OnQueueScrollKey, RoutingStrategies.Tunnel, handledEventsToo: true);
+            scroll.PropertyChanged += OnScrollReadinessChanged;
+        }
 
         if (_ambientBackdrop != null)
         {
@@ -101,8 +116,7 @@ public partial class QueueView : UserControl
         if (_ambientBackdrop != null && _currentVm != null)
             _currentVm.TopGlowAttenuation = _ambientBackdrop.EffectiveTopFactor;
 
-        if (IsHitTestVisible)
-            ScheduleScrollToPlayingTrack(ensureVisible: false);
+        if (IsHitTestVisible) ScheduleOpenQueueFollow();
     }
 
     private void OnRadioFlyoutOpened(object? sender, EventArgs e)
@@ -564,6 +578,13 @@ public partial class QueueView : UserControl
         }
         if (e.PropertyName == nameof(QueueViewModel.IsEmpty) && _currentVm?.IsEmpty == true)
             CloseQueueFilter();
+        if (e.PropertyName == nameof(QueueViewModel.FilterQuery) &&
+            !string.IsNullOrWhiteSpace(_currentVm?.FilterQuery))
+            RecordManualIntent();
+        if (_pendingFollow != null && e.PropertyName is (nameof(QueueViewModel.ShowQueueTracks) or
+            nameof(QueueViewModel.RadioIdentity) or nameof(QueueViewModel.RadioFeedbackRevision) or
+            nameof(QueueViewModel.CurrentTrackIndex) or nameof(QueueViewModel.TotalCount)))
+            ScheduleFollow();
     }
 
     private void OnBackdropTopGlowFactorChanged(double factor)
@@ -574,7 +595,14 @@ public partial class QueueView : UserControl
     private void OnDetachedFromVisualTreeHandler(object? sender, VisualTreeAttachmentEventArgs e)
     {
         ViewModelBase.SuspendLevelChanged -= OnScrollSuspendLevelChanged;
-        Interlocked.Increment(ref _scrollRequestRevision);
+        CancelFollow();
+        if (_scrollViewer is { } scroll)
+        {
+            scroll.RemoveHandler(PointerWheelChangedEvent, OnManualQueueScroll);
+            scroll.RemoveHandler(PointerPressedEvent, OnManualQueueScroll);
+            scroll.RemoveHandler(KeyDownEvent, OnQueueScrollKey);
+            scroll.PropertyChanged -= OnScrollReadinessChanged;
+        }
         if (_ambientBackdrop != null)
         {
             _ambientBackdrop.TopGlowFactorChanged -= OnBackdropTopGlowFactorChanged;
@@ -593,13 +621,14 @@ public partial class QueueView : UserControl
     {
         if (ReferenceEquals(_currentVm, vm))
             return;
-        Interlocked.Increment(ref _scrollRequestRevision);
+        CancelFollow();
+        Interlocked.Increment(ref _scrollIntentRevision);
+        _lastStationFollowedTrackId = null;
 
         if (_currentVm != null)
         {
-            _currentVm.ScrollToCurrentRequested -= OnScrollToCurrentRequested;
-            _currentVm.ScrollToTopRequested -= OnScrollToTopRequested;
-            _currentVm.EnsureCurrentVisibleRequested -= OnEnsureCurrentVisibleRequested;
+            _currentVm.QueueFollowRequested -= OnQueueFollowRequested;
+            _currentVm.CaptureScrollIntentRevision = null;
             _currentVm.PropertyChanged -= OnQueueViewModelPropertyChanged;
         }
 
@@ -608,71 +637,151 @@ public partial class QueueView : UserControl
 
         if (_currentVm != null)
         {
-            _currentVm.ScrollToCurrentRequested += OnScrollToCurrentRequested;
-            _currentVm.ScrollToTopRequested += OnScrollToTopRequested;
-            _currentVm.EnsureCurrentVisibleRequested += OnEnsureCurrentVisibleRequested;
+            _currentVm.QueueFollowRequested += OnQueueFollowRequested;
+            _currentVm.CaptureScrollIntentRevision = CaptureManualScrollInput;
             _currentVm.PropertyChanged += OnQueueViewModelPropertyChanged;
         }
     }
 
-    private void OnScrollSuspendLevelChanged(SuspendLevel _) =>
-        Interlocked.Increment(ref _scrollRequestRevision);
+    private void OnScrollSuspendLevelChanged(SuspendLevel _)
+    {
+        long revision = Interlocked.Increment(ref _scrollIntentRevision);
+        if (Dispatcher.UIThread.CheckAccess()) CancelFollow();
+        else Dispatcher.UIThread.Post(() =>
+        {
+            if (revision == Volatile.Read(ref _scrollIntentRevision)) CancelFollow();
+        });
+    }
 
     private bool CanScrollQueue() => IsHitTestVisible && PersistentPageHost.CanAnimateVisual(this);
 
-    private void OnScrollToCurrentRequested()
+    private QueueViewModel.QueueScrollInput CaptureManualScrollInput() =>
+        new(Volatile.Read(ref _scrollIntentRevision), Volatile.Read(ref _trackList)?.ManualScrollIntentRevision ?? 0);
+
+    private void OnManualQueueScroll(object? sender, RoutedEventArgs e) => RecordManualIntent();
+
+    private void OnQueueScrollKey(object? sender, KeyEventArgs e)
     {
-        Interlocked.Increment(ref _scrollRequestRevision);
-        ScrollToPlayingTrack(smooth: true);
+        if (e.Key is Key.Up or Key.Down or Key.PageUp or Key.PageDown or Key.Home or Key.End)
+            RecordManualIntent();
     }
 
-    private void OnEnsureCurrentVisibleRequested() => ScheduleScrollToPlayingTrack(ensureVisible: true);
-
-    private void ScheduleScrollToPlayingTrack(bool ensureVisible)
+    private void RecordManualIntent()
     {
-        if (!CanScrollQueue() || DataContext is not QueueViewModel vm) return;
-        var list = _trackList ?? this.FindControl<TrackListControl>("QueueTrackList");
-        if (list == null) return;
+        Interlocked.Increment(ref _scrollIntentRevision);
+        CancelFollow();
+    }
 
-        long revision = Interlocked.Increment(ref _scrollRequestRevision);
-        long lifecycleRevision = vm.ScrollLifecycleRevision;
-        long inputRevision = list.ScrollIntentRevision;
+    // Explicit navigation to Queue keeps the historical "show current track" UX. Window
+    // show/restoration neither hits this activation route nor renews an old pending intent.
+    private void ScheduleOpenQueueFollow()
+    {
+        if (_scrollViewer == null) return;
+        _openQueueInput = CaptureManualScrollInput();
+        if (_openQueueScheduled) return;
+        _openQueueScheduled = true;
         Dispatcher.UIThread.Post(() =>
         {
-            if (revision != Volatile.Read(ref _scrollRequestRevision) || !CanScrollQueue() ||
-                !ReferenceEquals(DataContext, vm) || list.ScrollIntentRevision != inputRevision ||
-                (ensureVisible && lifecycleRevision != vm.ScrollLifecycleRevision))
+            _openQueueScheduled = false;
+            if (_openQueueInput != CaptureManualScrollInput() || !CanScrollQueue() ||
+                _pendingFollow != null || _currentVm?.CaptureOpenQueueRequest() is not { } request)
                 return;
-
-            int index = vm.GetCurrentTrackVisualIndex();
-            if (index < 0) return;
-            if (ensureVisible)
-                list.EnsureTrackVisible(index, preferContextFraming: true, smooth: true);
-            else
-                list.ScrollToTrackIndex(index, smooth: false);
-        }, ensureVisible ? DispatcherPriority.Loaded : DispatcherPriority.Background);
+            OnQueueFollowRequested(request);
+        }, DispatcherPriority.Loaded);
     }
 
-    private void OnScrollToTopRequested()
+    private void OnQueueFollowRequested(QueueViewModel.QueueScrollRequest request)
     {
-        Interlocked.Increment(ref _scrollRequestRevision);
-        if (!CanScrollQueue()) return;
-        var trackList = _trackList ?? this.FindControl<TrackListControl>("QueueTrackList");
-        trackList?.ScrollToTop(smooth: true);
-    }
-
-    private void ScrollToPlayingTrack(bool smooth)
-    {
-        if (!CanScrollQueue() || DataContext is not QueueViewModel vm) return;
-
-        var trackList = _trackList ?? this.FindControl<TrackListControl>("QueueTrackList");
-        if (trackList == null) return;
-
-        int visualIndex = vm.GetCurrentTrackVisualIndex();
-        if (visualIndex >= 0)
+        if (_currentVm is not { } vm || !CanScrollQueue() || !vm.IsScrollRequestCurrent(request)) return;
+        if (request.Kind == QueueViewModel.QueueScrollKind.CurrentChanged)
         {
-            trackList.ScrollToTrackIndex(visualIndex, smooth: smooth);
+            if (_pendingFollow is { Kind: QueueViewModel.QueueScrollKind.NewStation } station &&
+                vm.IsScrollRequestCurrent(station)) return;
+            bool duplicateStationFollow = _lastStationFollowedLifecycle == request.Lifecycle &&
+                _lastStationFollowedInput == request.Input && _lastStationFollowedTrackId == request.TrackId;
+            _lastStationFollowedTrackId = null;
+            if (duplicateStationFollow) return;
         }
+
+        if (_pendingFollow == null) LayoutUpdated += OnFollowLayoutUpdated;
+        _pendingFollow = request;
+        ScheduleFollow();
+    }
+
+    private void OnScrollReadinessChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (_pendingFollow != null &&
+            (e.Property == IsVisibleProperty || e.Property == IsHitTestVisibleProperty ||
+             e.Property == OpacityProperty || e.Property == ScrollViewer.ExtentProperty ||
+             e.Property == ScrollViewer.ViewportProperty))
+            ScheduleFollow();
+    }
+
+    private void OnFollowLayoutUpdated(object? sender, EventArgs e) => ScheduleFollow();
+
+    private void ScheduleFollow()
+    {
+        if (_followScheduled) return;
+        _followScheduled = true;
+        Dispatcher.UIThread.Post(_dispatchFollow, DispatcherPriority.Loaded);
+    }
+
+    private void DispatchFollow()
+    {
+        _followScheduled = false;
+        TryFollow();
+    }
+
+    private void CancelFollow()
+    {
+        if (_pendingFollow == null) return;
+        _pendingFollow = null;
+        LayoutUpdated -= OnFollowLayoutUpdated;
+    }
+
+    private void TryFollow()
+    {
+        if (_pendingFollow is not { } request) return;
+        if (_currentVm is not { } vm || !CanScrollQueue() || !vm.IsScrollRequestCurrent(request))
+        {
+            CancelFollow();
+            return;
+        }
+        if (request.Kind == QueueViewModel.QueueScrollKind.Shuffle && vm.IsEmpty)
+        {
+            CancelFollow();
+            return;
+        }
+        if (!vm.IsFollowQueuePublished(request) || !vm.ShowQueueTracks || _trackList is not { } list ||
+            _scrollViewer is not { IsEffectivelyVisible: true, IsHitTestVisible: true, Opacity: > 0.01 } scroll ||
+            scroll.Viewport.Height <= 0) return;
+
+        int index = vm.GetFollowVisualIndex(request);
+        if (index < 0)
+        {
+            if (request.Kind == QueueViewModel.QueueScrollKind.Shuffle)
+            {
+                CancelFollow();
+                list.ScrollToTop(smooth: true);
+            }
+            return;
+        }
+        if (!list.IsScrollTargetReady(index)) return;
+
+        CancelFollow();
+        if (request.Kind is QueueViewModel.QueueScrollKind.Explicit or QueueViewModel.QueueScrollKind.Shuffle or QueueViewModel.QueueScrollKind.OpenQueue)
+            list.ScrollToTrackIndex(index, smooth: true);
+        else
+            list.EnsureTrackVisible(index, preferContextFraming: true, smooth: true);
+
+        if (request.Kind == QueueViewModel.QueueScrollKind.NewStation)
+        {
+            _lastStationFollowedTrackId = vm.QueueItems.GetMasterTrackAt(index)?.Id;
+            _lastStationFollowedLifecycle = request.Lifecycle;
+            _lastStationFollowedInput = request.Input;
+        }
+        else
+            _lastStationFollowedTrackId = null;
     }
 
     private void InitializeComponent()

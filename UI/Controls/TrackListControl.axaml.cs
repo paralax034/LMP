@@ -1316,6 +1316,16 @@ public partial class TrackListControl : UserControl
         return _scrollViewer;
     }
 
+    internal bool IsScrollTargetReady(int index)
+    {
+        var sv = EnsureScrollViewer();
+        return sv != null && sv.IsEffectivelyVisible && sv.Opacity > 0.01 &&
+            sv.Viewport.Height > 0 && index >= 0 &&
+            Items is ICollection items && index < items.Count &&
+            Bounds.Height + 0.5 >= (index + 1) * ItemHeight &&
+            sv.Extent.Height + 0.5 >= (index + 1) * ItemHeight;
+    }
+
     public void ScrollToTop(bool smooth = true)
     {
         var sv = EnsureScrollViewer();

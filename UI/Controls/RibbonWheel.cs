@@ -3,11 +3,30 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace LMP.UI.Controls;
 
 internal static class RibbonWheel
 {
+    internal static double AccumulatedTarget(double current, double target, double max, double delta, double slot, bool animating)
+    {
+        if (!double.IsFinite(delta) || delta == 0) return Target(current, max, delta, slot);
+        double origin = animating && Math.Sign(target - current) == -Math.Sign(delta) ? target : current;
+        return Target(origin, max, delta, slot);
+    }
+
+    internal static bool OwnsWheelSource(ScrollViewer owner, object? source)
+    {
+        for (Visual? visual = source as Visual; visual != null; visual = visual.GetVisualParent())
+        {
+            if (ReferenceEquals(visual, owner)) return true;
+            if (visual is ScrollViewer) return false;
+        }
+        return false;
+    }
+
     internal static double Target(double offset, double max, double delta, double slot = 0)
     {
         max = Math.Max(0, max);
@@ -44,10 +63,11 @@ public sealed class RibbonScrollViewer : ScrollViewer
     public static readonly DirectProperty<RibbonScrollViewer, bool> HasOverflowProperty =
         AvaloniaProperty.RegisterDirect<RibbonScrollViewer, bool>(nameof(HasOverflow), o => o.HasOverflow);
 
-    private readonly Action<TimeSpan> _frame;
+    private readonly PageAnimationFrames _frames;
+    private long _intentRevision;
     private double _slotWidth = 128, _target, _elapsed;
     private long _lastTimestamp;
-    private bool _canStepLeft, _canStepRight, _hasOverflow, _writing, _active, _queued;
+    private bool _canStepLeft, _canStepRight, _hasOverflow, _writing, _active;
     protected override Type StyleKeyOverride => typeof(ScrollViewer);
     public int VisibleSlots { get => GetValue(VisibleSlotsProperty); set => SetValue(VisibleSlotsProperty, value); }
     public double CardStride { get => GetValue(CardStrideProperty); set => SetValue(CardStrideProperty, value); }
@@ -58,9 +78,10 @@ public sealed class RibbonScrollViewer : ScrollViewer
 
     public RibbonScrollViewer()
     {
-        _frame = OnFrame;
+        _frames = new PageAnimationFrames(this, available => { if (!available) CancelIntent(); }, OnFrame);
         AddHandler(PointerWheelChangedEvent, OnWheel, RoutingStrategies.Tunnel);
-        AddHandler(PointerPressedEvent, (_, _) => _active = false, RoutingStrategies.Tunnel);
+        AddHandler(PointerPressedEvent, (_, _) => CancelIntent(), RoutingStrategies.Tunnel);
+        AddHandler(KeyDownEvent, (_, _) => CancelIntent(), RoutingStrategies.Tunnel);
     }
 
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
@@ -75,18 +96,20 @@ public sealed class RibbonScrollViewer : ScrollViewer
                 // ItemsRepeater adjusts its scroll anchor during layout. Restore the first card afterwards.
                 double index = Math.Round(Offset.X / oldStride);
                 double stride = CardStride;
-                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                long revision = ++_intentRevision;
+                Dispatcher.UIThread.Post(() =>
                 {
-                    if (!_active && CardStride == stride && IsEffectivelyVisible)
+                    if (revision == _intentRevision && !_active && CardStride == stride &&
+                        Offset.X > 0 && _frames.CanAnimateNow)
                         Offset = new Vector(index * stride, Offset.Y);
-                }, Avalonia.Threading.DispatcherPriority.Loaded);
+                }, DispatcherPriority.Loaded);
             }
             if (VisibleSlots > 0 && Viewport.Width > 0)
                 SetAndRaise(SlotWidthProperty, ref _slotWidth, Viewport.Width / VisibleSlots);
         }
         if (change.Property == OffsetProperty && !_writing) _active = false;
         if (change.Property == IsVisibleProperty || change.Property == IsHitTestVisibleProperty ||
-            change.Property == DataContextProperty) _active = false;
+            change.Property == DataContextProperty) CancelIntent();
         if (change.Property == ExtentProperty || change.Property == ViewportProperty || change.Property == OffsetProperty)
         {
             SetAndRaise(HasOverflowProperty, ref _hasOverflow, Extent.Width - Viewport.Width > 0.5);
@@ -95,22 +118,41 @@ public sealed class RibbonScrollViewer : ScrollViewer
         }
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        _frames.Attach();
+    }
+
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
-        _active = false;
+        CancelIntent();
+        _frames.Detach();
         base.OnDetachedFromVisualTree(e);
+    }
+
+    private void CancelIntent()
+    {
+        _intentRevision++;
+        _active = false;
     }
 
     private void OnWheel(object? sender, PointerWheelEventArgs e)
     {
-        if (e.Handled || e.KeyModifiers.HasFlag(KeyModifiers.Control)) return;
+        if (e.Handled) return;
+        if (!RibbonWheel.OwnsWheelSource(this, e.Source) || e.Pointer.Type != PointerType.Mouse ||
+            e.KeyModifiers != KeyModifiers.None)
+        {
+            CancelIntent();
+            return;
+        }
 
         bool horizontal = Math.Abs(e.Delta.X) >= Math.Abs(e.Delta.Y);
         double delta = horizontal ? e.Delta.X : e.Delta.Y;
         if (horizontal && delta != Math.Truncate(delta))
         {
             // Preserve precision touchpad motion and platform inertia.
-            _active = false;
+            CancelIntent();
             return;
         }
 
@@ -120,15 +162,29 @@ public sealed class RibbonScrollViewer : ScrollViewer
 
     internal bool Step(double delta)
     {
-        double origin = _active ? _target : Offset.X;
+        _intentRevision++;
+        double current = Offset.X;
         double max = Math.Max(0, Extent.Width - Viewport.Width);
-        double next = RibbonWheel.Target(origin, max, delta, VisibleSlots > 0 ? SlotWidth : CardStride);
-        if (Math.Abs(next - origin) < 0.001) return false;
+        double next = RibbonWheel.AccumulatedTarget(current, _target, max, delta,
+            VisibleSlots > 0 ? SlotWidth : CardStride, _active);
+        if (_active && Math.Abs(next - _target) < 0.001) return false;
+        if (Math.Abs(next - current) < 0.001)
+        {
+            bool wasActive = _active;
+            _active = false;
+            return wasActive;
+        }
         _target = next;
-        if (TopLevel.GetTopLevel(this) is not { } top || !IsEffectivelyVisible)
+        if (TopLevel.GetTopLevel(this) == null)
         {
             Offset = new Vector(next, Offset.Y);
             return true;
+        }
+
+        if (!_frames.CanAnimateNow)
+        {
+            _active = false;
+            return false;
         }
 
         if (!_active)
@@ -137,26 +193,13 @@ public sealed class RibbonScrollViewer : ScrollViewer
             _lastTimestamp = Stopwatch.GetTimestamp();
         }
         _active = true;
-        Schedule(top);
+        _frames.RequestFrame();
         return true;
-    }
-
-    private void Schedule(TopLevel top)
-    {
-        if (_queued) return;
-        _queued = true;
-        top.RequestAnimationFrame(_frame);
     }
 
     private void OnFrame(TimeSpan _)
     {
-        _queued = false;
-        if (!_active || !IsEffectivelyVisible || TopLevel.GetTopLevel(this) is not { } top ||
-            top is Window { WindowState: WindowState.Minimized })
-        {
-            _active = false;
-            return;
-        }
+        if (!_active) return;
 
         var now = Stopwatch.GetTimestamp();
         double dt = Math.Clamp((double)(now - _lastTimestamp) / Stopwatch.Frequency, 0, 0.025);
@@ -172,6 +215,6 @@ public sealed class RibbonScrollViewer : ScrollViewer
         finally { _writing = false; }
 
         if (next == _target) _active = false;
-        else Schedule(top);
+        else _frames.RequestFrame();
     }
 }

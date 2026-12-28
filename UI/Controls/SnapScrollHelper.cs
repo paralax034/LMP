@@ -33,9 +33,10 @@ internal sealed class SnapScrollHelper : IDisposable
     private readonly Action _finishNativeWheel;
     private bool _nativeWheelPending;
     private ScrollBar? _verticalScrollBar;
-    private long _intentRevision;
+    private long _intentRevision, _manualIntentRevision;
     private bool _programmaticAnimation;
     internal long IntentRevision => _intentRevision;
+    internal long ManualIntentRevision => Volatile.Read(ref _manualIntentRevision);
 
     private double _targetY;
     private double _currentY;
@@ -172,6 +173,7 @@ internal sealed class SnapScrollHelper : IDisposable
 
     private void OnScrollBarScroll(object? sender, ScrollEventArgs e)
     {
+        Interlocked.Increment(ref _manualIntentRevision);
         _intentRevision++;
         _nativeWheelPending = false;
         if (e.ScrollEventType == ScrollEventType.ThumbTrack)
@@ -192,6 +194,7 @@ internal sealed class SnapScrollHelper : IDisposable
     private void OnScrollBarPointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (!e.GetCurrentPoint(_verticalScrollBar).Properties.IsLeftButtonPressed) return;
+        Interlocked.Increment(ref _manualIntentRevision);
         _intentRevision++;
         _nativeWheelPending = false;
         CancelAnimation();
@@ -215,27 +218,12 @@ internal sealed class SnapScrollHelper : IDisposable
     internal static double GetWheelTarget(double current, double target, double max, double delta,
         double rowHeight, int rowsPerNotch, bool animating)
     {
-        // Accumulate repeated notches in the same direction. On reversal stop chasing the
-        // old backlog and start from the actual visible offset immediately.
-        double origin = animating && Math.Sign(target - current) == -Math.Sign(delta)
-            ? target : current;
-        // The same directional slot rounding already used by the horizontal ribbons.
-        return RibbonWheel.Target(origin, max, delta * rowsPerNotch, rowHeight);
-    }
-
-    private bool OwnsWheelSource(object? source)
-    {
-        // A tunnel handler must not intercept a nested scroll viewer before it handles its own input.
-        for (Visual? visual = source as Visual; visual != null; visual = visual.GetVisualParent())
-        {
-            if (ReferenceEquals(visual, _sv)) return true;
-            if (visual is ScrollViewer) return false;
-        }
-        return false;
+        return RibbonWheel.AccumulatedTarget(current, target, max, delta * rowsPerNotch, rowHeight, animating);
     }
 
     private void YieldToNativeWheel()
     {
+        Interlocked.Increment(ref _manualIntentRevision);
         _intentRevision++;
         CancelAnimation();
         if (!_smoothExternalScroll || _nativeWheelPending) return;
@@ -250,12 +238,13 @@ internal sealed class SnapScrollHelper : IDisposable
     {
         if (_isDraggingScrollbar || !CanAnimate()) return;
 
-        if (!OwnsWheelSource(e.Source) || !IsDiscreteVerticalWheel(e.Delta, e.KeyModifiers, e.Pointer.Type))
+        if (!RibbonWheel.OwnsWheelSource(_sv, e.Source) || !IsDiscreteVerticalWheel(e.Delta, e.KeyModifiers, e.Pointer.Type))
         {
             YieldToNativeWheel();
             return;
         }
 
+        Interlocked.Increment(ref _manualIntentRevision);
         _intentRevision++;
         _nativeWheelPending = false;
         if (_programmaticAnimation)

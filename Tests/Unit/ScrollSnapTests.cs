@@ -7,6 +7,18 @@ namespace LMP.Tests.Unit;
 
 public static class ScrollSnapTests
 {
+    [TestMethod(TestCategory.Unit, "Ribbon wheel: same-direction accumulation, visible-offset reversal", Group = TestGroups.System)]
+    public static Task TestRibbonAccumulationAsync()
+    {
+        TestAssert.Equal(420.0, RibbonWheel.AccumulatedTarget(25, 140, 2000, -2, 140, true));
+        TestAssert.Equal(140.0, RibbonWheel.AccumulatedTarget(220, 840, 2000, 1, 140, true));
+        TestAssert.Equal(0.0, RibbonWheel.AccumulatedTarget(0, 840, 2000, 1, 140, true));
+        TestAssert.Equal(185.0, RibbonWheel.AccumulatedTarget(220, 840, 2000, 0.25, 140, true));
+        TestAssert.Equal(1000.0, RibbonWheel.AccumulatedTarget(920, 980, 1000, -3, 140, true));
+        TestAssert.Equal(980.0, RibbonWheel.AccumulatedTarget(1000, 1000, 1000, 1, 140, false));
+        return Task.CompletedTask;
+    }
+
     [TestMethod(TestCategory.Unit, "Scroll: whole library rows, multi-notch accumulation, reversal and clipped bounds", Group = TestGroups.System)]
     public static Task TestVerticalWheelTargetsAsync()
     {

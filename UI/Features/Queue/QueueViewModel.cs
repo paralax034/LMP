@@ -64,6 +64,9 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     private int _queueSyncPending;
     private volatile bool _isPageActive;
     private long _scrollLifecycleRevision;
+    private readonly Lock _stationFollowGate = new();
+    private RadioEndTarget? _observedStation;
+    private QueueScrollRequest? _stationFollow;
     private string? _lastTrackEventId;
     private string? _resumeReplayTrackId;
     private bool _isLivePositionSubscribed;
@@ -451,6 +454,8 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     private void OnOwnerProjectionChanged()
     {
         if (_disposed) return;
+        Interlocked.Increment(ref _scrollLifecycleRevision);
+        RebaseStationFollow();
         _seedFilters = [];
         ResetStyleHistory();
         ResetDiscovery();
@@ -508,6 +513,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
             SetRadioFeedbackStation(shown != null && current != null &&
                 shown.StationId == current.StationId && shown.Owner == current.Owner ? current : null);
             AdvanceRadioFeedbackRevision();
+            PublishPendingStationFollow();
         }
     }
     private void NotifyQueueRadioLayout()
@@ -577,21 +583,19 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     /// </summary>
     public event Action<string>? NavigateToPlaylistRequested;
 
-    /// <summary>
-    /// Raised when the user requests scrolling the queue list to the currently playing track.
-    /// </summary>
-    public event Action? ScrollToCurrentRequested;
+    internal enum QueueScrollKind { CurrentChanged, NewStation, Explicit, Shuffle, OpenQueue }
+    internal readonly record struct QueueScrollInput(long RouteRevision, long SnapRevision);
+    internal sealed record QueueScrollRequest(QueueScrollKind Kind, long Lifecycle, QueueScrollInput Input,
+        string? TrackId, RadioEndTarget? Station = null, string? SeedId = null);
 
-    /// <summary>
-    /// Raised when the queue list should scroll smoothly to the top (e.g., after shuffling).
-    /// </summary>
-    public event Action? ScrollToTopRequested;
-
-    /// <summary>
-    /// Raised when playback advances to another track while the queue screen is active
-    /// so the view can smoothly bring the active track into view if it is off-screen.
-    /// </summary>
-    public event Action? EnsureCurrentVisibleRequested;
+    // The view supplies a thread-safe manual-input stamp; capture it at emission, not after dispatch.
+    private volatile Func<QueueScrollInput>? _captureScrollIntentRevision;
+    internal Func<QueueScrollInput>? CaptureScrollIntentRevision
+    {
+        get => _captureScrollIntentRevision;
+        set => _captureScrollIntentRevision = value;
+    }
+    internal event Action<QueueScrollRequest>? QueueFollowRequested;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="QueueViewModel"/> class.
@@ -610,6 +614,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         _syncQueueOnUiDelegate = SyncQueueFromPendingOnUi;
         _syncSourceStateOnUiDelegate = SyncSourcePlaylistState;
         _lastTrackEventId = PlayerControl.CurrentTrack?.Id;
+        _observedStation = StationIdentity(PlayerControl.Station);
 
         _items.IsQueueContext = true;
 
@@ -643,6 +648,7 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     {
         var baseTask = base.OnNavigatedToAsync();
         Interlocked.Increment(ref _scrollLifecycleRevision);
+        RebaseStationFollow();
         _isPageActive = true;
         if (ShowEmpty && !HasStation && _styleReorderDue)
         {
@@ -681,6 +687,9 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     protected override void OnResume(SuspendLevel previousLevel)
     {
         Interlocked.Increment(ref _scrollLifecycleRevision);
+        // A queue commit while hidden can publish its UI notification after restoration.
+        // Observe the already committed station now, rather than treating that event as a new intent.
+        RebaseStationFollow();
         // RestoreFromTray calls ForceSync after this callback. It may publish a track
         // change whose audio state was updated while hidden but whose UI event was not
         // delivered yet. That replay is not a new visible playback-follow gesture.
@@ -716,24 +725,59 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     private bool CanRequestQueueScroll => !_disposed && _isPageActive && !IsEffectivelySuspended;
     internal long ScrollLifecycleRevision => Volatile.Read(ref _scrollLifecycleRevision);
 
+    private QueueScrollRequest CaptureScrollRequest(QueueScrollKind kind, string? trackId,
+        RadioEndTarget? station = null, string? seedId = null) =>
+        new(kind, ScrollLifecycleRevision, CaptureScrollIntentRevision?.Invoke() ?? default, trackId,
+            station ?? StationIdentity(PlayerControl.Station), seedId);
+
+    internal bool IsScrollRequestCurrent(QueueScrollRequest request) =>
+        CanRequestQueueScroll && request.Lifecycle == ScrollLifecycleRevision &&
+        request.Input == (CaptureScrollIntentRevision?.Invoke() ?? default) &&
+        (request.Kind == QueueScrollKind.Explicit || string.IsNullOrWhiteSpace(FilterQuery)) &&
+        (request.Kind == QueueScrollKind.NewStation || request.TrackId == PlayerControl.CurrentTrack?.Id) &&
+        MatchesStation(request.Station, PlayerControl.CaptureRadioIntent().CommittedStation);
+
+    internal bool IsFollowQueuePublished(QueueScrollRequest request) =>
+        request.Station == RadioIdentity && MatchesStation(request.Station, RadioFeedbackStation);
+
+    internal int GetFollowVisualIndex(QueueScrollRequest request)
+    {
+        if (request.Kind != QueueScrollKind.NewStation) return GetCurrentTrackVisualIndex();
+        // The committed queue can retain the same current track, or publish the seed first.
+        int current = _items.IndexOfTrackId(PlayerControl.CurrentTrack?.Id);
+        return current >= 0 ? current : _items.IndexOfTrackId(request.SeedId);
+    }
+
+    private void RebaseStationFollow()
+    {
+        var identity = StationIdentity(PlayerControl.Station);
+        lock (_stationFollowGate)
+        {
+            _observedStation = identity;
+            _stationFollow = null;
+        }
+    }
+
+    private static RadioEndTarget? StationIdentity(RadioSession? station) =>
+        station?.Owner is { } owner ? new RadioEndTarget(station.StationId, owner) : null;
+
+    private static bool MatchesStation(RadioEndTarget? identity, RadioSession? station) =>
+        station?.Owner is { } owner
+            ? identity != null && identity.StationId == station.StationId && identity.Owner == owner
+            : identity == null;
+
+    internal QueueScrollRequest? CaptureOpenQueueRequest() =>
+        CanRequestQueueScroll && string.IsNullOrWhiteSpace(FilterQuery) && PlayerControl.CurrentTrack is { } track
+            ? CaptureScrollRequest(QueueScrollKind.OpenQueue, track.Id) : null;
+
     private void RequestScrollToCurrentTrack()
     {
-        if (!CanRequestQueueScroll || CurrentTrackIndex < 0)
-            return;
-
+        if (!CanRequestQueueScroll || CurrentTrackIndex < 0) return;
+        var request = CaptureScrollRequest(QueueScrollKind.Explicit, PlayerControl.CurrentTrack?.Id);
         if (!string.IsNullOrWhiteSpace(FilterQuery) && GetCurrentTrackVisualIndex() < 0)
-        {
-            FilterQuery = string.Empty;
-            long revision = ScrollLifecycleRevision;
-            PostToUiIfAlive(() =>
-            {
-                if (revision == ScrollLifecycleRevision && CanRequestQueueScroll && CurrentTrackIndex >= 0)
-                    ScrollToCurrentRequested?.Invoke();
-            }, DispatcherPriority.Loaded);
-            return;
-        }
-
-        ScrollToCurrentRequested?.Invoke();
+            ResetQueueFilter();
+        if (IsScrollRequestCurrent(request))
+            QueueFollowRequested?.Invoke(request);
     }
 
     private void GoToSourcePlaylist()
@@ -861,20 +905,21 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     {
         if (_disposed) return;
 
-        long revision = ScrollLifecycleRevision;
-        bool follow = CanRequestQueueScroll;
-        string? trackId = track?.Id;
+        var request = CaptureScrollRequest(QueueScrollKind.CurrentChanged, track?.Id);
+        bool follow = CanRequestQueueScroll && string.IsNullOrWhiteSpace(FilterQuery);
         if (Dispatcher.UIThread.CheckAccess())
-            HandleCurrentTrackChangedOnUi(revision, follow, trackId);
+            HandleCurrentTrackChangedOnUi(request, follow);
         else
-            Dispatcher.UIThread.Post(() => HandleCurrentTrackChangedOnUi(revision, follow, trackId));
+            Dispatcher.UIThread.Post(() => HandleCurrentTrackChangedOnUi(request, follow));
     }
 
-    private void HandleCurrentTrackChangedOnUi(long revision, bool follow, string? trackId)
+    private void HandleCurrentTrackChangedOnUi(QueueScrollRequest request, bool follow)
     {
         if (_disposed) return;
 
+        string? trackId = request.TrackId;
         bool isCurrentEvent = string.Equals(trackId, PlayerControl.CurrentTrack?.Id, StringComparison.Ordinal);
+        bool changed = !string.Equals(trackId, _lastTrackEventId, StringComparison.Ordinal);
         bool replay = isCurrentEvent && _resumeReplayTrackId != null &&
             string.Equals(trackId, _resumeReplayTrackId, StringComparison.Ordinal);
         if (isCurrentEvent)
@@ -889,17 +934,29 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         OnPropertyChanged(nameof(QueueRadioSeedTitle));
         AdvanceRadioFeedbackRevision();
 
-        // The view owns the layout-deferred scroll and its user-input stamp, not the VM.
-        // An event that was posted before hiding the page must never become a new follow
-        // request merely because the dispatcher handles it after restoration.
-        if (follow && !replay && revision == ScrollLifecycleRevision && CanRequestQueueScroll &&
-            isCurrentEvent && GetCurrentTrackVisualIndex() >= 0)
-            EnsureCurrentVisibleRequested?.Invoke();
+        // Do not require the row to be published already: the view latches the request
+        // until its matching queue and viewport are ready.
+        if (follow && changed && !replay && trackId != null && isCurrentEvent && IsScrollRequestCurrent(request))
+            QueueFollowRequested?.Invoke(request);
     }
 
     private void OnAudioQueueChanged()
     {
         if (_disposed) return;
+        // QueueChanged is the committed mutation event, not radio metadata/continuation updates.
+        // Capture without nesting the engine queue lock under the view-model gate.
+        var station = PlayerControl.Station;
+        lock (_stationFollowGate)
+        {
+            if (!MatchesStation(_observedStation, station))
+            {
+                var identity = StationIdentity(station);
+                _observedStation = identity;
+                _stationFollow = identity != null && CanRequestQueueScroll && string.IsNullOrWhiteSpace(FilterQuery)
+                    ? CaptureScrollRequest(QueueScrollKind.NewStation, null, identity, station!.Anchor.SeedTrack.Id)
+                    : null;
+            }
+        }
         if (Interlocked.CompareExchange(ref _queueSyncPending, 1, 0) != 0)
             return;
 
@@ -915,37 +972,19 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
     private void OnAudioQueueShuffled()
     {
         if (_disposed) return;
-        long revision = ScrollLifecycleRevision;
-        bool follow = CanRequestQueueScroll;
+        var request = CaptureScrollRequest(QueueScrollKind.Shuffle, PlayerControl.CurrentTrack?.Id);
+        bool follow = CanRequestQueueScroll && string.IsNullOrWhiteSpace(FilterQuery);
 
         PostToUiIfAlive(() =>
         {
             if (_disposed) return;
-
-            bool syncedNow = Interlocked.Exchange(ref _queueSyncPending, 0) != 0;
-            if (syncedNow)
+            if (Interlocked.Exchange(ref _queueSyncPending, 0) != 0)
                 SyncWithAudioQueue();
             else
                 AdvanceRadioFeedbackRevision();
 
-            if (!follow || revision != ScrollLifecycleRevision || !CanRequestQueueScroll)
-                return;
-
-            void TriggerScroll()
-            {
-                if (revision != ScrollLifecycleRevision || !CanRequestQueueScroll)
-                    return;
-
-                if (GetCurrentTrackVisualIndex() >= 0)
-                    ScrollToCurrentRequested?.Invoke();
-                else
-                    ScrollToTopRequested?.Invoke();
-            }
-
-            if (syncedNow)
-                PostToUiIfAlive(TriggerScroll, DispatcherPriority.Loaded);
-            else
-                TriggerScroll();
+            if (follow && IsScrollRequestCurrent(request))
+                QueueFollowRequested?.Invoke(request);
         }, DispatcherPriority.Background);
     }
 
@@ -1140,6 +1179,25 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
         NotifyCommandStates();
         SyncSourcePlaylistState();
         AdvanceRadioFeedbackRevision();
+        PublishPendingStationFollow();
+    }
+
+    private void PublishPendingStationFollow()
+    {
+        QueueScrollRequest? follow = null;
+        lock (_stationFollowGate)
+        {
+            // A radio-only notification or queue-only snapshot may arrive first. Consume
+            // only when the identity and the station published with the list agree.
+            if (_stationFollow is { } pending && pending.Station == RadioIdentity &&
+                MatchesStation(pending.Station, RadioFeedbackStation))
+            {
+                follow = pending;
+                _stationFollow = null;
+            }
+        }
+        if (follow != null && IsScrollRequestCurrent(follow))
+            QueueFollowRequested?.Invoke(follow);
     }
 
     private void RecalculateQueueTimingState() => RecalculateQueueTimingState(PlayerControl.Queue);
@@ -1290,9 +1348,8 @@ public sealed partial class QueueViewModel : TrackListBaseViewModel
             SourcePlaylistColor = null;
 
             NavigateToPlaylistRequested = null;
-            ScrollToCurrentRequested = null;
-            ScrollToTopRequested = null;
-            EnsureCurrentVisibleRequested = null;
+            QueueFollowRequested = null;
+            CaptureScrollIntentRevision = null;
         }
 
         base.Dispose(disposing);

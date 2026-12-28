@@ -7,6 +7,7 @@ using System.Collections.Specialized;
 using Avalonia.Controls.Templates;
 using Avalonia.Interactivity;
 using Avalonia.Logging;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 
 namespace Avalonia.Controls
@@ -20,6 +21,8 @@ namespace Avalonia.Controls
         private readonly List<PinnedElementInfo> _pinnedPool = new List<PinnedElementInfo>();
         private readonly UniqueIdElementPool _resetPool;
         private Control? _lastFocusedElement;
+        private object? _pendingFocusSource;
+        private int _focusTransferRevision;
         private bool _isDataSourceStableResetPending;
         private ElementFactoryGetArgs? _elementFactoryGetArgs;
         private ElementFactoryRecycleArgs? _elementFactoryRecycleArgs;
@@ -109,9 +112,24 @@ namespace Avalonia.Controls
 
         public void ClearElementToElementFactory(Control element)
         {
+            var virtInfo = ItemsRepeater.GetVirtualizationInfo(element);
+            int clearedIndex = virtInfo.Index;
+            // Focus ownership and the logical index must be captured before recycling;
+            // MoveOwnershipToElementFactory clears both the index and pin count.
+            var root = element.IsKeyboardFocusWithin || ReferenceEquals(_lastFocusedElement, element)
+                ? TopLevel.GetTopLevel(_owner) : null;
+            bool hadFocus = IsFocusWithin(element, root?.FocusManager?.GetFocusedElement() as Visual);
+
             _owner.OnElementClearing(element);
 
-            var virtInfo = ItemsRepeater.GetVirtualizationInfo(element);
+            // ElementClearing observers can move focus (e.g. closing a popup). Respect that.
+            var focusBeforeRecycle = root?.FocusManager?.GetFocusedElement();
+            bool transferFocus = hadFocus && CanTransferFocus(root) &&
+                IsFocusWithin(element, focusBeforeRecycle as Visual);
+            bool reconcileFocus = transferFocus || ReferenceEquals(_lastFocusedElement, element);
+            if (ReferenceEquals(_lastFocusedElement, element))
+                SetFocusedElement(null); // release the focus pin while the row is still realized
+
             virtInfo.MoveOwnershipToElementFactory();
 
             // Explicitly set null (NOT ClearValue!) so the container in ItemsRepeater.Children
@@ -142,68 +160,114 @@ namespace Avalonia.Controls
                 }
             }
 
-            if (_lastFocusedElement == element)
-            {
-                MoveFocusFromClearedIndex(virtInfo.Index);
-            }
+            if (transferFocus && clearedIndex >= 0 && focusBeforeRecycle != null &&
+                MayRestoreFocus(root, focusBeforeRecycle))
+                ScheduleFocusTransfer(root!, clearedIndex, focusBeforeRecycle);
+
+            if (reconcileFocus)
+                UpdateFocusedElement();
         }
 
-        private void MoveFocusFromClearedIndex(int clearedIndex)
+        private static bool IsFocusWithin(Control element, Visual? focused)
         {
-            var focusCandidate = FindFocusCandidate(clearedIndex, out var focusedChild);
-            if (focusCandidate != null)
+            for (var current = focused; current != null; current = current.GetVisualParent())
             {
-                focusCandidate.Focus();
-                _lastFocusedElement = focusedChild;
-
-                // Add pin to hold the focused element.
-                UpdatePin(focusedChild!, true /* addPin */);
+                if (ReferenceEquals(current, element)) return true;
             }
-            else
-            {
-                // We could not find a candidate.
-                _lastFocusedElement = null;
-            }
+            return false;
         }
 
-        Control? FindFocusCandidate(int clearedIndex, out Control? focusedChild)
+        private bool CanTransferFocus(TopLevel? root)
         {
-            // Walk through all the children and find elements with index before and after the cleared index.
-            // Note that during a delete the next element would now have the same index.
+            if (root == null || !ReferenceEquals(TopLevel.GetTopLevel(_owner), root) ||
+                !_owner.IsEffectivelyVisible || !_owner.IsEffectivelyEnabled ||
+                root is Window { WindowState: WindowState.Minimized }) return false;
+
+            // Persistent pages remain mounted when inactive. Their input-disabled
+            // ancestor must not regain focus as a side effect of a background reset.
+            for (Visual? visual = _owner; visual != null; visual = visual.GetVisualParent())
+            {
+                if (visual is Avalonia.Input.InputElement { IsHitTestVisible: false }) return false;
+            }
+            return true;
+        }
+
+        private bool MayRestoreFocus(TopLevel? root, object expectedFocus)
+        {
+            if (!CanTransferFocus(root)) return false;
+            var focused = root!.FocusManager?.GetFocusedElement();
+            return focused == null || ReferenceEquals(focused, expectedFocus);
+        }
+
+        private void ScheduleFocusTransfer(TopLevel root, int clearedIndex, object expectedFocus)
+        {
+            // A collection change can clear the entire layout range. Transferring immediately
+            // would focus another row that is about to be recycled, cascading through the list.
+            // Retain the original logical index and wait for the surviving rows to be laid out.
+            if (ReferenceEquals(_pendingFocusSource, expectedFocus)) return;
+            _pendingFocusSource = expectedFocus;
+            int revision = ++_focusTransferRevision;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (revision != _focusTransferRevision) return;
+                _pendingFocusSource = null;
+                if (!MayRestoreFocus(root, expectedFocus)) return;
+
+                var (next, previous) = FindFocusCandidates(clearedIndex);
+                if (next?.Focus() != true && MayRestoreFocus(root, expectedFocus))
+                    previous?.Focus();
+
+                // Focus() can fail or synchronously raise GotFocus/LostFocus. This same
+                // reconciliation path owns the pin; never manually pin a candidate twice.
+                UpdateFocusedElement();
+            }, DispatcherPriority.Loaded);
+        }
+
+        internal (Control? Next, Control? Previous) FindFocusCandidates(int clearedIndex)
+        {
+            // The next element can have the same index after a deletion. If there is no
+            // focusable next row, fall back to the nearest surviving previous row.
+            if (clearedIndex < 0) return default;
+
             int previousIndex = int.MinValue;
             int nextIndex = int.MaxValue;
-            Control? nextElement = null;
+            Control? next = null;
+            Control? previous = null;
 
             foreach (var child in _owner.Children)
             {
-                var virtInfo = ItemsRepeater.TryGetVirtualizationInfo(child);
-                if (virtInfo?.IsHeldByLayout == true)
+                var info = ItemsRepeater.TryGetVirtualizationInfo(child);
+                if (info?.IsHeldByLayout != true) continue;
+                int index = info.Index;
+                if (index >= clearedIndex && index < nextIndex)
                 {
-                    int currentIndex = virtInfo.Index;
-                    if (currentIndex < clearedIndex)
-                    {
-                        if (currentIndex > previousIndex)
-                        {
-                            previousIndex = currentIndex;
-                        }
-                    }
-                    else if (currentIndex >= clearedIndex)
-                    {
-                        // Note that we use >= above because if we deleted the focused element, 
-                        // the next element would have the same index now.
-                        if (currentIndex < nextIndex)
-                        {
-                            nextIndex = currentIndex;
-                            nextElement = child;
-                        }
-                    }
+                    var candidate = FindFocusableControl(child);
+                    if (candidate == null) continue;
+                    next = candidate;
+                    nextIndex = index;
+                }
+                else if (index < clearedIndex && index > previousIndex)
+                {
+                    var candidate = FindFocusableControl(child);
+                    if (candidate == null) continue;
+                    previous = candidate;
+                    previousIndex = index;
                 }
             }
+            return (next, previous);
+        }
 
-            // TODO: Find the next element if one exists, if not use the previous element.
-            // If the container itself is not focusable, find a descendent that is.
-            focusedChild = nextElement;
-            return nextElement;
+        private static Control? FindFocusableControl(Control element)
+        {
+            static bool CanFocus(Control control) =>
+                control.Focusable && control.IsEffectivelyVisible && control.IsEffectivelyEnabled;
+
+            if (CanFocus(element)) return element;
+            foreach (var child in element.GetVisualDescendants())
+            {
+                if (child is Control control && CanFocus(control)) return control;
+            }
+            return null;
         }
 
         public int GetElementIndex(VirtualizationInfo? virtInfo)
@@ -707,8 +771,12 @@ namespace Avalonia.Controls
                 }
             }
 
-            // If the focused element has changed,
-            // we need to unpin the old one and pin the new one.
+            SetFocusedElement(focusedElement);
+        }
+
+        private void SetFocusedElement(Control? focusedElement)
+        {
+            // This is the single owner of the focus pin, including recycling and focus events.
             if (_lastFocusedElement != focusedElement)
             {
                 if (_lastFocusedElement != null)
@@ -725,7 +793,17 @@ namespace Avalonia.Controls
             }
         }
 
-        private void OnFocusChanged(object? sender, RoutedEventArgs e) => UpdateFocusedElement();
+        private void OnFocusChanged(object? sender, RoutedEventArgs e)
+        {
+            if (_pendingFocusSource is { } expected &&
+                TopLevel.GetTopLevel(_owner)?.FocusManager?.GetFocusedElement() is { } focused &&
+                !ReferenceEquals(focused, expected))
+            {
+                _pendingFocusSource = null;
+                ++_focusTransferRevision;
+            }
+            UpdateFocusedElement();
+        }
 
         private void EnsureEventSubscriptions()
         {
