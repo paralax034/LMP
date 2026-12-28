@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.IO.Enumeration;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -98,6 +99,13 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         if (limitMb <= 0) return;
         Volatile.Write(ref _maxCacheSize, (long)limitMb * 1024 * 1024);
         _ = EnforceLimitsAsync();
+    }
+
+    // A settings edit can arrive before deferred initialization finishes; do not overwrite it.
+    internal Task<int> EnforceInitialLimitAsync(int limitMb)
+    {
+        Interlocked.CompareExchange(ref _maxCacheSize, (long)limitMb * 1024 * 1024, 0);
+        return EnforceLimitsAsync();
     }
 
     /// <summary>
@@ -1032,16 +1040,23 @@ public sealed partial class AudioCacheManager : IAsyncDisposable, IDisposable
         try
         {
             var targetDir = string.IsNullOrEmpty(directoryPath) ? G.Folder.Downloads : directoryPath;
-            var dir = new DirectoryInfo(targetDir);
-            if (!dir.Exists) return (0, 0);
+            if (!Directory.Exists(targetDir)) return (0, 0);
 
-            var files = dir.GetFiles("*.*", SearchOption.TopDirectoryOnly);
+            // The totals need only directory-entry metadata, not one FileInfo per download.
+            var sizes = new FileSystemEnumerable<long>(targetDir,
+                static (ref FileSystemEntry entry) => entry.Length,
+                new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false })
+            {
+                ShouldIncludePredicate = static (ref FileSystemEntry entry) => !entry.IsDirectory
+            };
+            int fileCount = 0;
             long totalBytes = 0;
-
-            for (int i = 0; i < files.Length; i++)
-                totalBytes += files[i].Length;
-
-            return (files.Length, (int)(totalBytes / 1024 / 1024));
+            foreach (long size in sizes)
+            {
+                fileCount++;
+                totalBytes += size;
+            }
+            return (fileCount, (int)(totalBytes / 1024 / 1024));
         }
         catch (Exception ex)
         {

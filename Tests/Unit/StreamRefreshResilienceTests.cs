@@ -667,6 +667,103 @@ public static class StreamRefreshResilienceTests
     private static string BuildVariantUrl(int itag) =>
         $"https://rr1---sn-test.googlevideo.com/videoplayback?itag={itag}&c=WEB_REMIX";
 
+    [TestMethod(TestCategory.Unit, "Concurrent TTL refresh failure reports NoUrl to waiters", Group = TestGroups.Network, Order = 40)]
+    public static async Task TestConcurrentTtlRefreshFailureDoesNotReportSuccessAsync()
+    {
+        using var handler = new AlwaysForbiddenHandler();
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+        using var tempCache = new TempCacheManager();
+        var refresherEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refresherGate = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        long expiredUnix = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeSeconds();
+        var config = new StreamingConfig { RefreshCooldownMs = 0, PostRefreshDelayMs = 10 };
+
+        using var source = CreateSource(
+            tempCache,
+            httpClient,
+            BuildUrl(expiredUnix, "staleTok", 251, ContentLength),
+            _ =>
+            {
+                refresherEntered.TrySetResult();
+                return refresherGate.Task;
+            },
+            config: config);
+
+        // Proactive TTL refresh: _consecutive403Count == 0 and _currentUrl is non-empty (stale).
+        var initiatorTask = CachingStreamSourceAccessors.CoordinatedRefreshAsync(source, CancellationToken.None);
+        await refresherEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+        var waiterTask = CachingStreamSourceAccessors.WaitForConcurrentRefreshAsync(source, CancellationToken.None);
+
+        refresherGate.SetResult(null);
+        var initiatorOutcome = await initiatorTask.ConfigureAwait(false);
+        var waiterOutcome = await waiterTask.ConfigureAwait(false);
+
+        TestAssert.Equal(RefreshOutcome.NoUrl, initiatorOutcome, "Initiator must report NoUrl on failed TTL refresh");
+        TestAssert.Equal(RefreshOutcome.NoUrl, waiterOutcome, "Waiter must not infer success from stale non-empty URL when initiator failed");
+    }
+
+    [TestMethod(TestCategory.Unit, "Terminal unplayable errors fail fast without retry storms", Group = TestGroups.Network, Order = 41)]
+    public static async Task TestTerminalUnavailableStopsRefreshAndAcquireAsync()
+    {
+        using var handler = new AlwaysForbiddenHandler();
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+        using var tempCache = new TempCacheManager();
+        long expiredUnix = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeSeconds();
+        var config = new StreamingConfig { RefreshCooldownMs = 0, PostRefreshDelayMs = 0 };
+
+        int refreshCalls = 0;
+        using (var refreshSource = CreateSource(
+            tempCache,
+            httpClient,
+            BuildUrl(expiredUnix, "staleTok", 251, ContentLength),
+            _ =>
+            {
+                Interlocked.Increment(ref refreshCalls);
+                return Task.FromException<string?>(new Core.Youtube.Exceptions.VideoUnplayableException("Video unavailable", "term_refresh"));
+            },
+            config: config))
+        {
+            Volatile.Write(ref CachingStreamSourceAccessors.Consecutive403Count(refreshSource), 1);
+
+            bool firstThrew = false;
+            try { _ = await CachingStreamSourceAccessors.CoordinatedRefreshAsync(refreshSource, CancellationToken.None).ConfigureAwait(false); }
+            catch (Core.Youtube.Exceptions.VideoUnplayableException) { firstThrew = true; }
+            TestAssert.True(firstThrew, "First refresh must propagate VideoUnplayableException");
+
+            bool secondThrew = false;
+            try { _ = await CachingStreamSourceAccessors.CoordinatedRefreshAsync(refreshSource, CancellationToken.None).ConfigureAwait(false); }
+            catch (Core.Youtube.Exceptions.VideoUnplayableException) { secondThrew = true; }
+            TestAssert.True(secondThrew, "Second refresh must fail fast with cached terminal exception");
+            TestAssert.Equal(1, refreshCalls, "Terminal refresh failure must not call provider a second time");
+        }
+
+        int acquireCalls = 0;
+        using (var acquireSource = CreateSource(
+            tempCache,
+            httpClient,
+            "",
+            _ =>
+            {
+                Interlocked.Increment(ref acquireCalls);
+                return Task.FromException<string?>(new Core.Youtube.Exceptions.StreamUnavailableException(
+                    "Video unavailable", "term_acquire", Core.Youtube.Exceptions.StreamUnavailableReason.Removed));
+            },
+            config: config))
+        {
+            bool firstThrew = false;
+            try { _ = await CachingStreamSourceAccessors.EnsureUrlAvailableAsync(acquireSource, CancellationToken.None).ConfigureAwait(false); }
+            catch (Core.Youtube.Exceptions.StreamUnavailableException) { firstThrew = true; }
+            TestAssert.True(firstThrew, "First continuation acquire must propagate StreamUnavailableException");
+
+            bool secondThrew = false;
+            try { _ = await CachingStreamSourceAccessors.EnsureUrlAvailableAsync(acquireSource, CancellationToken.None).ConfigureAwait(false); }
+            catch (Core.Youtube.Exceptions.StreamUnavailableException) { secondThrew = true; }
+            TestAssert.True(secondThrew, "Second continuation acquire must fail fast with cached terminal exception");
+            TestAssert.Equal(1, acquireCalls, "Terminal acquire failure must not call provider a second time");
+        }
+    }
+
     private static string BuildEgressUrl(string ip) =>
         $"https://rr1---sn-test.googlevideo.com/videoplayback?expire=1&ip={ip}&itag=251&c=WEB_REMIX";
 

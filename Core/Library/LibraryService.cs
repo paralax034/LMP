@@ -41,6 +41,9 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
     internal RadioStyleHistory RadioStyles { get; }
     public AppSettings Settings { get; private set; } = new();
     public bool IsInitialized { get; private set; }
+    private readonly TaskCompletionSource<int> _initialAudioCacheLimit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task<int> InitialAudioCacheLimit => _initialAudioCacheLimit.Task;
+    internal static int NormalizeAudioCacheLimit(int limitMb) => limitMb > 0 ? limitMb : 2048;
 
     public event Action? OnDataChanged;
     public event Action<TrackInfo>? OnTrackUpdated;
@@ -169,7 +172,6 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
         }
 
         AudioSourceFactory.ApplyInternetProfile(Settings.InternetProfile);
-        AudioSourceFactory.TryGetInitializedGlobalCache()?.UpdateMaxCacheSizeMb(Settings.Storage.AudioCacheLimitMb);
 
         var jsonPath = G.FilePath.LegacyDatabase;
         if (File.Exists(jsonPath))
@@ -189,12 +191,12 @@ public sealed class LibraryService : IAsyncDisposable, IDisposable
         if (await _registry.HydrateAsync(initialScope, ct).ConfigureAwait(false))
             Volatile.Write(ref _lastHydratedOwnerScope, initialScope);
 
-        _registry.SubscribeToCacheEvents();
-
         sw.Stop();
         Log.Info($"[LibraryService] Initialized in {sw.ElapsedMilliseconds}ms");
 
         IsInitialized = true;
+        // Publish final (including migrated) settings regardless of which singleton was created first.
+        _initialAudioCacheLimit.TrySetResult(NormalizeAudioCacheLimit(Settings.Storage.AudioCacheLimitMb));
         OnInitialized?.Invoke();
     }
 

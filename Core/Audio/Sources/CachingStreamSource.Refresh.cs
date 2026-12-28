@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net.Http.Headers;
 using LMP.Core.Exceptions;
+using LMP.Core.Youtube.Exceptions;
 using LMP.Core.Youtube.Utils;
 
 namespace LMP.Core.Audio.Sources;
@@ -125,6 +126,12 @@ internal sealed partial class CachingStreamSource
         {
             newUrl = await RequestUrlAsync(StreamUrlRequestKind.Refresh, ct).ConfigureAwait(false);
         }
+        catch (Exception ex) when (ex is VideoUnplayableException or StreamUnavailableException)
+        {
+            Log.Warn($"[CachingSource] [{_trackId}] URL refresh terminally unavailable: {ex.Message}");
+            RecordPermanentTerminal(ex);
+            return RefreshOutcome.NoUrl;
+        }
         catch (Exception ex)
         {
             Log.Warn($"[CachingSource] [{_trackId}] URL refresh failed: {ex.Message}");
@@ -216,8 +223,8 @@ internal sealed partial class CachingStreamSource
     /// </exception>
     private async Task<RefreshOutcome> CoordinatedRefreshAsync(CancellationToken ct)
     {
-        // Exhausted budget: further URL requests only burn InnerTube quota and trigger bot detection.
-        ThrowIfForbiddenRefreshBudgetExhausted();
+        // Exhausted budget or terminal stream refusal: further URL requests only burn InnerTube quota.
+        ThrowIfTerminalOrBudgetExhausted();
 
         if (_disposed)
             return RefreshOutcome.NoUrl;
@@ -235,6 +242,7 @@ internal sealed partial class CachingStreamSource
         if (!isInitiator)
             return await WaitForConcurrentRefreshAsync(ct).ConfigureAwait(false);
 
+        RefreshOutcome completedOutcome = RefreshOutcome.NoUrl;
         try
         {
             // Refresh takes time (QuickJS + BotGuard ~3-5 sec).
@@ -244,10 +252,12 @@ internal sealed partial class CachingStreamSource
                 _lifetimeCts?.Token ?? CancellationToken.None);
             refreshCts.CancelAfter(TimeSpan.FromSeconds(20));
 
-            return await ExecuteRefreshAsync(refreshCts.Token).ConfigureAwait(false);
+            completedOutcome = await ExecuteRefreshAsync(refreshCts.Token).ConfigureAwait(false);
+            return completedOutcome;
         }
         finally
         {
+            _lastCompletedRefreshOutcome = completedOutcome;
             try { _refreshLock.Release(); }
             catch (ObjectDisposedException) { }
         }
@@ -261,31 +271,43 @@ internal sealed partial class CachingStreamSource
     {
         Log.Debug($"[CachingSource] [{_trackId}] Waiting for concurrent URL refresh...");
 
+        RefreshOutcome initiatorOutcome;
         try
         {
             await _refreshLock.WaitAsync(ct).ConfigureAwait(false);
-            _refreshLock.Release();
+            try
+            {
+                initiatorOutcome = _lastCompletedRefreshOutcome;
+            }
+            finally
+            {
+                _refreshLock.Release();
+            }
         }
         catch (ObjectDisposedException)
         {
             return RefreshOutcome.NoUrl;
         }
 
-        ThrowIfForbiddenRefreshBudgetExhausted();
+        ThrowIfTerminalOrBudgetExhausted();
 
         // Keep the waiter's independently cancellable post-refresh window.
         if (!await ct.DelayNoThrowAsync(_config.PostRefreshDelayMs, continueOnCapturedContext: false).ConfigureAwait(false))
             return RefreshOutcome.NoUrl;
 
-        // Success is recorded ONLY if the URL is actually present and 403 was cleared
-        bool concurrentRefreshSucceeded = !string.IsNullOrWhiteSpace(_currentUrl)
+        // Report the initiator's actual outcome rather than inferring success from a stale non-empty URL.
+        bool concurrentRefreshSucceeded = initiatorOutcome is RefreshOutcome.NewUrl or RefreshOutcome.EgressChanged
+                                       && !string.IsNullOrWhiteSpace(_currentUrl)
                                        && Volatile.Read(ref _consecutive403Count) == 0;
 
         Log.Debug($"[CachingSource] [{_trackId}] Concurrent refresh result: " +
-                $"{(concurrentRefreshSucceeded ? "success" : "failed")}");
+                $"{(concurrentRefreshSucceeded ? "success" : "failed")} (initiator={initiatorOutcome})");
 
-        return concurrentRefreshSucceeded
-            ? RefreshOutcome.NewUrl
+        if (concurrentRefreshSucceeded)
+            return initiatorOutcome;
+
+        return initiatorOutcome == RefreshOutcome.SameUrl
+            ? RefreshOutcome.SameUrl
             : RefreshOutcome.NoUrl;
     }
 
@@ -311,6 +333,9 @@ internal sealed partial class CachingStreamSource
 
         RefreshOutcome outcome = await RefreshUrlAsync(ct).ConfigureAwait(false);
         _lastRefreshTime = DateTime.UtcNow;
+
+        if (Volatile.Read(ref _permanentTerminalException) is { } terminal)
+            throw terminal;
 
         // A URL issued for a different external IP (VPN/network node switch) is rejected by CDN for any client.
         // One such refresh is free per budget window, and only if the new URL is already bound to the current IP,
@@ -366,6 +391,9 @@ internal sealed partial class CachingStreamSource
     /// <returns><c>true</c> if the URL is available; <c>false</c> if acquisition failed.</returns>
     private async Task<bool> EnsureUrlAvailableAsync(CancellationToken ct)
     {
+        if (Volatile.Read(ref _permanentTerminalException) is { } existingTerminal)
+            throw existingTerminal;
+
         if (!string.IsNullOrWhiteSpace(_currentUrl))
             return true;
 
@@ -407,6 +435,9 @@ internal sealed partial class CachingStreamSource
             return !string.IsNullOrWhiteSpace(_currentUrl);
         }
 
+        if (Volatile.Read(ref _permanentTerminalException) is { } terminal)
+            throw terminal;
+
         Log.Info($"[CachingSource] [{_trackId}] EnsureUrlAvailable resolved: " +
                 $"hasUrl={!string.IsNullOrWhiteSpace(_currentUrl)}");
 
@@ -434,6 +465,11 @@ internal sealed partial class CachingStreamSource
             resolvedUrl = await RequestUrlAsync(StreamUrlRequestKind.Acquire, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is VideoUnplayableException or StreamUnavailableException)
+        {
+            Log.Warn($"[CachingSource] [{_trackId}] Continuation URL terminally unavailable: {ex.Message}");
+            RecordPermanentTerminal(ex);
+        }
         catch (Exception ex)
         {
             Log.Warn($"[CachingSource] [{_trackId}] Continuation URL resolution failed: {ex.Message}");
@@ -538,6 +574,17 @@ internal sealed partial class CachingStreamSource
     {
         if (fatal.Reason is ChunkDownloadFailureReason.UmpFormat or ChunkDownloadFailureReason.Forbidden403)
             Interlocked.CompareExchange(ref _permanentFatalException, fatal, null);
+    }
+
+    private void RecordPermanentTerminal(Exception ex) =>
+        Interlocked.CompareExchange(ref _permanentTerminalException, ex, null);
+
+    private void ThrowIfTerminalOrBudgetExhausted()
+    {
+        if (Volatile.Read(ref _permanentTerminalException) is { } terminal)
+            throw terminal;
+
+        ThrowIfForbiddenRefreshBudgetExhausted();
     }
 
     private ChunkDownloadFatalException CreateForbiddenBudgetExhaustedException()

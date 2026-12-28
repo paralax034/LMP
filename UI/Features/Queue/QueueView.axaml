@@ -752,6 +752,16 @@
                             <PathIcon Data="{StaticResource Icon.Refresh}" Width="16" Height="16" />
                         </Button>
                     </StackPanel>
+                    <StackPanel x:Name="UnanchoredRadioRetryFooter" IsVisible="{Binding ShowUnanchoredRadioRetry}" Margin="16,12,16,0"
+                                Orientation="Horizontal" HorizontalAlignment="Center" MinHeight="38" Spacing="4">
+                        <TextBlock Text="{Binding RadioStatus}" FontSize="12" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"
+                                   ToolTip.Tip="{Binding RadioStatusHint}" AutomationProperties.HelpText="{Binding RadioStatusHint}" />
+                        <Button x:Name="UnanchoredRadioRetryButton" Classes="header-icon-btn" Command="{Binding RetryRadioCommand}"
+                                ToolTip.Tip="{Binding RadioRetryTooltip}" AutomationProperties.Name="{Binding RadioRetryTooltip}">
+                            <PathIcon Data="{StaticResource Icon.Refresh}" Width="16" Height="16" />
+                        </Button>
+                    </StackPanel>
                     <StackPanel x:Name="QueueStartRadioFooter" IsVisible="{Binding ShowStartRadioFooter}" Margin="16,12,16,0"
                                 Orientation="Horizontal" HorizontalAlignment="Center" MinHeight="38">
                         <Button Classes="radio-pill-main" Command="{Binding StartRadioFromQueueCommand}"

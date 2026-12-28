@@ -27,8 +27,8 @@ public sealed partial class SyncSelectionViewModel : ViewModelBase
 
     // Global templates (replaces Toggles)
 
-    public List<SyncActionOption> ConflictTemplates { get; }
-    public List<SyncActionOption> NewTemplates { get; }
+    public IReadOnlyList<SyncActionOption> ConflictTemplates { get; }
+    public IReadOnlyList<SyncActionOption> NewTemplates { get; }
 
     [ObservableProperty]
     public partial SyncActionOption SelectedConflictTemplate { get; set; }
@@ -94,21 +94,12 @@ public sealed partial class SyncSelectionViewModel : ViewModelBase
             int trackCount = 0;
             trackCounts?.TryGetValue(p.Id.Value, out trackCount);
 
-            var item = new SyncItemViewModel(p, hasConflict, trackCount);
-
-            // Immediately apply default template to item
-            item.SelectedOption = hasConflict
-                ? item.AvailableActions.First(a => a.Action == SelectedConflictTemplate.Action)
-                : item.AvailableActions.First(a => a.Action == SelectedNewTemplate.Action);
-
-            item.PropertyChanged += (s, e) =>
+            var item = new SyncItemViewModel(p, hasConflict, trackCount,
+                hasConflict ? ConflictTemplates : NewTemplates)
             {
-                if (e.PropertyName == nameof(SyncItemViewModel.SelectedOption))
-                {
-                    UpdateSelectedSummary();
-                    SyncTemplatesFromItems();
-                }
+                SelectedOption = hasConflict ? SelectedConflictTemplate : SelectedNewTemplate
             };
+            item.PropertyChanged += OnItemPropertyChanged;
 
             _allItems.Add(item);
 
@@ -140,27 +131,36 @@ public sealed partial class SyncSelectionViewModel : ViewModelBase
         UpdateSelectedSummary();
     }
 
-    partial void OnSelectedConflictTemplateChanged(SyncActionOption value)
+    private void OnItemPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
-        if (_suppressTemplateSync || value == null) return;
-        _suppressTemplateSync = true;
-        foreach (var item in _conflictingItems)
-        {
-            item.SelectedOption = item.AvailableActions.First(a => a.Action == value.Action);
-        }
-        _suppressTemplateSync = false;
+        if (_suppressTemplateSync || e.PropertyName != nameof(SyncItemViewModel.SelectedOption))
+            return;
+
         UpdateSelectedSummary();
+        SyncTemplatesFromItems();
     }
 
-    partial void OnSelectedNewTemplateChanged(SyncActionOption value)
+    partial void OnSelectedConflictTemplateChanged(SyncActionOption value) =>
+        ApplyTemplate(_conflictingItems, ConflictTemplates, value);
+
+    partial void OnSelectedNewTemplateChanged(SyncActionOption value) =>
+        ApplyTemplate(_nonConflictingItems, NewTemplates, value);
+
+    private void ApplyTemplate(List<SyncItemViewModel> group, IReadOnlyList<SyncActionOption> options, SyncActionOption value)
     {
-        if (_suppressTemplateSync || value == null) return;
+        if (_suppressTemplateSync || value == null || group.Count == 0) return;
+
+        var option = options.First(x => x.Action == value.Action);
         _suppressTemplateSync = true;
-        foreach (var item in _nonConflictingItems)
+        try
         {
-            item.SelectedOption = item.AvailableActions.First(a => a.Action == value.Action);
+            foreach (var item in group)
+                item.SelectedOption = option;
         }
-        _suppressTemplateSync = false;
+        finally
+        {
+            _suppressTemplateSync = false;
+        }
         UpdateSelectedSummary();
     }
 
@@ -215,11 +215,15 @@ public sealed partial class SyncSelectionViewModel : ViewModelBase
 
     private void UpdateSelectedSummary()
     {
-        var selectedItems = _allItems.Where(x => x.SelectedAction != MergeAction.Skip).ToList();
-        var selectedCount = selectedItems.Count;
-        var selectedConflicts = selectedItems.Count(x => x.HasConflict);
-        var selectedNonConflicts = selectedCount - selectedConflicts;
-        var selectedTracks = selectedItems.Sum(x => x.TrackCount);
+        int selectedCount = 0, selectedConflicts = 0, selectedTracks = 0;
+        foreach (var item in _allItems)
+        {
+            if (item.SelectedAction == MergeAction.Skip) continue;
+            selectedCount++;
+            if (item.HasConflict) selectedConflicts++;
+            selectedTracks = checked(selectedTracks + item.TrackCount);
+        }
+        int selectedNonConflicts = selectedCount - selectedConflicts;
 
         if (selectedCount == 0)
         {
@@ -249,6 +253,7 @@ public sealed partial class SyncSelectionViewModel : ViewModelBase
 
         for (int i = 0; i < desired.Count; i++)
         {
+            if (ReferenceEquals(Items[i], desired[i])) continue;
             int currentIndex = Items.IndexOf(desired[i]);
             if (currentIndex != i && currentIndex >= 0)
                 Items.Move(currentIndex, i);
@@ -288,9 +293,10 @@ public sealed partial class SyncItemViewModel : ObservableObject
 
     [ObservableProperty]
     public partial bool IsHighlighted { get; set; }
-    public List<SyncActionOption> AvailableActions { get; }
+    private IReadOnlyList<SyncActionOption> AvailableActions { get; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SelectedAction), nameof(IsMergeSelected), nameof(IsDuplicateSelected), nameof(IsSkipSelected))]
     public partial SyncActionOption? SelectedOption { get; set; }
 
     public MergeAction SelectedAction => SelectedOption?.Action ?? MergeAction.Skip;
@@ -323,14 +329,6 @@ public sealed partial class SyncItemViewModel : ObservableObject
         ? L["Sync_Action_CreateNew"]
         : L["Sync_Action_Import"];
 
-    partial void OnSelectedOptionChanged(SyncActionOption? value)
-    {
-        OnPropertyChanged(nameof(SelectedAction));
-        OnPropertyChanged(nameof(IsMergeSelected));
-        OnPropertyChanged(nameof(IsDuplicateSelected));
-        OnPropertyChanged(nameof(IsSkipSelected));
-    }
-
     /// <summary>
     /// Selects the merge action for the playlist.
     /// </summary>
@@ -351,30 +349,24 @@ public sealed partial class SyncItemViewModel : ObservableObject
 
     private void SetActionByKind(MergeAction action)
     {
-        var target = AvailableActions.Find(a => a.Action == action);
-        if (target != null)
-            SelectedOption = target;
+        for (int i = 0; i < AvailableActions.Count; i++)
+        {
+            if (AvailableActions[i].Action != action) continue;
+            SelectedOption = AvailableActions[i];
+            break;
+        }
     }
 
     public SyncItemViewModel(
         PlaylistSearchResult original,
         bool hasConflict,
-        int trackCount = 0)
+        int trackCount,
+        IReadOnlyList<SyncActionOption> availableActions)
     {
         Original = original;
         HasConflict = hasConflict;
         TrackCount = trackCount;
 
-        var l = LocalizationService.Instance;
-        AvailableActions = hasConflict
-            ? [
-                new SyncActionOption(MergeAction.Merge, l["Sync_Action_Merge"]),
-                new SyncActionOption(MergeAction.Duplicate, l["Sync_Action_CreateNew"]),
-                new SyncActionOption(MergeAction.Skip, l["Sync_Action_Skip"])
-            ]
-            : [
-                new SyncActionOption(MergeAction.Import, l["Sync_Action_Import"]),
-                new SyncActionOption(MergeAction.Skip, l["Sync_Action_Skip"])
-            ];
+        AvailableActions = availableActions;
     }
 }

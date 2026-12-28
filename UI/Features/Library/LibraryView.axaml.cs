@@ -1,6 +1,8 @@
 ﻿using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Layout;
+using LMP.UI.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -12,16 +14,37 @@ public partial class LibraryView : UserControl
     private MenuFlyout? _openPlaylistMenu;
     private Button? _openPlaylistCard;
     private PlaylistCardViewModel? _openPlaylistOwner;
+    private SnapScrollHelper? _snapScroll;
 
     public LibraryView()
     {
         InitializeComponent();
     }
 
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        if (this.FindControl<ScrollViewer>("LibraryScroll") is { } scroll &&
+            this.FindControl<ItemsRepeater>("PlaylistRepeater")?.Layout is UniformGridLayout layout)
+        {
+            double rowPitch = layout.MinItemHeight + layout.MinRowSpacing;
+            if (double.IsFinite(rowPitch) && rowPitch > 0)
+                _snapScroll = new SnapScrollHelper(scroll, rowPitch, rowsPerNotch: 1, smoothExternalScroll: false);
+        }
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        _snapScroll?.Dispose();
+        _snapScroll = null;
+        base.OnDetachedFromVisualTree(e);
+    }
+
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
         if ((change.Property != IsHitTestVisibleProperty && change.Property != IsVisibleProperty) || change.GetNewValue<bool>()) return;
+        _snapScroll?.CancelAnimation();
         if (_openPlaylistMenu is { } menu)
         {
             ReleasePlaylistMenu();
@@ -61,9 +84,14 @@ public partial class LibraryView : UserControl
     {
         if (e.Handled || sender is not Button button || e.KeyModifiers is not (KeyModifiers.None or KeyModifiers.Shift) ||
             DataContext is not LibraryViewModel vm || this.FindControl<ItemsRepeater>("PlaylistRepeater") is not { } repeater ||
-            this.FindControl<ScrollViewer>("LibraryScroll") is not { Viewport.Height: > 0 } scroll) return;
+            this.FindControl<ScrollViewer>("LibraryScroll") is not { Viewport.Height: > 0 } scroll ||
+            repeater.Layout is not UniformGridLayout layout) return;
 
-        int columns = Math.Max(1, (int)Math.Floor(repeater.Bounds.Width / 240));
+        double columnPitch = layout.MinItemWidth + layout.MinColumnSpacing;
+        double rowPitch = layout.MinItemHeight + layout.MinRowSpacing;
+        if (!(columnPitch > 0) || !(rowPitch > 0)) return;
+
+        int columns = Math.Max(1, (int)Math.Floor((repeater.Bounds.Width + layout.MinColumnSpacing) / columnPitch));
         int delta = e.Key switch
         {
             Key.Tab => e.KeyModifiers == KeyModifiers.Shift ? -1 : 1,
@@ -76,7 +104,9 @@ public partial class LibraryView : UserControl
         int index = repeater.GetElementIndex(button), next = index + delta;
         if (delta == 0 || index < 0 || (uint)next >= (uint)vm.Playlists.Count) return;
 
-        double top = next / columns * 340d, bottom = top + 340;
+        // A keyboard intent supersedes the pending wheel target even if the next card is already visible.
+        _snapScroll?.CancelAnimation();
+        double top = next / columns * rowPitch, bottom = top + layout.MinItemHeight;
         double offset = Math.Max(0, Math.Clamp(scroll.Offset.Y, Math.Min(bottom - scroll.Viewport.Height, top), top));
         if (Math.Abs(scroll.Offset.Y - offset) > 0.5)
         {

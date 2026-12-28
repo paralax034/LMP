@@ -898,32 +898,30 @@ internal sealed partial class TrackRepository : ITrackRepository
         string ownerId,
         CancellationToken ct)
     {
-        var idList = trackIds as IList<string> ?? [.. trackIds];
-        if (idList.Count == 0) return [];
-
         var likedSet = new HashSet<string>(StringComparer.Ordinal);
+        var idList = trackIds as IList<string> ?? [.. trackIds];
+        if (idList.Count == 0) return likedSet;
 
+        // A bounded JSON bind avoids rebuilding SQL and allocating a parameter per track.
         const int chunkSize = 500;
+        var ids = new List<string>(Math.Min(chunkSize, idList.Count));
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT TrackId FROM LikedTracks
+            WHERE TrackId IN (SELECT value FROM json_each(@ids))
+              AND {OwnerMatchUnqualifiedSql};
+            """;
+        BindOwnerParameters(cmd, ownerId);
+        var batch = AddParameter(cmd, "@ids", string.Empty);
+
         for (int i = 0; i < idList.Count; i += chunkSize)
         {
+            ct.ThrowIfCancellationRequested();
+            ids.Clear();
             int count = Math.Min(chunkSize, idList.Count - i);
-            await using var cmd = connection.CreateCommand();
-
-            var paramNames = new string[count];
             for (int j = 0; j < count; j++)
-            {
-                var paramName = ParameterNames500[j];
-                paramNames[j] = paramName;
-                AddParameter(cmd, paramName, idList[i + j]);
-            }
-
-            cmd.CommandText = $"""
-                SELECT TrackId FROM LikedTracks
-                WHERE TrackId IN ({string.Join(',', paramNames)})
-                  AND {OwnerMatchUnqualifiedSql};
-                """;
-
-            BindOwnerParameters(cmd, ownerId);
+                ids.Add(idList[i + j]);
+            batch.Value = JsonSerializer.Serialize(ids, AppJsonContext.Default.ListString);
 
             await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await reader.ReadAsync(ct).ConfigureAwait(false))

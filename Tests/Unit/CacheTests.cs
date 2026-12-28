@@ -706,6 +706,157 @@ public static class CacheTests
         }
     }
 
+    [TestMethod(TestCategory.Unit, "AudioCache: startup policy handles both init orders without premature eviction", Group = TestGroups.Storage)]
+    public static async Task TestAudioCacheStartupOrderAsync()
+    {
+        // Order A: LibraryService initialized first -> configured limit enforced immediately.
+        var (configuredLimit, enforceConfigured) = ServiceRegistration.ResolveInitialAudioCachePolicy(libraryInitialized: true, configuredLimitMb: 4089);
+        TestAssert.Equal(4089L, configuredLimit, "Initialized LibraryService must supply its configured cache limit");
+        TestAssert.True(enforceConfigured, "Initialized LibraryService must enforce its configured cache limit immediately");
+
+        var (fallbackLimit, enforceFallback) = ServiceRegistration.ResolveInitialAudioCachePolicy(libraryInitialized: true, configuredLimitMb: 0);
+        TestAssert.Equal(2048L, fallbackLimit, "Initialized LibraryService with non-positive limit falls back to 2048 MB");
+        TestAssert.True(enforceFallback, "Initialized LibraryService fallback limit may be enforced");
+
+        // Order B: AudioCache resolved before LibraryService finishes initializing -> limit disabled (0), no eviction.
+        var (deferredLimit, enforceDeferred) = ServiceRegistration.ResolveInitialAudioCachePolicy(libraryInitialized: false, configuredLimitMb: 4089);
+        TestAssert.Equal(0L, deferredLimit, "Uninitialized LibraryService must defer cache limit (0)");
+        TestAssert.False(enforceDeferred, "Uninitialized LibraryService must not trigger eviction against fallback");
+
+        var (nullLimit, enforceNull) = ServiceRegistration.ResolveInitialAudioCachePolicy(null);
+        TestAssert.Equal(0L, nullLimit, "Missing LibraryService must defer cache limit (0)");
+        TestAssert.False(enforceNull, "Missing LibraryService must not trigger eviction against fallback");
+
+        var directory = Directory.CreateTempSubdirectory("LMP-cache-startup-order-");
+        try
+        {
+            await using var manager = new Core.Audio.Cache.AudioCacheManager(directory.FullName, maxCacheSizeMb: deferredLimit);
+            const string id = "yt_00000000099";
+            const string key = "startup-order-entry";
+            var bytes = new byte[65536];
+            Array.Fill(bytes, (byte)0x42);
+            _ = manager.CreateOrUpdate(key, id, "https://example.invalid/audio", bytes.Length,
+                AudioFormat.WebM, Core.Audio.Interfaces.AudioCodec.Opus, 160);
+            await manager.WriteRangeAsync(key, 0, bytes).ConfigureAwait(false);
+
+            TestAssert.Equal(0, await manager.EnforceLimitsAsync().ConfigureAwait(false),
+                "Deferred cache limit (0) must never evict entries before LibraryService loads settings");
+            TestAssert.True(manager.IsTrackFullyCached(id), "Cached entry must survive before LibraryService applies limit");
+
+            // Once LibraryService applies the real limit, entries under the limit stay intact.
+            manager.UpdateMaxCacheSizeMb(4089);
+            TestAssert.Equal(0, await manager.EnforceLimitsAsync().ConfigureAwait(false),
+                "Configured 4089 MB limit must preserve the entry");
+            TestAssert.True(manager.IsTrackFullyCached(id), "Cached entry must survive after applying configured 4089 MB limit");
+
+            // Explicit tighter enforcement still works once a positive limit is active.
+            TestAssert.Equal(1, await manager.EnforceLimitsAsync(targetLimitBytes: 1).ConfigureAwait(false),
+                "Explicit positive limit must still evict entries");
+            TestAssert.False(manager.IsTrackFullyCached(id), "Entry must be evicted when over an active positive limit");
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod(TestCategory.Unit, "AudioCache: deferred quota handoff survives either readiness order and settings edit", Group = TestGroups.Storage)]
+    public static async Task TestInitialCacheLimitHandoffAsync()
+    {
+        var directory = Directory.CreateTempSubdirectory("LMP-cache-handoff-");
+        try
+        {
+            foreach (bool settingsFirst in new[] { false, true })
+            {
+                var ready = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var hydration = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (settingsFirst) ready.SetResult(LibraryService.NormalizeAudioCacheLimit(0));
+                await using var cache = new Core.Audio.Cache.AudioCacheManager(
+                    Path.Combine(directory.FullName, settingsFirst.ToString()), maxCacheSizeMb: 0);
+                var handoff = ServiceRegistration.CompleteAudioCacheInitializationAsync(cache, hydration.Task, ready.Task);
+                if (settingsFirst)
+                {
+                    TestAssert.False(handoff.IsCompleted, "Hydration must finish before enforcing");
+                    hydration.SetResult();
+                }
+                else
+                {
+                    hydration.SetResult();
+                    TestAssert.False(handoff.IsCompleted, "Early cache must await settings readiness");
+                    TestAssert.Equal(0L, cache.GetStats().MaxSizeBytes);
+                    ready.SetResult(LibraryService.NormalizeAudioCacheLimit(4089));
+                }
+                await handoff.ConfigureAwait(false);
+                TestAssert.Equal((settingsFirst ? 2048L : 4089L) * 1024 * 1024, cache.GetStats().MaxSizeBytes);
+            }
+
+            await using var edited = new Core.Audio.Cache.AudioCacheManager(Path.Combine(directory.FullName, "edited"), maxCacheSizeMb: 0);
+            var pending = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var delayed = ServiceRegistration.CompleteAudioCacheInitializationAsync(edited, Task.CompletedTask, pending.Task);
+            edited.UpdateMaxCacheSizeMb(7000);
+            pending.SetResult(4089);
+            await delayed.ConfigureAwait(false);
+            TestAssert.Equal(7000L * 1024 * 1024, edited.GetStats().MaxSizeBytes, "Deferred initialization cannot overwrite a settings edit");
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [TestMethod(TestCategory.Unit, "AudioCache: late registry binding hydrates and maintains cache badges", Group = TestGroups.Storage)]
+    public static async Task TestLateRegistryCacheBindingAsync()
+    {
+        var registry = new TrackRegistry();
+        var track = registry.RegisterOrUpdate(new TrackInfo { Id = "fixture_late_cache" });
+        track.AddPlaylistMembership("fixture_local_playlist");
+        registry.UpdatePinStatus(track);
+        var downloaded = registry.RegisterOrUpdate(new TrackInfo { Id = "fixture_downloaded" });
+        downloaded.MarkAsDownloaded("fixture.wav", AudioFormat.Mp4, 128);
+        registry.UpdatePinStatus(downloaded);
+        TestAssert.False(track.IsCached);
+
+        var directory = Directory.CreateTempSubdirectory("LMP-late-cache-");
+        try
+        {
+            await using var manager = new Core.Audio.Cache.AudioCacheManager(directory.FullName, maxCacheSizeMb: 0);
+            byte[] data = new byte[4096];
+            Array.Fill(data, (byte)0x5a);
+            async Task<Core.Audio.Cache.AudioCacheEntry> WriteAsync(string key, int bitrate)
+            {
+                var entry = manager.CreateOrUpdate(key, track.Id, "https://offline.invalid/fixture", data.Length,
+                    AudioFormat.Mp4, Core.Audio.Interfaces.AudioCodec.Aac, bitrate);
+                await manager.WriteRangeAsync(key, 0, data).ConfigureAwait(false);
+                TestAssert.True(manager.IsFullyCached(key));
+                return entry;
+            }
+
+            var first = await WriteAsync("fixture_late_128", 128).ConfigureAwait(false);
+            TestAssert.False(track.IsCached, "The registry predates the cache");
+            await registry.SubscribeToCacheEvents(manager).ConfigureAwait(false);
+            await registry.SubscribeToCacheEvents(manager).ConfigureAwait(false);
+            TestAssert.True(track.IsCached, "Late binding must hydrate previously pinned tracks");
+
+            var second = await WriteAsync("fixture_late_192", 192).ConfigureAwait(false);
+            first.LastAccessedAt = DateTime.UtcNow.AddMinutes(-1);
+            second.LastAccessedAt = DateTime.UtcNow;
+            TestAssert.Equal(1, await manager.EnforceLimitsAsync(data.Length).ConfigureAwait(false));
+            TestAssert.True(track.IsCached, "Evicting one format must not clear the remaining format badge");
+            TestAssert.Equal(1, await manager.EnforceLimitsAsync(1).ConfigureAwait(false));
+            TestAssert.False(track.IsCached, "The last eviction must clear the registry badge");
+
+            await WriteAsync("fixture_late_again", 128).ConfigureAwait(false);
+            TestAssert.True(track.IsCached, "Cache completion must notify late registrants");
+            await manager.ClearAllAsync().ConfigureAwait(false);
+            TestAssert.False(track.IsCached, "Clearing the cache must reset the registry badge");
+            TestAssert.True(downloaded.IsDownloaded, "Cache clear must not affect downloads");
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     private sealed class TempFileCookie : IDisposable
     {
         public string Path { get; } = System.IO.Path.GetTempFileName();

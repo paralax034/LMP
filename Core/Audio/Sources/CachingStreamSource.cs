@@ -311,10 +311,14 @@ internal sealed partial class CachingStreamSource : IAudioSource
     /// <summary>Outcome of the last attempt that consumed budget; used exclusively for fatal diagnostics.</summary>
     private RefreshOutcome _lastBudgetRefreshOutcome;
 
+    /// <summary>Outcome of the last completed initiator refresh, read under <see cref="_refreshLock"/>.</summary>
+    private RefreshOutcome _lastCompletedRefreshOutcome = RefreshOutcome.NoUrl;
+
     /// <summary>Flag (0/1): free refresh after external IP change has already been consumed in the current budget window.</summary>
     private int _egressRefreshUsed;
     private Exception? _lastDownloadException;
     private ChunkDownloadFatalException? _permanentFatalException;
+    private Exception? _permanentTerminalException;
 
     // Source-level circuit breaker
     private readonly Lock _circuitBreakerLock = new();

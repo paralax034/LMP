@@ -30,7 +30,8 @@
                 Margin="0,0,0,12" />
 
             <!-- Search -->
-            <TextBox Grid.Row="2"
+            <TextBox x:Name="PlaylistSearch" Grid.Row="2"
+                KeyDown="OnPlaylistEntryKeyDown"
                 Text="{Binding FilterQuery, Mode=TwoWay}"
                 PlaceholderText="{Binding L[AddToPlaylist_SearchHint]}"
                 Margin="0,0,0,12">
@@ -44,14 +45,22 @@
 
             <!-- Playlist list -->
             <ScrollViewer Grid.Row="3">
-                <ItemsControl ItemsSource="{Binding FilteredPlaylists}">
-                    <ItemsControl.ItemTemplate>
+                <ItemsRepeater x:Name="PlaylistItems"
+                    ItemsSource="{Binding FilteredPlaylists}"
+                    HorizontalCacheLength="0"
+                    VerticalCacheLength="0.25"
+                    KeyboardNavigation.TabNavigation="Continue"
+                    KeyDown="OnPlaylistItemsKeyDown">
+                    <ItemsRepeater.Layout>
+                        <StackLayout Orientation="Vertical" />
+                    </ItemsRepeater.Layout>
+                    <ItemsRepeater.ItemTemplate>
                         <DataTemplate x:DataType="dialogs:PlaylistCheckItem">
                             <Border Margin="0,0,0,4" Padding="8,10" CornerRadius="6"
                                 Background="{DynamicResource BgElevatedBrush}">
                                 <Grid ColumnDefinitions="Auto, *, Auto">
                                     <CheckBox Grid.Column="0"
-                                        IsChecked="{Binding IsChecked}"
+                                        IsChecked="{Binding IsChecked, Mode=TwoWay}"
                                         VerticalAlignment="Center"
                                         Margin="0,0,10,0" />
                                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
@@ -66,8 +75,8 @@
                                 </Grid>
                             </Border>
                         </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                    </ItemsRepeater.ItemTemplate>
+                </ItemsRepeater>
             </ScrollViewer>
 
             <!-- Summary -->
@@ -81,7 +90,8 @@
             <StackPanel Grid.Row="5" Orientation="Horizontal"
                 HorizontalAlignment="Right" Spacing="12"
                 Margin="0,12,0,0">
-                <Button Content="{Binding L[Common_Cancel]}"
+                <Button x:Name="PlaylistCancel" Content="{Binding L[Common_Cancel]}"
+                    KeyDown="OnPlaylistEntryKeyDown"
                     Command="{Binding CancelCommand}"
                     Background="Transparent" />
                 <Button Content="{Binding L[Common_OK]}"

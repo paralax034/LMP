@@ -1069,9 +1069,17 @@ public static partial class YoutubeAstSolver
                     const nOk = !needN || (typeof nAfter === "string" && nAfter.length > 0 && nAfter !== n);
                     if (sOk && nOk) {
                       solved = true;
+                    } else {
+                      if (needS && sAfter !== decodedSig) url.set("s", decodedSig);
+                      if (needN && nAfter !== n) url.set("n", n);
                     }
                   }
-                } catch (e) {}
+                } catch (e) {
+                  try {
+                    if (needS) url.set("s", decodedSig);
+                    if (needN) url.set("n", n);
+                  } catch (e2) {}
+                }
               }
 
               if (!solved) {
@@ -1094,8 +1102,16 @@ public static partial class YoutubeAstSolver
                           solved = true;
                           break; // CRITICAL: Stop calling subsequent functions to avoid re-scrambling!
                         }
+                        // Restore inputs mutated by a rejected decoy before trying the next method.
+                        if (needS && sAfter !== decodedSig) url.set("s", decodedSig);
+                        if (needN && nAfter !== n) url.set("n", n);
                       }
-                    } catch (e) {}
+                    } catch (e) {
+                      try {
+                        if (needS) url.set("s", decodedSig);
+                        if (needN) url.set("n", n);
+                      } catch (e2) {}
+                    }
                   }
                   curr = Object.getPrototypeOf(curr);
                 }

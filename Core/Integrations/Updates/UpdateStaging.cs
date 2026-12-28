@@ -45,6 +45,18 @@ internal static class UpdateStaging
     internal const long MaxExpandedSize = 2L * 1024 * 1024 * 1024;
     private const int MaxEntries = 2048;
 
+    // Must match REQUIRED_RUNTIME_FILES in Tools/publish_dev.py.
+    internal static readonly string[] RequiredRuntimeFiles =
+    [
+        "LMP.exe",
+        "quickjs_bridge.dll",
+        "opus.dll",
+        "av_libglesv2.dll",
+        "e_sqlite3.dll",
+        "libHarfBuzzSharp.dll",
+        "libSkiaSharp.dll"
+    ];
+
     internal static string PayloadPath(string directory) => Path.Combine(directory, "update_payload.zip");
     internal static string MarkerPath(string directory) => Path.Combine(directory, "update_payload.verified.json");
 
@@ -199,8 +211,8 @@ internal static class UpdateStaging
         var explicitEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var nonEmptyRootFiles = new HashSet<string>(StringComparer.Ordinal);
         long total = 0;
-        bool executable = false;
         foreach (var entry in archive.Entries)
         {
             string name = entry.FullName;
@@ -230,10 +242,15 @@ internal static class UpdateStaging
                     throw new InvalidDataException("Update archive exceeds safe expansion limits.");
                 total += entry.Length;
                 files.Add(name);
-                executable |= name == "LMP.exe" && entry.Length > 0;
+                if (entry.Length > 0 && !name.Contains('/'))
+                    nonEmptyRootFiles.Add(name);
             }
         }
-        if (!executable) throw new InvalidDataException("Update archive is missing its root LMP.exe.");
+        foreach (string required in RequiredRuntimeFiles)
+        {
+            if (!nonEmptyRootFiles.Contains(required))
+                throw new InvalidDataException($"Update archive is missing required runtime file: {required}");
+        }
     }
 
     internal static void ValidateRelativePath(string name)

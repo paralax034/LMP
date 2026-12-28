@@ -60,7 +60,8 @@ internal sealed partial class CachingStreamSource
 
         while (!ct.IsCancellationRequested
                && _cacheEntry is { IsComplete: false }
-               && Volatile.Read(ref _permanentFatalException) == null)
+               && Volatile.Read(ref _permanentFatalException) == null
+               && Volatile.Read(ref _permanentTerminalException) == null)
         {
             try
             {
@@ -105,6 +106,11 @@ internal sealed partial class CachingStreamSource
                                       $"backing off: {ex.Message}");
                             if (!await ct.DelayNoThrowAsync(3000, continueOnCapturedContext: false))
                                 break;
+                        }
+                        catch (Exception ex) when (ex is Youtube.Exceptions.VideoUnplayableException or Youtube.Exceptions.StreamUnavailableException)
+                        {
+                            Log.Warn($"[CachingSource] Terminal preload refusal in suspend: {ex.Message}");
+                            break;
                         }
                         catch (Exception ex)
                         {

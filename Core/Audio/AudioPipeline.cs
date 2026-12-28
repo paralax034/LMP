@@ -672,6 +672,8 @@ internal sealed class AudioPipeline : IAsyncDisposable
                     break;
                 }
                 catch (ChunkDownloadFatalException) { throw; }
+                catch (Youtube.Exceptions.VideoUnplayableException) { throw; }
+                catch (Youtube.Exceptions.StreamUnavailableException) { throw; }
                 catch (FileNotFoundException ex)
                 {
                     throw new CacheInvalidatedException(
@@ -705,7 +707,10 @@ internal sealed class AudioPipeline : IAsyncDisposable
                     Log.Error($"[AudioPipeline] Decoder fatal: {ex.Message}", ex);
                     throw;
                 }
-                catch (Exception ex) when (ex is not CacheInvalidatedException && retryCount++ < options.MaxRetryAttempts)
+                catch (Exception ex) when (ex is not CacheInvalidatedException
+                                              and not Youtube.Exceptions.VideoUnplayableException
+                                              and not Youtube.Exceptions.StreamUnavailableException
+                                              && retryCount++ < options.MaxRetryAttempts)
                 {
                     Log.Warn($"[AudioPipeline] Read retry {retryCount}: {ex.Message}");
                     if (!await ct.DelayNoThrowAsync(options.RetryDelay, continueOnCapturedContext: false).ConfigureAwait(false))

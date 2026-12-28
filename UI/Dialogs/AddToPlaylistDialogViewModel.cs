@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using Avalonia.Threading;
 
 namespace LMP.UI.Dialogs;
@@ -9,7 +8,8 @@ public sealed partial class AddToPlaylistDialogViewModel : ViewModelBase
     public string TrackDisplayName { get; }
 
     private readonly List<PlaylistCheckItem> _allItems = [];
-    public ObservableCollection<PlaylistCheckItem> FilteredPlaylists { get; } = [];
+    [ObservableProperty]
+    public partial IReadOnlyList<PlaylistCheckItem> FilteredPlaylists { get; private set; } = [];
 
     [ObservableProperty]
     public partial string FilterQuery { get; set; } = "";
@@ -84,8 +84,6 @@ public sealed partial class AddToPlaylistDialogViewModel : ViewModelBase
 
     private void ApplyFilter()
     {
-        FilteredPlaylists.Clear();
-
         var query = FilterQuery?.Trim() ?? "";
         bool hasQuery = query.Length > 0;
 
@@ -105,8 +103,7 @@ public sealed partial class AddToPlaylistDialogViewModel : ViewModelBase
             return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
         });
 
-        for (int i = 0; i < matched.Count; i++)
-            FilteredPlaylists.Add(matched[i]);
+        FilteredPlaylists = matched;
     }
 
     private void UpdateSummary()

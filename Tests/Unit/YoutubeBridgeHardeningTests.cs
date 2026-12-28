@@ -266,8 +266,10 @@ public static class YoutubeBridgeHardeningTests
             }
 
             TestAssert.True(threw, "StreamClient must fail when all signed streams fail decryption");
-            TestAssert.Equal(2, manager.Calls,
-                $"Expected exactly 2 load calls (initial + 1 retry) for 3 signed itags in one response, got {manager.Calls}");
+            // 4 loads total: WEB_REMIX STS (1) + itag=140 sig initial (2) + retry after cache purge (3) + fallback STS (4).
+            // Without sigSolverFailed memoization, itag=250 and itag=251 would trigger additional solver loads (8 total).
+            TestAssert.Equal(4, manager.Calls,
+                $"Expected exactly 4 load calls (STS + itag=140 initial/retry + fallback STS) for 3 signed itags in one response, got {manager.Calls}");
             await Task.Delay(50).ConfigureAwait(false);
         }
         finally

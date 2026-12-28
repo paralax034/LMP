@@ -411,6 +411,9 @@ internal sealed partial class CachingStreamSource
         if (IsRangeLocallyAvailable(position, minimumLength))
             return RangeDownloadResult.Success;
 
+        if (Volatile.Read(ref _permanentTerminalException) is { } permanentTerminal)
+            throw permanentTerminal;
+
         if (Volatile.Read(ref _permanentFatalException) is { } permanentFatal)
             throw permanentFatal;
 

@@ -39,6 +39,10 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     private volatile bool _disposed;
     private int _syncInProgressGate;
+    private long _playlistRevision;
+    private long _appliedPlaylistRevision = -1;
+
+    private void InvalidatePlaylist() => Interlocked.Increment(ref _playlistRevision);
 
     #endregion
 
@@ -215,7 +219,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         _auth = auth;
         _discordRpc = discordRpc;
 
-        _items.RemoveFromPlaylistAction = HandleRemoveFromPlaylistAction;
+        _items.RemoveFromPlaylistAction = targets => _ = RemoveFromPlaylistAsync(targets);
 
         _languageChangedHandler = (_, _) =>
         {
@@ -278,20 +282,24 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
     private void OnServicePlaylistChanged(Core.Models.Playlist playlist)
     {
-        if (_disposed || IsEffectivelySuspended || playlist.Id != _currentPlaylistId) return;
+        if (_disposed || playlist.Id != _currentPlaylistId) return;
+        InvalidatePlaylist();
+        if (IsEffectivelySuspended) return;
         PostToUiIfAlive(() =>
         {
             if (_disposed || IsEffectivelySuspended || playlist.Id != _currentPlaylistId) return;
             if ((DateTime.Now - _lastLocalMutationTime).TotalMilliseconds >= LocalMutationDebounceMs)
             {
-                _ = LoadPlaylistAsync(_currentPlaylistId, showLoader: false, CancellationToken.None);
+                _ = LoadPlaylistAsync(_currentPlaylistId, showLoader: false, CancellationToken.None, forceReload: true);
             }
         });
     }
 
     private void OnLibraryDataChanged()
     {
-        if (_disposed || IsEffectivelySuspended || !IsLikedPlaylist) return;
+        if (_disposed || !IsLikedPlaylist) return;
+        InvalidatePlaylist();
+        if (IsEffectivelySuspended) return;
 
         if (!Dispatcher.UIThread.CheckAccess())
         {
@@ -310,7 +318,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                 _dataChangedDebounceTimer?.Stop();
                 if (_disposed || IsEffectivelySuspended || !IsLikedPlaylist || string.IsNullOrEmpty(_currentPlaylistId)) return;
 
-                _ = LoadPlaylistAsync(_currentPlaylistId, showLoader: false, CancellationToken.None);
+                _ = LoadPlaylistAsync(_currentPlaylistId, showLoader: false, CancellationToken.None, forceReload: true);
             });
 
         _dataChangedDebounceTimer.Stop();
@@ -364,6 +372,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
     protected override void OnAccountChanged()
     {
         _loadedOwnerScope = null;
+        InvalidatePlaylist();
         _playlistLoadCts?.Cancel();
         _currentPlaylist = null;
         TrackCount = 0;
@@ -383,10 +392,11 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         await _playlistService.MovePlaylistTrackAsync(_currentPlaylistId, fromVisualIndex, toVisualIndex, scope, ct);
     }
 
-    private async void HandleRemoveFromPlaylistAction(IReadOnlyList<TrackInfo> targets)
+    internal async Task RemoveFromPlaylistAsync(IReadOnlyList<TrackInfo> targets)
     {
         if (!HasCurrentPlaylistScope() || !CanEdit || targets.Count == 0 || _loadedOwnerScope is not { } scope) return;
         string playlistId = _currentPlaylistId;
+        var generation = _playlistLoadCts;
 
         _lastLocalMutationTime = DateTime.Now;
 
@@ -394,6 +404,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
 
         if (removedCount > 0)
         {
+            InvalidatePlaylist();
             TrackCount = Math.Max(0, TrackCount - removedCount);
             OnPropertyChanged(nameof(FormattedTrackCount));
 
@@ -412,14 +423,22 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         }
         catch (Exception ex)
         {
-            Log.Error($"[Playlist] Failed to remove tracks from '{_currentPlaylistId}': {ex.Message}");
+            Log.Error($"[Playlist] Failed to remove tracks from '{playlistId}': {ex.Message}");
+            if (removedCount == 0 || !HasCurrentPlaylistScope() || _currentPlaylistId != playlistId ||
+                !ReferenceEquals(_loadedOwnerScope, scope)) return;
+
+            // Even if navigation started a newer load, do not treat this playlist as clean
+            // after the failed optimistic delete. Only reload the current operation immediately.
+            InvalidatePlaylist();
+            if (IsCurrentPlaylistOperation(playlistId, scope, generation) && !IsEffectivelySuspended && IsPageActive)
+                await LoadPlaylistAsync(playlistId, showLoader: false, CancellationToken.None, forceReload: true);
         }
     }
 
     #endregion
 
     public Task LoadPlaylistAsync(string playlistId) =>
-        LoadPlaylistAsync(playlistId, showLoader: true, CancellationToken.None);
+        LoadPlaylistAsync(playlistId, showLoader: true, CancellationToken.None, forceReload: false);
 
     private CancellationTokenSource ReplacePlaylistLoadCts()
     {
@@ -429,10 +448,28 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         return nextCts;
     }
 
-    private async Task LoadPlaylistAsync(string playlistId, bool showLoader, CancellationToken ct)
+    private async Task LoadPlaylistAsync(string playlistId, bool showLoader, CancellationToken ct, bool forceReload = false)
     {
         if (_disposed) return;
         var scope = _playlistService.CaptureOwnerScope();
+
+        bool isDifferentPlaylist = !string.Equals(_currentPlaylistId, playlistId, StringComparison.Ordinal);
+
+        // Revisiting the exact same unmodified playlist: skip full SQLite reload, TrackInfo
+        // allocations, and VirtualTrackList reset (ItemsRepeater teardown/re-measure).
+        if (!isDifferentPlaylist
+            && !forceReload
+            && Volatile.Read(ref _playlistRevision) == _appliedPlaylistRevision
+            && _currentPlaylist != null
+            && _loadedOwnerScope is { } loadedScope
+            && _playlistService.IsOwnerScopeCurrent(loadedScope, ct))
+        {
+            _items.SourceContextId = playlistId;
+            if (IsPageActive)
+                _discordRpc.SetViewingPlaylist(_currentPlaylist);
+            UpdatePlaybackState();
+            return;
+        }
 
         var loadCts = ReplacePlaylistLoadCts();
         using var externalReg = ct.CanBeCanceled
@@ -440,11 +477,11 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
             : default;
         var loadCt = loadCts.Token;
 
-        bool isDifferentPlaylist = !string.Equals(_currentPlaylistId, playlistId, StringComparison.Ordinal);
         if (isDifferentPlaylist)
         {
             _currentPlaylist = null;
             _loadedOwnerScope = null;
+            InvalidatePlaylist();
             ClearFilterSilent();
             IsLikedPlaylist = string.Equals(playlistId, LibraryService.LikedPlaylistId, StringComparison.Ordinal);
             AmbientColor = ResolvePlaylistAccentColor(IsLikedPlaylist, colorHex: null);
@@ -457,6 +494,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         _currentPlaylistId = playlistId;
         _items.SourceContextId = playlistId;
         IsLoading = showLoader;
+        long loadRevision = Volatile.Read(ref _playlistRevision);
 
         try
         {
@@ -488,9 +526,16 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
                 if (_disposed || !ReferenceEquals(_playlistLoadCts, loadCts) ||
                     !_playlistService.IsOwnerScopeCurrent(scope, loadCt)) return;
 
+                bool preserveSelection = !isDifferentPlaylist && ReferenceEquals(_loadedOwnerScope, scope);
                 _loadedOwnerScope = scope;
                 ApplyLoadedPayload(payload);
-                SetTracks(payload.Tracks, payload.TrackIds);
+                SetTracks(payload.Tracks, payload.TrackIds, preserveSelection);
+
+                // Only a successfully published snapshot accounts for the revision it actually read.
+                // Notifications during the read/publication stay dirty for the next navigation.
+                if (_disposed || !ReferenceEquals(_playlistLoadCts, loadCts) ||
+                    !_playlistService.IsOwnerScopeCurrent(scope, loadCt)) return;
+                _appliedPlaylistRevision = loadRevision;
 
                 if (isDifferentPlaylist)
                     ScrollToTopRequested?.Invoke();
@@ -787,7 +832,7 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         async Task<bool> ReloadCurrentAsync(bool showLoader = true)
         {
             if (!StillCurrent()) return false;
-            var load = LoadPlaylistAsync(playlistId, showLoader, CancellationToken.None);
+            var load = LoadPlaylistAsync(playlistId, showLoader, CancellationToken.None, forceReload: true);
             generation = _playlistLoadCts;
             await load;
             return StillCurrent();
@@ -936,7 +981,8 @@ public sealed partial class PlaylistViewModel : TrackListBaseViewModel
         if (result is { Changed: true } && IsCurrentPlaylistOperation(playlistId, scope, generation))
         {
             _lastLocalMutationTime = DateTime.Now;
-            await LoadPlaylistAsync(playlistId);
+            InvalidatePlaylist();
+            await LoadPlaylistAsync(playlistId, showLoader: true, CancellationToken.None, forceReload: true);
         }
     }
 

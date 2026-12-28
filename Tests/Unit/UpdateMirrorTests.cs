@@ -188,13 +188,29 @@ public static class UpdateMirrorTests
         TestAssert.True(timedOut);
     }
 
+    private static byte[] RuntimeZip(params (string Name, string Data)[] extras)
+    {
+        return Zip([.. RuntimeEntries(), .. extras]);
+    }
+
+    private static (string Name, string Data)[] RuntimeEntries() =>
+        [
+            ("LMP.exe", "synthetic-body"),
+            ("quickjs_bridge.dll", "qjs"),
+            ("opus.dll", "opus"),
+            ("av_libglesv2.dll", "gles"),
+            ("e_sqlite3.dll", "sqlite"),
+            ("libHarfBuzzSharp.dll", "hb"),
+            ("libSkiaSharp.dll", "skia")
+        ];
+
     [TestMethod(TestCategory.Unit, "Updates: verified staging rejects partial, oversized, tampered and unsigned restart packages", Group = TestGroups.Storage)]
     public static async Task TestStagingAndRestartAsync()
     {
         string directory = TempDirectory();
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         byte[] publicKey = key.ExportSubjectPublicKeyInfo();
-        byte[] zip = Zip(("LMP.exe", "synthetic-body"), ("data/config.txt", "fixture"));
+        byte[] zip = RuntimeZip(("data/config.txt", "fixture"));
         string sha = Convert.ToHexStringLower(SHA256.HashData(zip));
         var github = GitHubPackage(zip.Length, sha);
         try
@@ -255,23 +271,42 @@ public static class UpdateMirrorTests
     [TestMethod(TestCategory.Unit, "Updates: unsafe ZIP layout is rejected before extraction", Group = TestGroups.Storage)]
     public static Task TestUnsafeZipAsync()
     {
-        foreach (var entries in new (string Name, string Data)[][]
-        {
-            [("LMP.exe", "fixture"), ("../outside", "bad")],
-            [("LMP.exe", "fixture"), ("C:/outside", "bad")],
-            [("LMP.exe", "fixture"), ("CON.txt", "bad")],
-            [("LMP.exe", "fixture"), ("file:stream", "bad")],
-            [("LMP.exe", "fixture"), ("LMP.exe.", "bad")],
-            [("LMP.exe", "fixture"), ("lmp.EXE", "duplicate")],
-            [("LMP.exe", "fixture"), ("one", "file"), ("one/two", "conflict")],
-            [("other.exe", "fixture")]
-        })
-        {
-            Reject(() => UpdateStaging.ValidateZip(new MemoryStream(Zip(entries))));
-        }
-        using var valid = new MemoryStream(Zip(("LMP.exe", "fixture"), ("sub/file.txt", "data")));
+        const string unsafePath = "Unsafe update archive path.";
+        const string missingRuntime = "Update archive is missing required runtime file: ";
+        RejectLayout(RuntimeZip(("../outside", "bad")), unsafePath);
+        RejectLayout(RuntimeZip(("C:/outside", "bad")), unsafePath);
+        RejectLayout(RuntimeZip(("CON.txt", "bad")), "Reserved update archive path.");
+        RejectLayout(RuntimeZip(("file:stream", "bad")), unsafePath);
+        RejectLayout(RuntimeZip(("LMP.exe.", "bad")), unsafePath);
+        RejectLayout(RuntimeZip(("lmp.EXE", "duplicate")), "Duplicate or linked entry in update archive.");
+        RejectLayout(RuntimeZip(("one", "file"), ("one/two", "conflict")), "Conflicting update archive paths.");
+
+        // One independent defect per otherwise complete runtime package.
+        var missingExe = RuntimeEntries().Where(e => e.Name != "LMP.exe").ToArray();
+        RejectLayout(Zip([.. missingExe, ("other.exe", "fixture")]), missingRuntime + "LMP.exe");
+        var missingDll = RuntimeEntries().Where(e => e.Name != "opus.dll").ToArray();
+        RejectLayout(Zip(missingDll), missingRuntime + "opus.dll");
+        RejectLayout(Zip([.. missingDll, ("opus.dll", "")]), missingRuntime + "opus.dll");
+        var misplacedDll = RuntimeEntries().Where(e => e.Name != "quickjs_bridge.dll").ToArray();
+        RejectLayout(Zip([.. misplacedDll, ("sub/quickjs_bridge.dll", "qjs")]), missingRuntime + "quickjs_bridge.dll");
+        using var valid = new MemoryStream(RuntimeZip(("sub/file.txt", "data")));
         UpdateStaging.ValidateZip(valid);
         return Task.CompletedTask;
+    }
+
+    private static void RejectLayout(byte[] zip, string expectedMessage)
+    {
+        using var stream = new MemoryStream(zip);
+        try
+        {
+            UpdateStaging.ValidateZip(stream);
+        }
+        catch (InvalidDataException ex)
+        {
+            TestAssert.Equal(expectedMessage, ex.Message);
+            return;
+        }
+        TestAssert.True(false, $"ZIP guard did not reject: {expectedMessage}");
     }
 
     [TestMethod(TestCategory.Unit, "Updates: failed move or launch rolls back existing and newly added files", Group = TestGroups.Storage)]

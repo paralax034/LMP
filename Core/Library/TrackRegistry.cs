@@ -40,6 +40,9 @@ public sealed class TrackRegistry
     private OwnerScope _ownerScope;
 
     private int _cleanupCounter;
+    private AudioCacheManager? _subscribedCache;
+    private AudioCacheManager? InitializedAudioCache =>
+        Volatile.Read(ref _subscribedCache) ?? AudioSourceFactory.TryGetInitializedGlobalCache();
 
     /// <summary>
     /// Initializes a new instance of the track registry.
@@ -140,7 +143,7 @@ public sealed class TrackRegistry
                 canonical.InPlaylists = memberships ?? track.InPlaylists;
             if (hasUserContext) canonical.MarkKnownOwnerState(TrackInfo.KnownOwnerState.Likes);
             MatchLikedMembership(canonical);
-            HydrateTrackFromAudioCache(canonical, AudioSourceFactory.TryGetInitializedGlobalCache());
+            HydrateTrackFromAudioCache(canonical, InitializedAudioCache);
             if (!IsOwnerScopeCurrent(scope, ct)) return null;
             UpdatePinStatusInternal(canonical);
             return canonical;
@@ -290,7 +293,7 @@ public sealed class TrackRegistry
             Task.Run(CleanupDeadReferences);
         }
 
-        var activeCache = AudioSourceFactory.TryGetInitializedGlobalCache();
+        var activeCache = InitializedAudioCache;
         // TrackInfo metadata notifies observers synchronously; a callback can revoke the scope
         // reentrantly while we hold the lock. Never re-pin the detached object on return.
         var generation = _ownerScope;
@@ -613,27 +616,10 @@ public sealed class TrackRegistry
         }
 
         if (!IsOwnerScopeCurrent(scope, ct)) return false;
-        var initializedCache = AudioSourceFactory.TryGetInitializedGlobalCache();
-        if (initializedCache != null)
-        {
-            initializedCache.HydrateCacheStatus(_pinned.Values);
-        }
-        else
-        {
-            _ = Task.Run(() =>
-            {
-                try
-                {
-                    var cache = AudioSourceFactory.GlobalCache;
-                    cache.HydrateCacheStatus(_pinned.Values);
-                    SubscribeToCacheEvents();
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn($"[TrackRegistry] Deferred audio cache hydration failed: {ex.Message}");
-                }
-            }, CancellationToken.None);
-        }
+        InitializedAudioCache?.HydrateCacheStatus(_pinned.Values);
+        // Do not trigger lazy GlobalCache creation during hydration: LibraryService.IsInitialized
+        // is not set until InitializeAsync finishes, so premature creation falls back to 2048 MB
+        // and can evict cached tracks. The cache factory subscribes when it creates the actual cache.
 
         sw.Stop();
         Log.Info($"[TrackRegistry] Hydrated {_pinned.Count} pinned tracks in {sw.ElapsedMilliseconds}ms");
@@ -722,35 +708,34 @@ public sealed class TrackRegistry
     }
 
     /// <summary>
-    /// Subscribes to global audio cache change events on the device.
+    /// Binds the registry to its singleton cache before that cache is published or enforced.
+    /// Does not create the cache from the registry or wait for disk hydration on the UI thread.
     /// </summary>
-    private int _isSubscribedToCacheEvents;
-
-    /// <summary>
-    /// Subscribes to global audio cache change events on the device.
-    /// </summary>
-    public void SubscribeToCacheEvents()
+    internal Task SubscribeToCacheEvents(AudioCacheManager cache)
     {
-        var cache = AudioSourceFactory.TryGetInitializedGlobalCache();
-        if (cache == null) return;
-
-        if (Interlocked.CompareExchange(ref _isSubscribedToCacheEvents, 1, 0) != 0)
-            return;
+        if (Interlocked.CompareExchange(ref _subscribedCache, cache, null) != null)
+            return Task.CompletedTask;
 
         cache.OnCacheCleared += HandleCacheCleared;
         cache.OnFormatCached += HandleFormatCached;
-        cache.OnEntryEvicted += HandleEntryEvicted;
+        cache.OnEntryEvicted += trackId => HandleEntryEvicted(cache, trackId);
 
         Log.Info("[TrackRegistry] Subscribed to AudioCache events");
+        // Pinned tracks may already exist in fast startup. Disk recovery must not block first access.
+        return Task.Run(() =>
+        {
+            try { cache.HydrateCacheStatus(_pinned.Values); }
+            catch (Exception ex) { Log.Warn($"[TrackRegistry] Cache hydration error: {ex.Message}"); }
+        });
     }
 
     /// <summary>
     /// Resets the IsCached track status upon eviction from the LRU cache.
     /// </summary>
-    private void HandleEntryEvicted(string trackId)
+    private void HandleEntryEvicted(AudioCacheManager cache, string trackId)
     {
         if (TryGet(trackId) is { IsCached: true, IsDownloaded: false } track
-            && AudioSourceFactory.GlobalCache.FindBestCacheByTrackId(trackId) == null)
+            && cache.FindBestCacheByTrackId(trackId) == null)
         {
             track.ClearCacheStatus();
             Log.Debug($"[TrackRegistry] Evicted cache status reset for track {trackId}");

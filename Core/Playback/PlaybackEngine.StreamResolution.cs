@@ -648,6 +648,11 @@ public sealed partial class PlaybackEngine
             Log.Debug($"[PlaybackEngine] URL refresh for {trackId} abandoned: cancelled or track switched");
             return null;
         }
+        catch (Exception ex) when (ex is Youtube.Exceptions.VideoUnplayableException or Youtube.Exceptions.StreamUnavailableException)
+        {
+            Log.Warn($"[PlaybackEngine] URL refresh terminally unavailable for {trackId}: {ex.Message}");
+            throw;
+        }
         catch (Exception ex)
         {
             // Background URL refresh errors (e.g., transient network/VPN drops) must not kill or remove the playing track;
@@ -726,6 +731,11 @@ public sealed partial class PlaybackEngine
         catch (Exception) when (!string.Equals(CurrentTrack?.Id, trackId, StringComparison.Ordinal))
         {
             return null;
+        }
+        catch (Exception ex) when (ex is Youtube.Exceptions.VideoUnplayableException or Youtube.Exceptions.StreamUnavailableException)
+        {
+            Log.Warn($"[PlaybackEngine] Acquire URL terminally unavailable for {trackId}: {ex.Message}");
+            throw;
         }
         catch (Exception ex)
         {

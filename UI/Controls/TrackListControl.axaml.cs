@@ -576,7 +576,7 @@ public partial class TrackListControl : UserControl
             if (sv == null) return;
             _snapScroll?.Dispose();
             _snapScroll = change.GetNewValue<bool>()
-                ? new SnapScrollHelper(sv)
+                ? new SnapScrollHelper(sv, ItemHeight, rowsPerNotch: 2, smoothExternalScroll: true)
                 : null;
         }
 
@@ -1306,7 +1306,7 @@ public partial class TrackListControl : UserControl
 
         _snapScroll?.Dispose();
         _scrollViewer = sv;
-        _snapScroll = sv != null && EnableSnapScroll ? new SnapScrollHelper(sv) : null;
+        _snapScroll = sv != null && EnableSnapScroll ? new SnapScrollHelper(sv, ItemHeight, rowsPerNotch: 2, smoothExternalScroll: true) : null;
     }
 
     private ScrollViewer? EnsureScrollViewer()

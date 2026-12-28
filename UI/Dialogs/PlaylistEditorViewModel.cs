@@ -31,6 +31,7 @@ public sealed partial class PlaylistEditorViewModel : ViewModelBase
     private readonly NetworkManager? _networkManager;
     private readonly DominantColorService? _dominantColorService;
     private readonly string? _originalDescription;
+    private IReadOnlyList<TrackInfo>? _pendingCoverTracks;
 
     /// <summary>
     /// Playlist title.
@@ -139,7 +140,7 @@ public sealed partial class PlaylistEditorViewModel : ViewModelBase
     /// ViewModel for selecting artwork to build a mosaic.
     /// </summary>
     [ObservableProperty]
-    public partial PlaylistCoverPickerViewModel? CoverPicker { get; set; }
+    public partial PlaylistCoverPickerViewModel? CoverPicker { get; private set; }
 
     /// <summary>
     /// Flag indicating whether the artwork mode selector is visible.
@@ -294,21 +295,8 @@ public sealed partial class PlaylistEditorViewModel : ViewModelBase
             _ = AutoRecalculateColorAsync();
         };
 
-        HasTracksCoverOption = playlistTracks != null && playlistTracks.Any(t => t.HasThumbnail) && _networkManager != null;
-        if (HasTracksCoverOption && _networkManager != null)
-        {
-            CoverPicker = new PlaylistCoverPickerViewModel(playlistTracks!, _networkManager);
-            CoverPicker.OnPreviewUpdated += (bitmap) =>
-            {
-                if (SelectedCoverMode == CoverMode.FromTracks)
-                {
-                    LocalPreviewBitmap = bitmap;
-                    HasThumbnailPreview = bitmap != null;
-                    IsPreviewLocal = bitmap != null;
-                    IsPreviewHttp = false;
-                }
-            };
-        }
+        HasTracksCoverOption = _networkManager != null && playlistTracks != null && playlistTracks.Any(t => t.HasThumbnail);
+        _pendingCoverTracks = HasTracksCoverOption ? playlistTracks : null;
 
         SelectFileCommand = new AsyncRelayCommand(SelectFileAsync);
         RecalculateColorCommand = new AsyncRelayCommand(
@@ -336,6 +324,14 @@ public sealed partial class PlaylistEditorViewModel : ViewModelBase
 
     private void SyncCoverModes(CoverMode mode)
     {
+        if (mode == CoverMode.FromTracks && _pendingCoverTracks != null && _networkManager != null)
+        {
+            var picker = new PlaylistCoverPickerViewModel(_pendingCoverTracks, _networkManager);
+            picker.OnPreviewUpdated += OnMosaicPreviewUpdated;
+            _pendingCoverTracks = null;
+            CoverPicker = picker;
+        }
+
         IsCoverModeUrl = mode == CoverMode.Url;
         IsCoverModeFromTracks = mode == CoverMode.FromTracks;
         IsCoverModeFile = mode == CoverMode.File;
@@ -355,6 +351,16 @@ public sealed partial class PlaylistEditorViewModel : ViewModelBase
         {
             UpdateThumbnailPreview(SelectedFilePath);
         }
+    }
+
+    private void OnMosaicPreviewUpdated(Bitmap? bitmap)
+    {
+        if (SelectedCoverMode != CoverMode.FromTracks) return;
+
+        LocalPreviewBitmap = bitmap;
+        HasThumbnailPreview = bitmap != null;
+        IsPreviewLocal = bitmap != null;
+        IsPreviewHttp = false;
     }
 
     partial void OnNameChanged(string value) => UpdateValidation();
@@ -691,6 +697,7 @@ public sealed partial class PlaylistEditorViewModel : ViewModelBase
         if (disposing)
         {
             _thumbnailDebounceTimer.Stop();
+            _pendingCoverTracks = null;
             LocalPreviewBitmap?.Dispose();
             CoverPicker?.Dispose();
         }

@@ -114,18 +114,7 @@ internal static class ServiceRegistration
         services.AddSingleton<SearchCacheService>();
         services.AddSingleton<ImageCacheService>();
 
-        services.AddSingleton(sp =>
-        {
-            var lib = sp.GetService<LibraryService>();
-            long limitMb = lib is { IsInitialized: true } && lib.Settings.Storage.AudioCacheLimitMb > 0
-                ? lib.Settings.Storage.AudioCacheLimitMb
-                : 2048;
-
-            var cache = new AudioCacheManager(maxCacheSizeMb: limitMb);
-            AudioSourceFactory.InitializeGlobalCache(cache);
-            _ = cache.EnforceLimitsAsync();
-            return cache;
-        });
+        services.AddSingleton(CreateGlobalAudioCache);
         services.AddSingleton<PlaybackEngine>();
         services.AddSingleton<PlaybackSessionTracker>();
         services.AddSingleton<ListeningAnalyticsService>();
@@ -179,5 +168,36 @@ internal static class ServiceRegistration
         services.AddSingleton<PlayerBarViewModel>();
 
         Log.Info("Services registered.");
+    }
+
+    internal static (long LimitMb, bool EnforceImmediately) ResolveInitialAudioCachePolicy(LibraryService? library) =>
+        ResolveInitialAudioCachePolicy(library?.InitialAudioCacheLimit.IsCompletedSuccessfully == true, library?.Settings.Storage.AudioCacheLimitMb ?? 0);
+
+    internal static (long LimitMb, bool EnforceImmediately) ResolveInitialAudioCachePolicy(bool libraryInitialized, int configuredLimitMb)
+    {
+        if (!libraryInitialized)
+            // Keep limit disabled (0) until LibraryService finishes loading settings so early access
+            // can never evict tracks against the 2048 MB fallback. The readiness task
+            // publishes the final configured limit independently of singleton creation order.
+            return (0, false);
+
+        return (LibraryService.NormalizeAudioCacheLimit(configuredLimitMb), true);
+    }
+
+    internal static AudioCacheManager CreateGlobalAudioCache(IServiceProvider sp)
+    {
+        var library = sp.GetRequiredService<LibraryService>();
+        var (limitMb, _) = ResolveInitialAudioCachePolicy(library);
+        var cache = new AudioCacheManager(maxCacheSizeMb: limitMb);
+        var hydration = sp.GetRequiredService<TrackRegistry>().SubscribeToCacheEvents(cache);
+        AudioSourceFactory.InitializeGlobalCache(cache);
+        _ = Task.Run(() => CompleteAudioCacheInitializationAsync(cache, hydration, library.InitialAudioCacheLimit));
+        return cache;
+    }
+
+    internal static async Task CompleteAudioCacheInitializationAsync(AudioCacheManager cache, Task hydration, Task<int> limit)
+    {
+        await hydration.ConfigureAwait(false);
+        await cache.EnforceInitialLimitAsync(await limit.ConfigureAwait(false)).ConfigureAwait(false);
     }
 }
