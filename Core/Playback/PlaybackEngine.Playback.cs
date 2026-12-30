@@ -881,7 +881,22 @@ public sealed partial class PlaybackEngine
                         playTask = _player.PlayAsync(descriptor, ct, seekPosition: seekPosition);
                     }
 
-                    await playTask.ConfigureAwait(false);
+                    try
+                    {
+                        await playTask.ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                        when (ex is not OperationCanceledException
+                              && ex is not CacheInvalidatedException
+                              && ex is not InvalidDataException
+                              && TryExtractCdnException(ex) is null
+                              && !_session.IsStaleOrCancelled(session, ct))
+                    {
+                        // AudioPlayer.HandlePlayAsync already published this failure via Events.ErrorOccurred.
+                        if (ex is not AudioDeviceException)
+                            AbortCurrentTrackPlaybackAfterFatalError(track.Id);
+                        return;
+                    }
 
                     lock (_playerDispatchLock)
                     {
@@ -959,7 +974,7 @@ public sealed partial class PlaybackEngine
                     Interlocked.Increment(ref _pauseEpoch);
                     _player.Stop();
                 }
-                RaiseError(ex);
+                RaiseError(ex, session, track.Id);
             }
         }
         catch (Exception) when (_session.IsStaleOrCancelled(session, ct)) { }
@@ -974,7 +989,7 @@ public sealed partial class PlaybackEngine
         catch (Exception ex)
         {
             AbortCurrentTrackPlaybackAfterFatalError(track.Id);
-            RaiseError(ex);
+            RaiseError(ex, session, track.Id);
         }
         finally
         {

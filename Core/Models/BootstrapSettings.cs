@@ -9,8 +9,7 @@ public sealed class BootstrapSettings
     public bool IsFirstRun { get; set; } = true;
     public string? ThemeJson { get; set; }
 
-    [JsonIgnore]
-    private static readonly string FilePath = G.FilePath.Bootstrap;
+    private static string FilePath => G.FilePath.Bootstrap;
 
     /// <summary>
     /// Skia GPU texture cache limit in bytes.

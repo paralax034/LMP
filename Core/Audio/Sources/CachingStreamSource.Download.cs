@@ -573,28 +573,77 @@ internal sealed partial class CachingStreamSource
     // --- Source Circuit Breaker ---
 
     /// <summary>
-    /// Checks if source-level circuit breaker is open.
-    /// Transitions to half-open when backoff expires (allows single request).
+    /// Checks if source-level circuit breaker currently blocks requests.
+    /// Does not consume the half-open probe slot; callers that execute a request must use
+    /// <see cref="TryAcquireCircuitBreakerGate"/>.
     /// </summary>
-    /// <param name="remainingMs">Remaining backoff in ms (0 if closed or half-open).</param>
+    /// <param name="remainingMs">Remaining backoff in ms (0 if closed or ready to probe).</param>
     /// <returns><c>true</c> if request should be rejected.</returns>
     private bool IsSourceCircuitBreakerOpen(out int remainingMs)
     {
         lock (_circuitBreakerLock)
         {
             remainingMs = 0;
+            if (_circuitBreakerHalfOpenProbeInFlight)
+            {
+                remainingMs = 500;
+                return true;
+            }
+
             if (!_circuitBreakerIsOpen) return false;
 
             long elapsed = Environment.TickCount64 - _circuitBreakerOpenedAtTick;
             remainingMs = _circuitBreakerBackoffMs - (int)elapsed;
 
-            if (remainingMs <= 0)
+            return remainingMs > 0;
+        }
+    }
+
+    /// <summary>
+    /// Atomically enters the source circuit breaker gate, permitting exactly one half-open probe
+    /// when the backoff window has elapsed.
+    /// </summary>
+    private bool TryAcquireCircuitBreakerGate(out int remainingMs, out bool isHalfOpenProbe)
+    {
+        lock (_circuitBreakerLock)
+        {
+            remainingMs = 0;
+            isHalfOpenProbe = false;
+
+            if (_circuitBreakerHalfOpenProbeInFlight)
             {
-                _circuitBreakerIsOpen = false;
+                remainingMs = 500;
                 return false;
             }
 
+            if (!_circuitBreakerIsOpen)
+                return true;
+
+            long elapsed = Environment.TickCount64 - _circuitBreakerOpenedAtTick;
+            remainingMs = _circuitBreakerBackoffMs - (int)elapsed;
+            if (remainingMs > 0)
+                return false;
+
+            _circuitBreakerIsOpen = false;
+            _circuitBreakerHalfOpenProbeInFlight = true;
+            isHalfOpenProbe = true;
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Releases an unfinished half-open probe slot (e.g. cancellation or 403 refresh) back to the
+    /// expired-open state so exactly one subsequent caller probes without resetting backoff.
+    /// </summary>
+    private void ReleaseUnresolvedHalfOpenProbe()
+    {
+        lock (_circuitBreakerLock)
+        {
+            if (!_circuitBreakerHalfOpenProbeInFlight)
+                return;
+
+            _circuitBreakerHalfOpenProbeInFlight = false;
+            _circuitBreakerIsOpen = true;
         }
     }
 
@@ -606,9 +655,10 @@ internal sealed partial class CachingStreamSource
         bool wasActive;
         lock (_circuitBreakerLock)
         {
-            wasActive = _circuitBreakerIsOpen || _consecutiveSourceNetworkFailures > 0;
+            wasActive = _circuitBreakerIsOpen || _circuitBreakerHalfOpenProbeInFlight || _consecutiveSourceNetworkFailures > 0;
             _consecutiveSourceNetworkFailures = 0;
             _circuitBreakerIsOpen = false;
+            _circuitBreakerHalfOpenProbeInFlight = false;
             _circuitBreakerBackoffMs = 0;
         }
 
@@ -617,32 +667,40 @@ internal sealed partial class CachingStreamSource
     }
 
     /// <summary>
-    /// Registers network error. Opens breaker with exponential backoff when threshold is met.
+    /// Registers network error. Opens breaker with exponential backoff when threshold is met,
+    /// and doubles backoff on subsequent open or half-open probe failures up to
+    /// <see cref="SourceCircuitBreakerMaxBackoffMs"/>.
     /// </summary>
     private void OnSourceNetworkFailure()
     {
         lock (_circuitBreakerLock)
         {
             int failures = ++_consecutiveSourceNetworkFailures;
+            bool wasHalfOpenProbe = _circuitBreakerHalfOpenProbeInFlight;
+            _circuitBreakerHalfOpenProbeInFlight = false;
 
-            if (!_circuitBreakerIsOpen && failures >= SourceCircuitBreakerThreshold)
+            if (wasHalfOpenProbe || _circuitBreakerIsOpen)
             {
                 _circuitBreakerIsOpen = true;
                 _circuitBreakerOpenedAtTick = Environment.TickCount64;
-                _circuitBreakerBackoffMs = SourceCircuitBreakerInitialBackoffMs;
+                int baseBackoff = Math.Max(_circuitBreakerBackoffMs, SourceCircuitBreakerInitialBackoffMs);
+                _circuitBreakerBackoffMs = Math.Min(
+                    baseBackoff * 2,
+                    SourceCircuitBreakerMaxBackoffMs);
+
+                Log.Warn($"[CachingSource] [{_trackId}] Source circuit breaker RE-OPENED: " +
+                         $"{failures} consecutive failures, backoff={_circuitBreakerBackoffMs}ms");
+            }
+            else if (failures >= SourceCircuitBreakerThreshold)
+            {
+                _circuitBreakerIsOpen = true;
+                _circuitBreakerOpenedAtTick = Environment.TickCount64;
+                _circuitBreakerBackoffMs = _circuitBreakerBackoffMs > 0
+                    ? Math.Min(_circuitBreakerBackoffMs * 2, SourceCircuitBreakerMaxBackoffMs)
+                    : SourceCircuitBreakerInitialBackoffMs;
 
                 Log.Warn($"[CachingSource] [{_trackId}] Source circuit breaker OPEN: " +
                          $"{failures} consecutive failures, backoff={_circuitBreakerBackoffMs}ms");
-            }
-            else if (_circuitBreakerIsOpen)
-            {
-                _circuitBreakerOpenedAtTick = Environment.TickCount64;
-                _circuitBreakerBackoffMs = Math.Min(
-                    _circuitBreakerBackoffMs * 2,
-                    SourceCircuitBreakerMaxBackoffMs);
-
-                Log.Debug($"[CachingSource] [{_trackId}] Circuit breaker re-opened: " +
-                          $"backoff={_circuitBreakerBackoffMs}ms");
             }
         }
     }
@@ -663,7 +721,7 @@ internal sealed partial class CachingStreamSource
         if (!owner.IsHeld || _disposed) return RangeDownloadResult.Cancelled;
         if (IsRangeLocallyAvailable(plan.Start, plan.Length)) return RangeDownloadResult.Success;
 
-        if (IsSourceCircuitBreakerOpen(out int remainingBackoffMs))
+        if (!TryAcquireCircuitBreakerGate(out int remainingBackoffMs, out bool isHalfOpenProbe))
         {
             int delay = Math.Min(remainingBackoffMs, 500);
             if (!await ct.DelayNoThrowAsync(delay, continueOnCapturedContext: false).ConfigureAwait(false))
@@ -672,6 +730,7 @@ internal sealed partial class CachingStreamSource
         }
 
         bool gotSlot = false;
+        bool halfOpenSettled = !isHalfOpenProbe;
         try
         {
             if (!download.IsCritical)
@@ -705,6 +764,7 @@ internal sealed partial class CachingStreamSource
                 if (!urlReady)
                 {
                     Log.Warn($"[CachingSource] Range {plan.Start}: continuation URL is unavailable");
+                    halfOpenSettled = true;
                     OnSourceNetworkFailure();
                     return ct.IsCancellationRequested
                         ? RangeDownloadResult.Cancelled
@@ -718,9 +778,11 @@ internal sealed partial class CachingStreamSource
             {
                 case RangeDownloadResult.Success:
                 case RangeDownloadResult.OutOfRange:
+                    halfOpenSettled = true;
                     OnSourceNetworkSuccess();
                     break;
                 case RangeDownloadResult.NetworkError:
+                    halfOpenSettled = true;
                     OnSourceNetworkFailure();
                     break;
             }
@@ -739,11 +801,15 @@ internal sealed partial class CachingStreamSource
         catch (Exception ex)
         {
             Log.Warn($"[CachingSource] Range {plan.Start} unexpected: {ex.Message}");
+            halfOpenSettled = true;
             OnSourceNetworkFailure();
             return RangeDownloadResult.NetworkError;
         }
         finally
         {
+            if (!halfOpenSettled)
+                ReleaseUnresolvedHalfOpenProbe();
+
             if (gotSlot && !_disposed)
             {
                 try { _downloadSlots.Release(); }

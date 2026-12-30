@@ -710,6 +710,12 @@ internal sealed class AudioPipeline : IAsyncDisposable
                 catch (Exception ex) when (ex is not CacheInvalidatedException
                                               and not Youtube.Exceptions.VideoUnplayableException
                                               and not Youtube.Exceptions.StreamUnavailableException
+                                              and not ParserCorruptionException
+                                              {
+                                                  InnerException: ChunkDownloadFatalException
+                                                      or Youtube.Exceptions.VideoUnplayableException
+                                                      or Youtube.Exceptions.StreamUnavailableException
+                                              }
                                               && retryCount++ < options.MaxRetryAttempts)
                 {
                     Log.Warn($"[AudioPipeline] Read retry {retryCount}: {ex.Message}");

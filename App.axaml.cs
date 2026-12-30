@@ -183,6 +183,7 @@ public partial class App : Application
 
                 if (_uiShown)
                 {
+                    AppEntry.Services.GetService<NetworkManager>()?.Dispose();
                     AppEntry.Services.GetService<YoutubeProvider>()?.Dispose();
                     AppEntry.Services.GetService<ImageCacheService>()?.Dispose();
                 }

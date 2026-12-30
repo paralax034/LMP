@@ -170,8 +170,16 @@ public static class G
         public static readonly string ImageCache = Path.Combine(Cache, "ImageCache");
         public static readonly string SearchCache = Path.Combine(Cache, "SearchCache");
         public static readonly string AudioCache = Path.Combine(Cache, "AudioCache");
-        public static readonly string NTokenCache = Path.Combine(Cache, "NToken");
-        public static readonly string SigCipherCache = Path.Combine(Cache, "SigCipher");
+        public static string NTokenCache { get; private set; } = Path.Combine(Cache, "NToken");
+        public static string SigCipherCache { get; private set; } = Path.Combine(Cache, "SigCipher");
+
+#if DEBUG
+        internal static void RedirectBypassCachesForTests(string nTokenDir, string sigCipherDir)
+        {
+            NTokenCache = nTokenDir;
+            SigCipherCache = sigCipherDir;
+        }
+#endif
         public static readonly string Extension = Path.Combine(Cache, "Extension");
         public static readonly string StreamCache = Path.Combine(Cache, "StreamCache");
 
@@ -203,7 +211,7 @@ public static class G
 
     public static class FilePath
     {
-        public static readonly string Bootstrap = Path.Combine(Folder.Data, "bootstrap.json");
+        public static string Bootstrap { get; private set; } = Path.Combine(Folder.Data, "bootstrap.json");
         public static readonly string Cookie = Path.Combine(Folder.Data, "auth_cookies.txt");
         public static readonly string LegacyDatabase = Path.Combine(Folder.Data, "library.json");
         /// <summary>
@@ -242,6 +250,14 @@ public static class G
 
             IsolatedTestDatabaseFolder = folder;
             Database = Path.Combine(folder, "library.db");
+            Bootstrap = Path.Combine(folder, "bootstrap.json");
+            string testNToken = Path.Combine(folder, "NToken");
+            string testSigCipher = Path.Combine(folder, "SigCipher");
+            Folder.RedirectBypassCachesForTests(testNToken, testSigCipher);
+            NTokenCache = Path.Combine(testNToken, "tokens.bin");
+            SigCipherCache = Path.Combine(testSigCipher, "sigcache.bin");
+            Directory.CreateDirectory(testNToken);
+            Directory.CreateDirectory(testSigCipher);
             return folder;
         }
 
@@ -271,8 +287,8 @@ public static class G
         /// </summary>
         public static readonly string AuthData = Path.Combine(Folder.Data, "auth.json");
 
-        public static readonly string NTokenCache = Path.Combine(Folder.NTokenCache, "tokens.bin");
-        public static readonly string SigCipherCache = Path.Combine(Folder.SigCipherCache, "sigcache.bin");
+        public static string NTokenCache { get; private set; } = Path.Combine(Folder.NTokenCache, "tokens.bin");
+        public static string SigCipherCache { get; private set; } = Path.Combine(Folder.SigCipherCache, "sigcache.bin");
 
         /// <summary>
         /// Test parameters configuration.

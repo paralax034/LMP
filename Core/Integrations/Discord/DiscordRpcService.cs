@@ -1248,7 +1248,6 @@ public sealed class DiscordRpcService : IAsyncDisposable
                     if (handshake.Success)
                     {
                         activeClientId = input.ClientId;
-                        reconnectDelayMs = InitialReconnectDelayMs;
                         nextReconnectTick = 0;
                         lastSentTick = 0;
                         hasPublishedActivity = false;
@@ -1368,6 +1367,7 @@ public sealed class DiscordRpcService : IAsyncDisposable
                         bool sent = await _ipc.SetActivityAsync(activity, ct).ConfigureAwait(false);
                         if (sent)
                         {
+                            reconnectDelayMs = InitialReconnectDelayMs;
                             lastSentTick = Environment.TickCount64;
                             hasPublishedActivity = activity != null;
                             lastSentActivity = activity;
@@ -1389,7 +1389,11 @@ public sealed class DiscordRpcService : IAsyncDisposable
                 if (!wokenBySignal && _ipc.IsConnected)
                 {
                     bool alive = await _ipc.PingAsync(ct).ConfigureAwait(false);
-                    if (!alive)
+                    if (alive)
+                    {
+                        reconnectDelayMs = InitialReconnectDelayMs;
+                    }
+                    else
                     {
                         Log.Debug("[DiscordRPC] Keep-alive ping failed; waiting for Discord reconnect.");
                         hasPublishedActivity = false;

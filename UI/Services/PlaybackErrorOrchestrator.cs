@@ -298,9 +298,9 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
         }
 
         string errorKey = GetErrorDeduplicationKey(actualException);
-        bool isDuplicate = !TryRegisterError(errorKey);
+        var (isDuplicate, skipRecovery) = ClassifyErrorDuplicates(GetCurrentTrackInfo().Id, errorKey);
 
-        Log.Info($"[Orchestrator] Handling error: {actualException.GetType().Name} (isDuplicate={isDuplicate})");
+        Log.Info($"[Orchestrator] Handling error: {actualException.GetType().Name} (isDuplicate={isDuplicate}, skipRecovery={skipRecovery})");
 
         try
         {
@@ -309,13 +309,13 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
                 AudioDeviceException devEx => HandleAudioDeviceUnavailableAsync(devEx),
                 BotDetectionException botEx => HandleBotDetectionAsync(botEx),
                 CdnUnavailableException cdnEx
-                    => HandleCdnUnavailableAsync(cdnEx, isDuplicate),
-                YoutubeNetworkException netEx => HandleNetworkErrorAsync(netEx, isDuplicate),
+                    => HandleCdnUnavailableAsync(cdnEx, isDuplicate, skipRecovery),
+                YoutubeNetworkException netEx => HandleNetworkErrorAsync(netEx, isDuplicate, skipRecovery),
                 LoginRequiredException loginEx => HandleLoginRequiredAsync(loginEx, isDuplicate),
-                StreamUnavailableException streamEx => HandleStreamUnavailableAsync(streamEx, isDuplicate),
-                VideoUnplayableException unplayableEx => HandleVideoUnplayableAsync(unplayableEx, isDuplicate),
-                ChunkDownloadFatalException chunkEx => HandleChunkFatalAsync(chunkEx, isDuplicate),
-                _ => HandleGenericErrorAsync(actualException, isDuplicate)
+                StreamUnavailableException streamEx => HandleStreamUnavailableAsync(streamEx, isDuplicate, skipRecovery),
+                VideoUnplayableException unplayableEx => HandleVideoUnplayableAsync(unplayableEx, isDuplicate, skipRecovery),
+                ChunkDownloadFatalException chunkEx => HandleChunkFatalAsync(chunkEx, isDuplicate, skipRecovery),
+                _ => HandleGenericErrorAsync(actualException, isDuplicate, skipRecovery)
             });
         }
         catch (Exception ex)
@@ -350,7 +350,8 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
 
     private async Task HandleCdnUnavailableAsync(
         CdnUnavailableException exception,
-        bool isDuplicate)
+        bool isDuplicate,
+        bool skipRecovery)
     {
         Log.Warn($"[Orchestrator] CDN unavailable (all failover attempts exhausted): " +
                  $"host={exception.Host}");
@@ -360,17 +361,18 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
             "Error_Cdn_Unavailable",
             null,
             isDuplicate,
-            recommendationKeyOverride: "Recommendation_DpiBlocked");
+            recommendationKeyOverride: "Recommendation_DpiBlocked",
+            skipRecovery: skipRecovery);
     }
 
-    private async Task HandleNetworkErrorAsync(YoutubeNetworkException exception, bool isDuplicate)
+    private async Task HandleNetworkErrorAsync(YoutubeNetworkException exception, bool isDuplicate, bool skipRecovery)
     {
         Log.Warn($"[Orchestrator] Network error: {exception.ErrorType} — {exception.Message}");
 
         var messageKey = exception.GetLocalizationKey();
         var recommendationKey = exception.GetRecommendationKey();
 
-        await DispatchPlaybackErrorAsync(exception, messageKey, null, isDuplicate, recommendationKey);
+        await DispatchPlaybackErrorAsync(exception, messageKey, null, isDuplicate, recommendationKey, skipRecovery: skipRecovery);
     }
 
     private async Task HandleLoginRequiredAsync(LoginRequiredException exception, bool isDuplicate)
@@ -401,35 +403,35 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
             NotificationSeverity.Error);
     }
 
-    private async Task HandleStreamUnavailableAsync(StreamUnavailableException exception, bool isDuplicate)
+    private async Task HandleStreamUnavailableAsync(StreamUnavailableException exception, bool isDuplicate, bool skipRecovery)
     {
         Log.Error($"[Orchestrator] Stream unavailable: {exception.Reason} for {exception.VideoId}");
         var attempts = ExtractAttemptsFromException(exception);
         var messageKey = PlaybackErrorMappingHelper.GetMessageKey(exception);
-        await DispatchPlaybackErrorAsync(exception, messageKey, attempts, isDuplicate);
+        await DispatchPlaybackErrorAsync(exception, messageKey, attempts, isDuplicate, skipRecovery: skipRecovery);
     }
 
-    private async Task HandleVideoUnplayableAsync(VideoUnplayableException exception, bool isDuplicate)
+    private async Task HandleVideoUnplayableAsync(VideoUnplayableException exception, bool isDuplicate, bool skipRecovery)
     {
         Log.Error($"[Orchestrator] Video unplayable: {exception.VideoId} — {exception.Message}");
         var messageKey = PlaybackErrorMappingHelper.GetMessageKey(exception);
-        await DispatchPlaybackErrorAsync(exception, messageKey, null, isDuplicate);
+        await DispatchPlaybackErrorAsync(exception, messageKey, null, isDuplicate, skipRecovery: skipRecovery);
     }
 
-    private async Task HandleChunkFatalAsync(ChunkDownloadFatalException exception, bool isDuplicate)
+    private async Task HandleChunkFatalAsync(ChunkDownloadFatalException exception, bool isDuplicate, bool skipRecovery)
     {
         Log.Error($"[Orchestrator] Chunk fatal: {exception.Reason} at chunk {exception.ChunkIndex}");
         var attempts = new List<AttemptRecord> {
             new($"Chunk {exception.ChunkIndex}", false, $"{exception.Reason}: {exception.Message}", DateTime.UtcNow)
         };
         var messageKey = PlaybackErrorMappingHelper.GetMessageKey(exception);
-        await DispatchPlaybackErrorAsync(exception, messageKey, attempts, isDuplicate);
+        await DispatchPlaybackErrorAsync(exception, messageKey, attempts, isDuplicate, skipRecovery: skipRecovery);
     }
 
-    private async Task HandleGenericErrorAsync(Exception exception, bool isDuplicate)
+    private async Task HandleGenericErrorAsync(Exception exception, bool isDuplicate, bool skipRecovery)
     {
         Log.Error($"[Orchestrator] Generic error: {exception.Message}");
-        await DispatchPlaybackErrorAsync(exception, exception.Message, null, isDuplicate);
+        await DispatchPlaybackErrorAsync(exception, exception.Message, null, isDuplicate, skipRecovery: skipRecovery);
     }
 
     #endregion
@@ -479,7 +481,8 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
         string messageOrKey,
         List<AttemptRecord>? attempts = null,
         bool skipNotification = false,
-        string? recommendationKeyOverride = null)
+        string? recommendationKeyOverride = null,
+        bool skipRecovery = false)
     {
         var (trackId, trackTitle) = GetCurrentTrackInfo();
 
@@ -494,7 +497,8 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
             _libraryService.Settings.Audio.CriticalErrorBehavior,
             configuredFailureBehavior);
 
-        await ApplyRecoveryPolicyAsync(policy);
+        if (!skipRecovery)
+            await ApplyRecoveryPolicyAsync(policy);
 
         if (!policy.ShowNotification)
         {
@@ -504,7 +508,7 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
 
         if (skipNotification)
         {
-            Log.Debug($"[Orchestrator] Silently recovered duplicate error without UI notification: {messageOrKey}");
+            Log.Debug($"[Orchestrator] Suppressed duplicate UI notification (skipRecovery={skipRecovery}): {messageOrKey}");
             return;
         }
 
@@ -597,6 +601,7 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
         if (exception is AggregateException agg && agg.InnerExceptions.Count > 0)
             return UnwrapException(agg.InnerExceptions[0]);
 
+        AudioSourceException? fallbackAudioSource = null;
         var inner = exception.InnerException;
         while (inner != null)
         {
@@ -611,10 +616,14 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
             {
                 return inner;
             }
+
+            if (inner is AudioSourceException srcEx)
+                fallbackAudioSource ??= srcEx;
+
             inner = inner.InnerException;
         }
 
-        return exception;
+        return fallbackAudioSource ?? exception;
     }
 
     private static string GetErrorDeduplicationKey(Exception exception)
@@ -634,6 +643,16 @@ public sealed class PlaybackErrorOrchestrator : IDisposable
             _ => $"generic_{exception.GetType().Name}_{exception.Message.GetHashCode()}"
         };
     }
+
+    internal (bool IsDuplicateNotification, bool SkipRecovery) ClassifyErrorDuplicates(string trackId, string errorKey)
+    {
+        bool isDuplicate = !TryRegisterError(errorKey);
+        bool skipRecovery = !TryRegisterError(BuildRecoveryDeduplicationKey(trackId, errorKey));
+        return (isDuplicate, skipRecovery);
+    }
+
+    private static string BuildRecoveryDeduplicationKey(string trackId, string errorKey) =>
+        $"recovery_{trackId}_{errorKey}";
 
     private bool TryRegisterError(string errorKey)
     {

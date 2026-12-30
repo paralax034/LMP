@@ -233,9 +233,6 @@ public sealed class AppEntry
                 ProcessFlightRecorder.SetEnabled(true, G.Folder.Logs);
             }
 
-            BootstrapSettings.Initialize();
-
-            var services = new ServiceCollection();
 #if DEBUG
             if (!IsTestUiMode && Tests.ManualTests.HasTestCliArguments(args))
             {
@@ -243,6 +240,10 @@ public sealed class AppEntry
                 Log.Info($"[Tests] Isolated test database: {testDbFolder}");
             }
 #endif
+
+            BootstrapSettings.Initialize();
+
+            var services = new ServiceCollection();
             ServiceRegistration.ConfigureServices(services);
             Services = services.BuildServiceProvider();
 

@@ -16,6 +16,9 @@ public sealed partial class PlaybackEngine
 
     private void HandleNetworkManagerRebuilt()
     {
+        if (Volatile.Read(ref _disposeState) != 0)
+            return;
+
         Log.Info("[PlaybackEngine] Received NetworkRebuilt from NetworkManager. Pre-warming connections...");
         AudioSourceFactory.PreWarmCdnConnections(
             _networkManager.AudioClient, _lifetimeCts.Token);
@@ -37,6 +40,9 @@ public sealed partial class PlaybackEngine
 
     private void HandleSourceNetworkStalled(string trackId)
     {
+        if (Volatile.Read(ref _disposeState) != 0)
+            return;
+
         if (!string.Equals(CurrentTrack?.Id, trackId, StringComparison.Ordinal))
             return;
 
@@ -48,6 +54,9 @@ public sealed partial class PlaybackEngine
 
     private void HandleSourceNetworkRecovered(string trackId)
     {
+        if (Volatile.Read(ref _disposeState) != 0)
+            return;
+
         if (!string.Equals(CurrentTrack?.Id, trackId, StringComparison.Ordinal))
             return;
 
@@ -63,6 +72,9 @@ public sealed partial class PlaybackEngine
 
     private void HandleCdnTunnelDead()
     {
+        if (Volatile.Read(ref _disposeState) != 0)
+            return;
+
         Log.Warn("[PlaybackEngine] CdnPreWarmer: tunnel dead detected — triggering proactive rebuild");
         NotifyNetworkStarvation();
     }

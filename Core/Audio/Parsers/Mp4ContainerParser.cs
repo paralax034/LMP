@@ -137,6 +137,12 @@ internal sealed partial class Mp4ContainerParser : IContainerParser
         {
             throw;
         }
+        catch (Exception ex) when (ex is ChunkDownloadFatalException
+                                   or Youtube.Exceptions.VideoUnplayableException
+                                   or Youtube.Exceptions.StreamUnavailableException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             Log.Error($"[Mp4Parser] Parse failed: {ex.Message}", ex);
@@ -215,7 +221,11 @@ internal sealed partial class Mp4ContainerParser : IContainerParser
             if (ct.IsCancellationRequested)
                 return new ValueTask<AudioFrame?>((AudioFrame?)null);
 
-            if (ex is ObjectDisposedException || Helpers.CancellationHelper.IsCancellationLike(ex))
+            if (ex is ObjectDisposedException
+                || Helpers.CancellationHelper.IsCancellationLike(ex)
+                || ex is ChunkDownloadFatalException
+                or Youtube.Exceptions.VideoUnplayableException
+                or Youtube.Exceptions.StreamUnavailableException)
                 throw;
 
             throw new ParserCorruptionException(sample.Offset, $"Failed to read MP4 sample at offset {sample.Offset}", ex);
@@ -245,8 +255,12 @@ internal sealed partial class Mp4ContainerParser : IContainerParser
             if (ct.IsCancellationRequested)
                 return null;
 
-            // Reading epoch cancellation and disposal are neither container corruption nor EOF: rethrow to the caller
-            if (ex is ObjectDisposedException || Helpers.CancellationHelper.IsCancellationLike(ex))
+            // Reading epoch cancellation, disposal, and fatal source failures are neither container corruption nor EOF: rethrow to the caller
+            if (ex is ObjectDisposedException
+                || Helpers.CancellationHelper.IsCancellationLike(ex)
+                || ex is ChunkDownloadFatalException
+                or Youtube.Exceptions.VideoUnplayableException
+                or Youtube.Exceptions.StreamUnavailableException)
                 throw;
 
             throw new ParserCorruptionException(sample.Offset, $"Failed to read MP4 sample at offset {sample.Offset}", ex);

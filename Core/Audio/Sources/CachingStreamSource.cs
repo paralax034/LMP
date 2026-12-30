@@ -324,6 +324,7 @@ internal sealed partial class CachingStreamSource : IAudioSource
     private readonly Lock _circuitBreakerLock = new();
     private int _consecutiveSourceNetworkFailures;
     private bool _circuitBreakerIsOpen;
+    private bool _circuitBreakerHalfOpenProbeInFlight;
     private long _circuitBreakerOpenedAtTick;
     private int _circuitBreakerBackoffMs;
 

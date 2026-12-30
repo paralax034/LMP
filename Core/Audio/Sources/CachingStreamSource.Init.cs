@@ -125,6 +125,18 @@ internal sealed partial class CachingStreamSource
         {
             throw;
         }
+        catch (Exceptions.ChunkDownloadFatalException)
+        {
+            throw;
+        }
+        catch (Youtube.Exceptions.VideoUnplayableException)
+        {
+            throw;
+        }
+        catch (Youtube.Exceptions.StreamUnavailableException)
+        {
+            throw;
+        }
         catch (OperationCanceledException)
         {
             throw;

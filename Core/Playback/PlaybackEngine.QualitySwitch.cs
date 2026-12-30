@@ -108,7 +108,7 @@ public sealed partial class PlaybackEngine
                         }
 
                         if (!_session.IsStale(cmd.Session))
-                            RaiseError(new InvalidOperationException("No stream available"));
+                            RaiseError(new InvalidOperationException("No stream available"), cmd.Session, cmd.Track.Id);
                         return;
                     }
 
@@ -174,7 +174,22 @@ public sealed partial class PlaybackEngine
                             _player.Pause();
                     }
 
-                    await switchPlayTask.ConfigureAwait(false);
+                    try
+                    {
+                        await switchPlayTask.ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                        when (ex is not OperationCanceledException
+                              && ex is not Exceptions.CacheInvalidatedException
+                              && ex is not InvalidDataException
+                              && TryExtractCdnException(ex) is null
+                              && !_session.IsStaleOrCancelled(cmd.Session, ct))
+                    {
+                        // AudioPlayer.HandlePlayAsync already published this failure via Events.ErrorOccurred.
+                        if (ex is not Exceptions.AudioDeviceException)
+                            AbortCurrentTrackPlaybackAfterFatalError(cmd.Track.Id);
+                        return;
+                    }
                     lock (_playerDispatchLock)
                     {
                         if (_session.IsStaleOrCancelled(cmd.Session, ct)) return;
@@ -226,7 +241,7 @@ public sealed partial class PlaybackEngine
             {
                 Log.Warn($"[PlaybackEngine] SwitchQuality aborted: {ex.Message}");
                 AbortCurrentTrackPlaybackAfterFatalError(cmd.Track.Id);
-                RaiseError(ex);
+                RaiseError(ex, cmd.Session, cmd.Track.Id);
             }
         }
         finally

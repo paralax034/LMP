@@ -192,7 +192,7 @@ public sealed partial class PlaybackEngine
             return;
 
         AbortCurrentTrackPlaybackAfterFatalError(trackId);
-        RaiseError(new CacheInvalidatedException(cacheEx.Message, cacheEx.InnerException));
+        RaiseError(new CacheInvalidatedException(cacheEx.Message, cacheEx.InnerException), _session.Current, trackId);
     }
 
     /// <summary>
@@ -275,9 +275,40 @@ public sealed partial class PlaybackEngine
         _ = _library.AddOrUpdateTrackAsync(registryTrack ?? track);
     }
 
-    private void RaiseError(Exception exception)
+    private void RaiseError(Exception exception) =>
+        RaiseError(exception, _session.Current, CurrentTrack?.Id);
+
+    private void RaiseError(Exception exception, int session, string? trackId)
     {
-        RaiseOnUI(() => OnErrorOccurred?.Invoke(exception));
+        if (!ShouldDispatchError(_session.Current, session, CurrentTrack?.Id, trackId))
+            return;
+
+        RaiseOnUI(() =>
+        {
+            if (Volatile.Read(ref _disposeState) != 0)
+                return;
+
+            if (!ShouldDispatchError(_session.Current, session, CurrentTrack?.Id, trackId))
+                return;
+
+            OnErrorOccurred?.Invoke(exception);
+        });
+    }
+
+    internal static bool ShouldDispatchError(
+        int currentSession,
+        int errorSession,
+        string? currentTrackId,
+        string? errorTrackId)
+    {
+        if (currentSession != errorSession)
+            return false;
+
+        if (!string.IsNullOrEmpty(errorTrackId)
+            && !string.Equals(currentTrackId, errorTrackId, StringComparison.Ordinal))
+            return false;
+
+        return true;
     }
 
     #endregion

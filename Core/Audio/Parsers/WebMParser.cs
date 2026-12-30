@@ -436,8 +436,15 @@ internal sealed class WebMParser : IDisposable
         {
             throw;
         }
-        catch
+        catch (Exception ex) when (ex is Exceptions.ChunkDownloadFatalException
+                                   or Youtube.Exceptions.VideoUnplayableException
+                                   or Youtube.Exceptions.StreamUnavailableException)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"[WebMParser] Parse failed: {ex.Message}", ex);
             return false;
         }
     }
