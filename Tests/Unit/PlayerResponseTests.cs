@@ -169,7 +169,9 @@ public static class PlayerResponseTests
 
     // Pre-populated VisitorData avoids an actual request to sw.js_data: Unit test must not depend on network.
     var previousVisitorData = Core.Youtube.Utils.YoutubeClientUtils.VisitorData;
+    var previousGuestVisitorData = Core.Youtube.Utils.YoutubeClientUtils.GuestVisitorData;
     Core.Youtube.Utils.YoutubeClientUtils.VisitorData = "CgtVbml0VGVzdFZpc2l0b3I%3D";
+    Core.Youtube.Utils.YoutubeClientUtils.GuestVisitorData = "CgtVbml0VGVzdEd1ZXN0";
     try
     {
       var calledClients = new List<string>();
@@ -352,6 +354,7 @@ public static class PlayerResponseTests
     finally
     {
       Core.Youtube.Utils.YoutubeClientUtils.VisitorData = previousVisitorData;
+      Core.Youtube.Utils.YoutubeClientUtils.GuestVisitorData = previousGuestVisitorData;
       Core.Youtube.Videos.VideoController.ResetBotDetectionState();
     }
   }

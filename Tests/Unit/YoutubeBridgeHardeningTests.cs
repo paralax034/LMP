@@ -5,6 +5,7 @@ using LMP.Core.Youtube.Bridge.SigCipher;
 using LMP.Core.Youtube.Utils;
 using LMP.Core.Youtube.Videos.Streams;
 using LMP.Tests.Framework;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace LMP.Tests.Unit;
 
@@ -235,7 +236,9 @@ public static class YoutubeBridgeHardeningTests
         string nCachePath = Path.Combine(Path.GetTempPath(), $"lmp_test_sc_n_{Guid.NewGuid():N}.json");
         string sCachePath = Path.Combine(Path.GetTempPath(), $"lmp_test_sc_s_{Guid.NewGuid():N}.json");
         var prevVisitor = YoutubeClientUtils.VisitorData;
+        var prevGuestVisitor = YoutubeClientUtils.GuestVisitorData;
         YoutubeClientUtils.VisitorData = "CgtVbml0VGVzdFZpc2l0b3I%3D";
+        YoutubeClientUtils.GuestVisitorData = "CgtVbml0VGVzdEd1ZXN0";
         Core.Youtube.Videos.VideoController.ResetBotDetectionState();
 
         try
@@ -275,6 +278,7 @@ public static class YoutubeBridgeHardeningTests
         finally
         {
             YoutubeClientUtils.VisitorData = prevVisitor;
+            YoutubeClientUtils.GuestVisitorData = prevGuestVisitor;
             Core.Youtube.Videos.VideoController.ResetBotDetectionState();
             DeleteFiles([prepPath, stsPath, bcPath, nCachePath, sCachePath]);
         }
@@ -441,7 +445,9 @@ public static class YoutubeBridgeHardeningTests
         // 1. TVHTML5 and VISIONOS enter per-client BotDetection cooldown without inflating global throttle
         Core.Youtube.Videos.VideoController.ResetBotDetectionState();
         var prevVisitor = YoutubeClientUtils.VisitorData;
+        var prevGuestVisitor = YoutubeClientUtils.GuestVisitorData;
         YoutubeClientUtils.VisitorData = "CgtVbml0VGVzdFZpc2l0b3I%3D";
+        YoutubeClientUtils.GuestVisitorData = "CgtVbml0VGVzdEd1ZXN0";
         try
         {
             var calls = new List<string>();
@@ -466,6 +472,7 @@ public static class YoutubeBridgeHardeningTests
         finally
         {
             YoutubeClientUtils.VisitorData = prevVisitor;
+            YoutubeClientUtils.GuestVisitorData = prevGuestVisitor;
             Core.Youtube.Videos.VideoController.ResetBotDetectionState();
         }
 
@@ -578,6 +585,548 @@ public static class YoutubeBridgeHardeningTests
         TestAssert.Equal(expectedClientId, req.Headers.GetValues("X-YouTube-Client-Name").Single());
         TestAssert.Equal(expectedVersion, req.Headers.GetValues("X-YouTube-Client-Version").Single());
         TestAssert.Equal(visitorData, req.Headers.GetValues("X-Goog-Visitor-Id").Single());
+    }
+
+    [TestMethod(TestCategory.Unit, "GuestVisitorData isolation, TVHTML5 reload cooldown, range URL fast-path & WEB_REMIX demotion", Group = TestGroups.Network)]
+    public static async Task TestGuestVisitorIsolationReloadCooldownAndRangeUrlAsync(IServiceProvider services)
+    {
+        var prevVisitor = YoutubeClientUtils.VisitorData;
+        var prevGuestVisitor = YoutubeClientUtils.GuestVisitorData;
+        Core.Youtube.Videos.VideoController.ResetBotDetectionState();
+        try
+        {
+            // 1. VisitorData and GuestVisitorData are completely isolated
+            YoutubeClientUtils.GuestVisitorData = "CgtHdWVzdFZpc2l0b3Ix";
+            YoutubeClientUtils.VisitorData = "CgtBdXRoVmlzaXRvcjE";
+            TestAssert.Equal("CgtBdXRoVmlzaXRvcjE", YoutubeClientUtils.VisitorData);
+            TestAssert.Equal("CgtHdWVzdFZpc2l0b3Ix", YoutubeClientUtils.GuestVisitorData);
+
+            // 2. VideoController sends GuestVisitorData to guest clients and VisitorData to WEB_REMIX/WEB
+            var observed = new Dictionary<string, string>(StringComparer.Ordinal);
+            using var visitorHandler = new VisitorCaptureHandler(observed);
+            using var http = new HttpClient(visitorHandler);
+            var pm = new PlayerContextManager(() => http);
+            pm.SetCachedSignatureTimestamp("20810");
+            var controller = new Core.Youtube.Videos.VideoController(http, pm);
+            var videoId = Core.Youtube.Videos.VideoId.Parse("dQw4w9WgXcQ");
+
+            foreach (var client in new[]
+            {
+                YoutubeClientNames.WebRemix,
+                YoutubeClientNames.Web,
+                YoutubeClientNames.VisionOs,
+                YoutubeClientNames.TvSamsung,
+                YoutubeClientNames.AndroidVr
+            })
+            {
+                _ = await controller.GetPlayerResponseWithClientAsync(videoId, client, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            TestAssert.Equal("CgtBdXRoVmlzaXRvcjE", observed[YoutubeClientNames.WebRemix]);
+            TestAssert.Equal("CgtBdXRoVmlzaXRvcjE", observed[YoutubeClientNames.Web]);
+            TestAssert.Equal("CgtHdWVzdFZpc2l0b3Ix", observed[YoutubeClientNames.VisionOs]);
+            TestAssert.Equal("CgtHdWVzdFZpc2l0b3Ix", observed[YoutubeClientNames.TvSamsung]);
+            TestAssert.Equal("CgtHdWVzdFZpc2l0b3Ix", observed[YoutubeClientNames.AndroidVr]);
+
+            // 3. InvalidateVisitorData resets both to the default fallback
+            YoutubeClientUtils.InvalidateVisitorData();
+            TestAssert.True(YoutubeClientUtils.VisitorData != "CgtBdXRoVmlzaXRvcjE", "InvalidateVisitorData must reset VisitorData");
+            TestAssert.True(YoutubeClientUtils.GuestVisitorData != "CgtHdWVzdFZpc2l0b3Ix", "InvalidateVisitorData must reset GuestVisitorData");
+
+            // 4. TVHTML5 "The page needs to be reloaded." enters per-client cooldown without global BotDetectionException
+            YoutubeClientUtils.VisitorData = "CgtBdXRoVmlzaXRvcjI";
+            YoutubeClientUtils.GuestVisitorData = "CgtHdWVzdFZpc2l0b3Iy";
+            var calls = new List<string>();
+            using var reloadHandler = new TvReloadRejectionHandler(calls);
+            using var reloadHttp = new HttpClient(reloadHandler);
+            var reloadPm = new PlayerContextManager(() => reloadHttp);
+            reloadPm.SetCachedSignatureTimestamp("20810");
+            var reloadController = new Core.Youtube.Videos.VideoController(reloadHttp, reloadPm);
+
+            var (_, firstClient) = await reloadController.GetPlayerResponseWithFallbackAsync(videoId, CancellationToken.None).ConfigureAwait(false);
+            TestAssert.Equal(YoutubeClientNames.VisionOs, firstClient);
+            TestAssert.Equal(2, calls.Count);
+            TestAssert.Equal(YoutubeClientNames.TvSamsung, calls[0]);
+            TestAssert.Equal(YoutubeClientNames.VisionOs, calls[1]);
+            TestAssert.False(Core.Youtube.Videos.VideoController.IsInCooldown, "TVHTML5 reload error must not trigger global cooldown");
+
+            calls.Clear();
+            var (_, secondClient) = await reloadController.GetPlayerResponseWithFallbackAsync(videoId, CancellationToken.None).ConfigureAwait(false);
+            TestAssert.Equal(YoutubeClientNames.VisionOs, secondClient);
+            TestAssert.Equal(1, calls.Count, "TVHTML5 must be skipped while in reload cooldown");
+            TestAssert.Equal(YoutubeClientNames.VisionOs, calls[0]);
+
+            // ResetBotDetectionState clears reload cooldown too
+            Core.Youtube.Videos.VideoController.ResetBotDetectionState();
+            calls.Clear();
+            _ = await reloadController.GetPlayerResponseWithFallbackAsync(videoId, CancellationToken.None).ConfigureAwait(false);
+            TestAssert.Equal(2, calls.Count, "ResetBotDetectionState must clear TVHTML5 reload cooldown");
+
+            // 5. BuildYouTubeRangeUrl fast-path (clean URL) and fallback (existing rn/rbuf)
+            const string cleanUrl = "https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS";
+            TestAssert.Equal(
+                "https://rr1.googlevideo.com/videoplayback?itag=251&c=VISIONOS&rn=7&rbuf=0",
+                Core.Audio.Sources.CachingStreamSource.BuildYouTubeRangeUrl(cleanUrl, 7));
+
+            const string existingUrl = "https://rr1.googlevideo.com/videoplayback?itag=251&rn=1&rbuf=512";
+            TestAssert.Equal(
+                "https://rr1.googlevideo.com/videoplayback?itag=251&rn=9&rbuf=0",
+                Core.Audio.Sources.CachingStreamSource.BuildYouTubeRangeUrl(existingUrl, 9));
+
+            // 6. WEB_REMIX CDN-403 soft-demotion triggers on 2 distinct tracks and resets cleanly
+            var provider = services.GetRequiredService<YoutubeProvider>();
+            try
+            {
+                provider.ResetWebRemixCdnDemotion();
+                TestAssert.False(provider.IsWebRemixDemoted);
+
+                provider.ReportWebRemixCdnForbidden("yt_track_1");
+                TestAssert.False(provider.IsWebRemixDemoted, "Single track 403 must not demote WEB_REMIX");
+
+                provider.ReportWebRemixCdnForbidden("yt_track_1");
+                TestAssert.False(provider.IsWebRemixDemoted, "Repeated 403 on same track must not demote WEB_REMIX");
+
+                provider.ReportWebRemixCdnForbidden("yt_track_2");
+                TestAssert.True(provider.IsWebRemixDemoted, "Two distinct tracks hitting CDN 403 must soft-demote WEB_REMIX");
+
+                provider.ResetWebRemixCdnDemotion();
+                TestAssert.False(provider.IsWebRemixDemoted, "ResetWebRemixCdnDemotion must clear demotion");
+            }
+            finally
+            {
+                provider.ResetWebRemixCdnDemotion();
+            }
+
+            // 7. ClientCapabilities invariants & zero-alloc case-insensitive GetUserAgentForClient
+            var webRemixCaps = YoutubeClientUtils.GetClientCapabilities(YoutubeClientNames.WebRemix);
+            TestAssert.False(webRemixCaps.IsGuest);
+            TestAssert.False(webRemixCaps.UsesPerClientCooldown);
+            TestAssert.False(webRemixCaps.SkipPoToken);
+            TestAssert.True(webRemixCaps.RequiresNTokenDecryption);
+            TestAssert.True(webRemixCaps.RequiresSts);
+            TestAssert.True(webRemixCaps.SetsVisitorDataOption);
+
+            var webCaps = YoutubeClientUtils.GetClientCapabilities(YoutubeClientNames.Web);
+            TestAssert.False(webCaps.IsGuest);
+            TestAssert.True(webCaps.RequiresNTokenDecryption && webCaps.RequiresSts && webCaps.SetsVisitorDataOption);
+
+            var visCaps = YoutubeClientUtils.GetClientCapabilities(YoutubeClientNames.VisionOs);
+            TestAssert.True(visCaps.IsGuest && visCaps.UsesPerClientCooldown && visCaps.SkipPoToken);
+            TestAssert.False(visCaps.RequiresNTokenDecryption || visCaps.RequiresSts || visCaps.SetsVisitorDataOption);
+
+            var tvCaps = YoutubeClientUtils.GetClientCapabilities(YoutubeClientNames.TvSamsung);
+            TestAssert.True(tvCaps.IsGuest && tvCaps.UsesPerClientCooldown && tvCaps.SkipPoToken && tvCaps.RequiresNTokenDecryption && tvCaps.RequiresSts && tvCaps.SetsVisitorDataOption);
+
+            var vrCaps = YoutubeClientUtils.GetClientCapabilities(YoutubeClientNames.AndroidVr);
+            TestAssert.True(vrCaps.IsGuest && vrCaps.UsesPerClientCooldown && vrCaps.SkipPoToken);
+            TestAssert.False(vrCaps.RequiresNTokenDecryption || vrCaps.RequiresSts || vrCaps.SetsVisitorDataOption);
+
+            var tvEmbedCaps = YoutubeClientUtils.GetClientCapabilities(YoutubeClientNames.Tv);
+            TestAssert.True(tvEmbedCaps.IsGuest && tvEmbedCaps.RequiresNTokenDecryption && tvEmbedCaps.RequiresSts);
+            TestAssert.False(tvEmbedCaps.UsesPerClientCooldown || tvEmbedCaps.SkipPoToken);
+
+            var iosCaps = YoutubeClientUtils.GetClientCapabilities(YoutubeClientNames.Ios);
+            TestAssert.True(iosCaps.IsGuest);
+            TestAssert.False(iosCaps.UsesPerClientCooldown || iosCaps.SkipPoToken || iosCaps.RequiresNTokenDecryption);
+
+            TestAssert.Equal(YoutubeClientUtils.UaVisionOs, YoutubeClientUtils.GetUserAgentForClient("visionos"));
+            TestAssert.Equal(YoutubeClientUtils.UaWebRemix, YoutubeClientUtils.GetUserAgentForClient("WEB_REMIX"));
+            TestAssert.Equal(YoutubeClientUtils.UaTvSamsung, YoutubeClientUtils.GetUserAgentForClient("tvhtml5"));
+
+            // 8. ReadStreamFullyAsync: multi-chunk completion and short idle-timeout enforcement
+            var multiBuf = new byte[100];
+            using (var chunkStream = new SlowChunkStream(chunkSize: 10, totalBytes: 100, delayPerChunkMs: 5, stallAfterBytes: -1))
+            using (var idleCts = new CancellationTokenSource())
+            {
+                int read = await Core.Audio.Sources.CachingStreamSource
+                    .ReadStreamFullyAsync(chunkStream, multiBuf, idleCts, idleTimeoutMs: 500)
+                    .ConfigureAwait(false);
+                TestAssert.Equal(100, read);
+                TestAssert.False(idleCts.IsCancellationRequested, "Healthy multi-chunk read must not trigger idle timeout");
+            }
+
+            var stallBuf = new byte[100];
+            using (var stalledStream = new SlowChunkStream(chunkSize: 20, totalBytes: 100, delayPerChunkMs: 5, stallAfterBytes: 20))
+            using (var idleCts = new CancellationTokenSource())
+            {
+                int read = await Core.Audio.Sources.CachingStreamSource
+                    .ReadStreamFullyAsync(stalledStream, stallBuf, idleCts, idleTimeoutMs: 120)
+                    .ConfigureAwait(false);
+                TestAssert.Equal(20, read);
+                TestAssert.True(idleCts.IsCancellationRequested, "Stalled stream must trigger idle timeout");
+            }
+        }
+        finally
+        {
+            YoutubeClientUtils.VisitorData = prevVisitor;
+            YoutubeClientUtils.GuestVisitorData = prevGuestVisitor;
+            Core.Youtube.Videos.VideoController.ResetBotDetectionState();
+        }
+    }
+
+    private sealed class SlowChunkStream(int chunkSize, int totalBytes, int delayPerChunkMs, int stallAfterBytes) : Stream
+    {
+        private int _sent;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => totalBytes;
+        public override long Position { get => _sent; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (stallAfterBytes >= 0 && _sent >= stallAfterBytes)
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken).ConfigureAwait(false);
+                return 0;
+            }
+
+            if (_sent >= totalBytes) return 0;
+            await Task.Delay(delayPerChunkMs, cancellationToken).ConfigureAwait(false);
+            int toCopy = Math.Min(chunkSize, Math.Min(buffer.Length, totalBytes - _sent));
+            buffer.Span[..toCopy].Fill(0x42);
+            _sent += toCopy;
+            return toCopy;
+        }
+    }
+
+    private sealed class VisitorCaptureHandler(Dictionary<string, string> observed) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string body = request.Content != null ? await request.Content.ReadAsStringAsync(ct).ConfigureAwait(false) : "";
+            using var doc = System.Text.Json.JsonDocument.Parse(body);
+            var clientEl = doc.RootElement.GetProperty("context").GetProperty("client");
+            string clientName = clientEl.GetProperty("clientName").GetString() ?? "";
+            string vd = clientEl.GetProperty("visitorData").GetString() ?? "";
+            observed[clientName] = vd;
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    """{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"itag":251,"url":"https://rr1.test/videoplayback?itag=251","mimeType":"audio/webm; codecs=\"opus\"","bitrate":128000}]}}""",
+                    System.Text.Encoding.UTF8,
+                    "application/json")
+            };
+        }
+    }
+
+    private sealed class TvReloadRejectionHandler(List<string> calls) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string body = request.Content != null ? await request.Content.ReadAsStringAsync(ct).ConfigureAwait(false) : "";
+            string client = body.Contains("\"TVHTML5\"", StringComparison.Ordinal) ? YoutubeClientNames.TvSamsung
+                : body.Contains("\"VISIONOS\"", StringComparison.Ordinal) ? YoutubeClientNames.VisionOs
+                : YoutubeClientNames.WebRemix;
+            calls.Add(client);
+
+            string json = client == YoutubeClientNames.TvSamsung
+                ? """{"playabilityStatus":{"status":"UNPLAYABLE","reason":"The page needs to be reloaded."}}"""
+                : """{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"itag":251,"url":"https://rr1.test/videoplayback?itag=251","mimeType":"audio/webm; codecs=\"opus\"","bitrate":128000}]}}""";
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+            };
+        }
+    }
+
+    [TestMethod(TestCategory.Unit, "AgeRestricted no-bot-throttle, guest sw.js_data cookie isolation, WEB_REMIX demotion wiring & RecordManifest egress flag", Group = TestGroups.Network)]
+    public static async Task TestAgeRestrictedGuestIsolationDemotionAndRecordManifestAsync()
+    {
+        var prevProviders = YoutubeClientUtils.CaptureProvidersForTest();
+        var prevVisitor = YoutubeClientUtils.VisitorData;
+        var prevGuestVisitor = YoutubeClientUtils.GuestVisitorData;
+        var prevObservedIp = StreamUrlEgressGuard.Shared.ObservedIp;
+        Core.Youtube.Videos.VideoController.ResetBotDetectionState();
+        const string testTrackId = "yt_egress_flag_test";
+        string tempDir = Path.Combine(Path.GetTempPath(), $"lmp_guest_vd_test_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+
+        try
+        {
+            YoutubeClientUtils.VisitorData = "CgtBdXRoVmlzaXRvcktlZXA";
+            YoutubeClientUtils.GuestVisitorData = "CgtHdWVzdFZpc2l0b3JJbml0";
+            var videoId = Core.Youtube.Videos.VideoId.Parse("dQw4w9WgXcQ");
+
+            // 1. AgeRestricted LOGIN_REQUIRED on WEB_REMIX/WEB must NOT trigger global bot-detection cooldown;
+            //    genuine BotDetection still MUST trigger cooldown after 3 failures.
+            using (var ageHandler = new LoginReasonHandler("Sign in to confirm your age", desktopAgeGate: true))
+            using (var ageHttp = new HttpClient(ageHandler))
+            {
+                var pm = new PlayerContextManager(() => ageHttp);
+                pm.SetCachedSignatureTimestamp("20810");
+                var controller = new Core.Youtube.Videos.VideoController(ageHttp, pm);
+
+                for (int i = 0; i < 4; i++)
+                {
+                    var client = (i % 2 == 0) ? YoutubeClientNames.WebRemix : YoutubeClientNames.Web;
+                    bool threwAge = false;
+                    try
+                    {
+                        _ = await controller.GetPlayerResponseWithClientAsync(videoId, client, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Core.Youtube.Exceptions.LoginRequiredException ex)
+                    {
+                        threwAge = ex.Reason == Core.Youtube.Exceptions.LoginRequiredReason.AgeRestricted;
+                    }
+                    TestAssert.True(threwAge, $"Expected AgeRestricted LoginRequiredException on {client}");
+                }
+
+                TestAssert.False(Core.Youtube.Videos.VideoController.IsInCooldown,
+                    "AgeRestricted LOGIN_REQUIRED responses must not trigger global bot-detection cooldown");
+            }
+
+            using (var botHandler = new LoginReasonHandler("Sign in to confirm you\u2019re not a bot", desktopAgeGate: false))
+            using (var botHttp = new HttpClient(botHandler))
+            {
+                var pm = new PlayerContextManager(() => botHttp);
+                pm.SetCachedSignatureTimestamp("20810");
+                var controller = new Core.Youtube.Videos.VideoController(botHttp, pm);
+
+                for (int i = 0; i < 3; i++)
+                {
+                    bool threwBot = false;
+                    try
+                    {
+                        _ = await controller.GetPlayerResponseWithClientAsync(videoId, YoutubeClientNames.WebRemix, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Core.Youtube.Exceptions.LoginRequiredException ex)
+                    {
+                        threwBot = ex.Reason == Core.Youtube.Exceptions.LoginRequiredReason.BotDetection;
+                    }
+                    TestAssert.True(threwBot, "Expected BotDetection LoginRequiredException on WEB_REMIX");
+                }
+
+                TestAssert.True(Core.Youtube.Videos.VideoController.IsInCooldown,
+                    "Three genuine BotDetection responses on WEB_REMIX must activate global cooldown");
+            }
+
+            Core.Youtube.Videos.VideoController.ResetBotDetectionState();
+
+            // 2. EnsureGuestVisitorDataAsync must send NO Cookie header and ignore Set-Cookie headers.
+            string cookiePath = Path.Combine(tempDir, "cookies.txt");
+            string authDataPath = Path.Combine(tempDir, "auth.json");
+            await File.WriteAllTextAsync(cookiePath, "SAPISID=test_sapi; SID=test_sid").ConfigureAwait(false);
+            var tempAuth = new Core.Youtube.Account.CookieAuthService(cookiePath, authDataPath);
+            await tempAuth.InitializeAsync().ConfigureAwait(false);
+            long genBefore = tempAuth.SessionGeneration;
+            string? cookiesBefore = tempAuth.GetCookieHeader();
+            TestAssert.True(!string.IsNullOrEmpty(cookiesBefore), "Temp CookieAuthService must load cookies for isolation check");
+
+            bool? sawCookieHeader = null;
+            using (var swHandler = new SwDataCaptureHandler("CgtGcmVzaEd1ZXN0VGFn", val => sawCookieHeader = val))
+            using (var swHttp = new HttpClient(swHandler))
+            {
+                YoutubeClientUtils.Initialize(tempAuth, httpClientProvider: () => swHttp);
+                string guestVd = await YoutubeClientUtils
+                    .EnsureGuestVisitorDataAsync(forceRefresh: true, ct: CancellationToken.None)
+                    .ConfigureAwait(false);
+
+                TestAssert.Equal("CgtGcmVzaEd1ZXN0VGFn", guestVd);
+                TestAssert.Equal("CgtGcmVzaEd1ZXN0VGFn", YoutubeClientUtils.GuestVisitorData);
+                TestAssert.Equal("CgtBdXRoVmlzaXRvcktlZXA", YoutubeClientUtils.VisitorData,
+                    "Guest sw.js_data refresh must not overwrite authenticated VisitorData");
+                TestAssert.Equal(false, sawCookieHeader ?? true,
+                    "EnsureGuestVisitorDataAsync must never send Cookie header");
+                TestAssert.Equal(genBefore, tempAuth.SessionGeneration,
+                    "EnsureGuestVisitorDataAsync must never call UpdateCookies");
+                TestAssert.Equal(cookiesBefore, tempAuth.GetCookieHeader(),
+                    "Set-Cookie from anonymous sw.js_data must not mutate auth cookies");
+            }
+
+            // 2b. In-flight sw.js_data completing after InvalidateVisitorData must not overwrite GuestVisitorData
+            //     or leave a 60s failure cooldown blocking a fresh request.
+            var staleEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseStale = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (var staleHandler = new GatedSwDataHandler(staleEntered, releaseStale.Task, "CgtTdGFsZVRva2Vu", fail: false))
+            using (var staleHttp = new HttpClient(staleHandler))
+            {
+                YoutubeClientUtils.Initialize(tempAuth, httpClientProvider: () => staleHttp);
+                var staleTask = YoutubeClientUtils.EnsureGuestVisitorDataAsync(forceRefresh: true, ct: CancellationToken.None);
+                await staleEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                YoutubeClientUtils.InvalidateVisitorData();
+                string afterInvalidate = YoutubeClientUtils.GuestVisitorData;
+                releaseStale.TrySetResult();
+                _ = await staleTask.ConfigureAwait(false);
+                TestAssert.Equal(afterInvalidate, YoutubeClientUtils.GuestVisitorData,
+                    "Stale sw.js_data response after InvalidateVisitorData must not overwrite GuestVisitorData");
+            }
+
+            var failEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseFail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (var failHandler = new GatedSwDataHandler(failEntered, releaseFail.Task, "", fail: true))
+            using (var failHttp = new HttpClient(failHandler))
+            {
+                YoutubeClientUtils.Initialize(tempAuth, httpClientProvider: () => failHttp);
+                var failTask = YoutubeClientUtils.EnsureGuestVisitorDataAsync(forceRefresh: true, ct: CancellationToken.None);
+                await failEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                YoutubeClientUtils.InvalidateVisitorData();
+                releaseFail.TrySetResult();
+                _ = await failTask.ConfigureAwait(false);
+            }
+
+            using (var recoverHandler = new SwDataCaptureHandler("CgtSZWNvdmVyZWRHdWVzdA", _ => { }))
+            using (var recoverHttp = new HttpClient(recoverHandler))
+            {
+                YoutubeClientUtils.Initialize(tempAuth, httpClientProvider: () => recoverHttp);
+                string recovered = await YoutubeClientUtils
+                    .EnsureGuestVisitorDataAsync(forceRefresh: false, ct: CancellationToken.None)
+                    .ConfigureAwait(false);
+                TestAssert.Equal("CgtSZWNvdmVyZWRHdWVzdA", recovered,
+                    "Stale sw.js_data failure after InvalidateVisitorData must not apply failure cooldown");
+            }
+
+            // 3. StreamClient.GetManifestAsync honors isWebRemixDemotedCheck (WEB_REMIX -> TVHTML5).
+            var firstClients = new List<string>();
+            bool isDemoted = false;
+            using (var manifestHandler = new FirstClientCaptureHandler(firstClients))
+            using (var manifestHttp = new HttpClient(manifestHandler))
+            {
+                var fixedCtx = new PlayerContext("dead0010", string.Empty, preprocessedJs: null, sts: "20810");
+                var fixedPm = new FixedManager(fixedCtx);
+                using var jsService = new JsDecryptionService(fixedPm);
+                using var nDecryptor = new NTokenDecryptor(jsService, Path.Combine(tempDir, "n.cache"));
+                using var sigDecryptor = new SigCipherDecryptor(jsService, Path.Combine(tempDir, "s.cache"));
+                var streamClient = new StreamClient(
+                    manifestHttp,
+                    nDecryptor,
+                    sigDecryptor,
+                    isAuthenticatedCheck: () => true,
+                    poTokenProvider: null,
+                    isWebRemixDemotedCheck: () => isDemoted);
+
+                _ = await streamClient.GetManifestAsync(videoId, CancellationToken.None).ConfigureAwait(false);
+                isDemoted = true;
+                _ = await streamClient.GetManifestAsync(videoId, CancellationToken.None).ConfigureAwait(false);
+            }
+
+            TestAssert.Equal(2, firstClients.Count);
+            TestAssert.Equal(YoutubeClientNames.WebRemix, firstClients[0],
+                "Authenticated non-demoted GetManifestAsync must prefer WEB_REMIX first");
+            TestAssert.Equal(YoutubeClientNames.TvSamsung, firstClients[1],
+                "Demoted WEB_REMIX must route GetManifestAsync to TVHTML5 first");
+
+            // 4. SessionCacheStore.RecordManifest respects observeFreshUrl flag.
+            StreamUrlEgressGuard.Shared.RestoreObservedIp(null);
+            long expireUnix = DateTimeOffset.UtcNow.AddHours(6).ToUnixTimeSeconds();
+            var streamA = new AudioOnlyStreamInfo(
+                251,
+                $"https://rr1---sn-test.googlevideo.com/videoplayback?itag=251&ip=198.51.100.10&expire={expireUnix}&clen=1000000",
+                new Container("webm"),
+                new FileSize(1_000_000),
+                new Bitrate(128_000),
+                "opus",
+                null,
+                true,
+                false);
+            var streamB = new AudioOnlyStreamInfo(
+                251,
+                $"https://rr1---sn-test.googlevideo.com/videoplayback?itag=251&ip=198.51.100.20&expire={expireUnix}&clen=1000000",
+                new Container("webm"),
+                new FileSize(1_000_000),
+                new Bitrate(128_000),
+                "opus",
+                null,
+                true,
+                false);
+
+            Core.Youtube.SessionCacheStore.RecordManifest(testTrackId, [streamA], -14.0f, observeFreshUrl: true);
+            TestAssert.Equal("198.51.100.10", StreamUrlEgressGuard.Shared.ObservedIp);
+
+            Core.Youtube.SessionCacheStore.RecordManifest(testTrackId, [streamB], -14.0f, observeFreshUrl: false);
+            TestAssert.Equal("198.51.100.10", StreamUrlEgressGuard.Shared.ObservedIp,
+                "RecordManifest with observeFreshUrl: false must not overwrite ObservedIp");
+        }
+        finally
+        {
+            Core.Youtube.SessionCacheStore.Invalidate(testTrackId);
+            StreamUrlEgressGuard.Shared.RestoreObservedIp(prevObservedIp);
+            YoutubeClientUtils.RestoreProvidersForTest(prevProviders);
+            YoutubeClientUtils.VisitorData = prevVisitor;
+            YoutubeClientUtils.GuestVisitorData = prevGuestVisitor;
+            Core.Youtube.Videos.VideoController.ResetBotDetectionState();
+            try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class LoginReasonHandler(string reason, bool desktopAgeGate) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string ageField = desktopAgeGate ? ",\"desktopLegacyAgeGateReason\":1" : "";
+            string json = "{\"playabilityStatus\":{\"status\":\"LOGIN_REQUIRED\",\"reason\":\"" + reason + "\"" + ageField + "}}";
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private sealed class GatedSwDataHandler(
+        TaskCompletionSource entered,
+        Task release,
+        string visitorData,
+        bool fail) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            entered.TrySetResult();
+            await release.WaitAsync(ct).ConfigureAwait(false);
+            if (fail)
+                return new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError);
+
+            string payload =
+                ")]}\u0027\n[[null,null,[[[null,null,null,null,null,null,null,null,null,null,null,null,null,\""
+                + visitorData + "\"]]]]]";
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+            };
+        }
+    }
+
+    private sealed class SwDataCaptureHandler(string visitorData, Action<bool> onCookieHeader) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            onCookieHeader(request.Headers.Contains("Cookie"));
+            string payload =
+                ")]}\u0027\n[[null,null,[[[null,null,null,null,null,null,null,null,null,null,null,null,null,\""
+                + visitorData + "\"]]]]]";
+            var resp = new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+            };
+            resp.Headers.TryAddWithoutValidation("Set-Cookie", "SID=polluted_guest_sid; Domain=.youtube.com; Path=/");
+            return Task.FromResult(resp);
+        }
+    }
+
+    private sealed class FirstClientCaptureHandler(List<string> clients) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            string body = request.Content != null ? await request.Content.ReadAsStringAsync(ct).ConfigureAwait(false) : "";
+            using var doc = System.Text.Json.JsonDocument.Parse(body);
+            string clientName = doc.RootElement.GetProperty("context").GetProperty("client").GetProperty("clientName").GetString() ?? "";
+            clients.Add(clientName);
+
+            return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    """{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"itag":251,"url":"https://rr1.test/videoplayback?itag=251","mimeType":"audio/webm; codecs=\"opus\"","bitrate":128000,"contentLength":"1000000"}]}}""",
+                    System.Text.Encoding.UTF8,
+                    "application/json")
+            };
+        }
     }
 
     private static void DeleteFiles(string[] paths)

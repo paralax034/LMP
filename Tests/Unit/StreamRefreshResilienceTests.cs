@@ -764,6 +764,93 @@ public static class StreamRefreshResilienceTests
         }
     }
 
+    [TestMethod(TestCategory.Unit, "Stale 403 After Concurrent UrlSnapshot Replacement Does Not Consume Budget", Group = TestGroups.Network, Order = 42)]
+    public static async Task TestStaleForbiddenAfterUrlSnapshotUpdateDoesNotConsumeBudgetAsync()
+    {
+        long nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        const int ReadLength = 4096;
+        string url1 = BuildUrl(nowUnix, "oldTok", 251, ContentLength);
+        string url2 = BuildUrl(nowUnix, "newTok", 251, ContentLength);
+
+        int refreshCalls = 0;
+        var firstRequestEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstRequest = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var handler = new StaleForbiddenRaceHandler(firstRequestEntered, releaseFirstRequest.Task);
+        using var httpClient = new HttpClient(handler, disposeHandler: false);
+        using var tempCache = new TempCacheManager();
+        using var source = CreateSource(
+            tempCache,
+            httpClient,
+            url1,
+            _ =>
+            {
+                Interlocked.Increment(ref refreshCalls);
+                return Task.FromResult<string?>(null);
+            },
+            config: new StreamingConfig
+            {
+                RefreshCooldownMs = 10,
+                PostRefreshDelayMs = 5,
+                MinRequestSizeBytes = ReadLength,
+                RequestAlignmentBytes = ReadLength
+            });
+
+        var buf = new byte[ReadLength];
+        var readTask = source.ReadAtAsync(0, buf, CancellationToken.None);
+
+        await firstRequestEntered.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        TestAssert.True(source.UpdateUrl(url2), "UpdateUrl with compatible variant must succeed");
+        releaseFirstRequest.TrySetResult();
+
+        int bytesRead = await readTask.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+        TestAssert.Equal(ReadLength, bytesRead, "ReadAtAsync must succeed after stale 403 retry on replacement URL");
+        TestAssert.Equal((byte)0x5A, buf[0]);
+        TestAssert.False(source.HasPendingForbidden, "Stale 403 from replaced URL must not increment consecutive 403 counter");
+        TestAssert.Equal(0, Volatile.Read(ref refreshCalls), "Stale 403 must not invoke refresh provider");
+        TestAssert.Equal(2, handler.Requests, "Expected initial stale 403 request followed by 206 retry on new URL");
+
+        // Same-URL UpdateUrl must remain a safe no-op returning true.
+        TestAssert.True(source.UpdateUrl(url2), "Identical compatible UpdateUrl must remain accepted");
+    }
+
+    private sealed class StaleForbiddenRaceHandler(
+        TaskCompletionSource firstEntered,
+        Task releaseFirst) : HttpMessageHandler
+    {
+        private int _requests;
+        public int Requests => Volatile.Read(ref _requests);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            int n = Interlocked.Increment(ref _requests);
+            if (n == 1)
+            {
+                firstEntered.TrySetResult();
+                await releaseFirst.WaitAsync(ct).ConfigureAwait(false);
+                return new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new ByteArrayContent([]),
+                    RequestMessage = request
+                };
+            }
+
+            int len = 4096;
+            if (request.Headers.Range?.Ranges.FirstOrDefault() is { From: { } from, To: { } to })
+                len = (int)(to - from + 1);
+
+            var data = new byte[len];
+            Array.Fill(data, (byte)0x5A);
+            var resp = new HttpResponseMessage(HttpStatusCode.PartialContent)
+            {
+                Content = new ByteArrayContent(data),
+                RequestMessage = request
+            };
+            resp.Content.Headers.ContentLength = len;
+            return resp;
+        }
+    }
+
     private static string BuildEgressUrl(string ip) =>
         $"https://rr1---sn-test.googlevideo.com/videoplayback?expire=1&ip={ip}&itag=251&c=WEB_REMIX";
 

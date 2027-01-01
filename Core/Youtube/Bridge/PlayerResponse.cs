@@ -185,11 +185,12 @@ internal partial class PlayerResponse
 
         var streamingData = content.GetPropertyOrNull(InnerTubeTokens.StreamingData);
 
-        var streamsList = new List<IStreamData>(32);
+        List<IStreamData>? streamsList = null;
 
         var formats = streamingData?.GetPropertyOrNull(InnerTubeTokens.Formats);
         if (formats is { ValueKind: JsonValueKind.Array } formatsEl)
         {
+            streamsList ??= new List<IStreamData>(32);
             foreach (var j in formatsEl.EnumerateArray())
                 streamsList.Add(new StreamData(j));
         }
@@ -197,11 +198,12 @@ internal partial class PlayerResponse
         var adaptiveFormats = streamingData?.GetPropertyOrNull(InnerTubeTokens.AdaptiveFormats);
         if (adaptiveFormats is { ValueKind: JsonValueKind.Array } adaptiveEl)
         {
+            streamsList ??= new List<IStreamData>(32);
             foreach (var j in adaptiveEl.EnumerateArray())
                 streamsList.Add(new StreamData(j));
         }
 
-        if (streamsList.Count > 0)
+        if (streamsList is { Count: > 0 })
             Streams = streamsList;
 
         var tracks = content
@@ -238,17 +240,22 @@ internal partial class PlayerResponse
 
     /// <summary>
     /// Decodes a YouTube-specific base64 string from PlayerResponse and extracts the video_id.
-    /// YouTube uses URL-safe base64 (- instead of +, _ instead of /).
+    /// YouTube uses URL-safe base64 (- instead of +, _ instead of /) and may omit trailing '=' padding.
     /// </summary>
     private static string? DecodePreviewVideoId(string encoded)
     {
-        var bytes = Convert.FromBase64String(encoded.Replace('-', '+').Replace('_', '/'));
+        var normalized = encoded.Replace('-', '+').Replace('_', '/');
+        int pad = (4 - (normalized.Length % 4)) % 4;
+        if (pad > 0)
+            normalized += new string('=', pad);
+
+        var bytes = Convert.FromBase64String(normalized);
         var decoded = Encoding.UTF8.GetString(bytes);
-        return MyRegex().Match(decoded).Groups[1].Value.NullIfWhiteSpace();
+        return VideoIdParamRegex().Match(decoded).Groups[1].Value.NullIfWhiteSpace();
     }
 
     [GeneratedRegex(@"video_id=(.{11})")]
-    private static partial Regex MyRegex();
+    private static partial Regex VideoIdParamRegex();
 }
 
 internal partial class PlayerResponse
@@ -471,17 +478,20 @@ internal partial class PlayerResponse
                     var valSpan = pair[(eqIdx + 1)..];
 
                     if (keySpan.SequenceEqual("s".AsSpan()))
-                        signature = Uri.UnescapeDataString(valSpan.ToString());
+                        signature = UnescapeIfNeeded(valSpan);
                     else if (keySpan.SequenceEqual("sp".AsSpan()))
-                        signatureParameter = Uri.UnescapeDataString(valSpan.ToString());
+                        signatureParameter = UnescapeIfNeeded(valSpan);
                     else if (keySpan.SequenceEqual("url".AsSpan()))
-                        url = Uri.UnescapeDataString(valSpan.ToString());
+                        url = UnescapeIfNeeded(valSpan);
                 }
 
                 if (ampIdx < 0) break;
                 start += ampIdx + 1;
             }
         }
+
+        private static string UnescapeIfNeeded(ReadOnlySpan<char> value) =>
+            value.Contains('%') ? Uri.UnescapeDataString(value.ToString()) : value.ToString();
     }
 }
 

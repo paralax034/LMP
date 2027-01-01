@@ -30,13 +30,17 @@ public sealed class YoutubeClient : IDisposable
     /// <param name="ownsHttpClient">
     /// <c>true</c> if <see cref="Dispose"/> should dispose <paramref name="http"/>.
     /// </param>
+    /// <param name="isWebRemixDemotedCheck">
+    /// Optional callback indicating WEB_REMIX should be temporarily demoted after repeated CDN 403 errors.
+    /// </param>
     public YoutubeClient(
         HttpClient http,
         NTokenDecryptor nTokenDecryptor,
         SigCipherDecryptor sigCipherDecryptor,
         Func<bool>? isAuthenticatedCheck = null,
         PoTokenProvider? poTokenProvider = null,
-        bool ownsHttpClient = false)
+        bool ownsHttpClient = false,
+        Func<bool>? isWebRemixDemotedCheck = null)
     {
         _youtubeHttp = http;
         _ownsHttpClient = ownsHttpClient;
@@ -46,7 +50,8 @@ public sealed class YoutubeClient : IDisposable
             nTokenDecryptor,
             sigCipherDecryptor,
             isAuthenticatedCheck,
-            poTokenProvider);
+            poTokenProvider,
+            isWebRemixDemotedCheck);
 
         Playlists = new PlaylistClient(_youtubeHttp);
         Search = new SearchClient(_youtubeHttp);

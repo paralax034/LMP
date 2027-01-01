@@ -228,21 +228,24 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
     /// <summary>
     /// Configures headers, cookies, and security options for the outgoing request.
     /// </summary>
-    private HttpRequestMessage HandleRequest(HttpRequestMessage request)
+    private HttpRequestMessage HandleRequest(
+        HttpRequestMessage request,
+        bool isPlayerRequest,
+        bool isMobileClient,
+        string? visitorData)
     {
         if (request.RequestUri is null) return request;
 
         var hostSpan = request.RequestUri.Host.AsSpan();
         bool isMusic = hostSpan.Equals("music.youtube.com".AsSpan(), StringComparison.OrdinalIgnoreCase);
-        bool isPlayerRequest = request.Options.TryGetValue(IsPlayerContext, out var p) && p;
-        bool isMobileClient = request.Options.TryGetValue(IsMobileClient, out var m) && m;
 
         bool isYoutubeDomain = hostSpan.EndsWith("youtube.com".AsSpan(), StringComparison.OrdinalIgnoreCase);
         bool isYoutubeApi = isYoutubeDomain && request.RequestUri.AbsolutePath.AsSpan().StartsWith("/youtubei/v1/".AsSpan(), StringComparison.Ordinal);
+        bool isAuthenticated = authService is { IsAuthenticated: true };
 
         if (!request.Headers.Contains("User-Agent"))
         {
-            request.Headers.Add("User-Agent", YoutubeClientUtils.UaWeb);
+            request.Headers.TryAddWithoutValidation("User-Agent", YoutubeClientUtils.UaWeb);
         }
 
         // If the calling controller hasn't set a specific Accept-Language,
@@ -251,17 +254,16 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
         {
             var hl = GetHl();
             var gl = GetGl();
-            request.Headers.Add("Accept-Language", $"{hl}-{gl},{hl};q=0.9,en-US;q=0.8,en;q=0.7");
+            request.Headers.TryAddWithoutValidation("Accept-Language", $"{hl}-{gl},{hl};q=0.9,en-US;q=0.8,en;q=0.7");
         }
 
-        if (isYoutubeDomain && !isMobileClient && authService is { IsAuthenticated: true })
+        if (isYoutubeDomain && !isMobileClient && isAuthenticated)
         {
-            var cookieHeader = authService.GetCookieHeader();
+            var cookieHeader = authService!.GetCookieHeader();
             if (!string.IsNullOrEmpty(cookieHeader))
             {
-                if (request.Headers.Contains("Cookie"))
-                    request.Headers.Remove("Cookie");
-                request.Headers.Add("Cookie", cookieHeader);
+                request.Headers.Remove("Cookie");
+                request.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
             }
         }
 
@@ -275,39 +277,38 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
             request.Headers.Remove("X-Goog-AuthUser");
             request.Headers.Remove("X-Youtube-Bootstrap-Logged-In");
 
-            request.Headers.Add("Referer", MusicOrigin);
-            request.Headers.Add("X-YouTube-Client-Name", MusicClientName);
-            request.Headers.Add("X-YouTube-Client-Version", MusicClientVersion);
-            request.Headers.Add("X-Goog-Api-Format-Version", "1");
-            request.Headers.Add("Origin", MusicOrigin);
+            request.Headers.TryAddWithoutValidation("Referer", MusicOrigin);
+            request.Headers.TryAddWithoutValidation("X-YouTube-Client-Name", MusicClientName);
+            request.Headers.TryAddWithoutValidation("X-YouTube-Client-Version", MusicClientVersion);
+            request.Headers.TryAddWithoutValidation("X-Goog-Api-Format-Version", "1");
+            request.Headers.TryAddWithoutValidation("Origin", MusicOrigin);
 
-            if (authService?.IsAuthenticated == true)
+            if (isAuthenticated)
             {
-                var authUser = string.IsNullOrEmpty(authService.State.AuthUser) ? AuthState.DefaultAuthUser : authService.State.AuthUser;
-                request.Headers.Add("X-Goog-AuthUser", authUser);
-                request.Headers.Add("X-Youtube-Bootstrap-Logged-In", "true");
+                var authUser = string.IsNullOrEmpty(authService!.State.AuthUser) ? AuthState.DefaultAuthUser : authService.State.AuthUser;
+                request.Headers.TryAddWithoutValidation("X-Goog-AuthUser", authUser);
+                request.Headers.TryAddWithoutValidation("X-Youtube-Bootstrap-Logged-In", "true");
             }
         }
         else if (!isPlayerRequest && request.Method == HttpMethod.Post)
         {
             if (!request.Headers.Contains("Origin"))
-                request.Headers.Add("Origin", YoutubeOrigin);
+                request.Headers.TryAddWithoutValidation("Origin", YoutubeOrigin);
         }
 
-        if (request.Options.TryGetValue(VisitorDataKey, out var visitorData) && !string.IsNullOrEmpty(visitorData))
+        if (!string.IsNullOrEmpty(visitorData))
         {
-            if (request.Headers.Contains("X-Goog-Visitor-Id"))
-                request.Headers.Remove("X-Goog-Visitor-Id");
-            request.Headers.Add("X-Goog-Visitor-Id", visitorData);
+            request.Headers.Remove("X-Goog-Visitor-Id");
+            request.Headers.TryAddWithoutValidation("X-Goog-Visitor-Id", visitorData);
         }
 
         if (request.Method == HttpMethod.Post &&
                isYoutubeApi &&
                !isMobileClient &&
-               authService?.IsAuthenticated == true)
+               isAuthenticated)
         {
             var origin = isMusic ? MusicOrigin : YoutubeOrigin;
-            var sapisid = authService.GetCookieValue("SAPISID");
+            var sapisid = authService!.GetCookieValue("SAPISID");
 
             if (!string.IsNullOrWhiteSpace(sapisid))
             {
@@ -321,23 +322,19 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
 
                 if (!string.IsNullOrWhiteSpace(authHeader))
                 {
-                    if (request.Headers.Contains("Authorization"))
-                        request.Headers.Remove("Authorization");
+                    request.Headers.Remove("Authorization");
                     request.Headers.TryAddWithoutValidation("Authorization", authHeader);
 
-                    if (request.Headers.Contains("Origin"))
-                        request.Headers.Remove("Origin");
-                    request.Headers.Add("Origin", origin);
+                    request.Headers.Remove("Origin");
+                    request.Headers.TryAddWithoutValidation("Origin", origin);
 
-                    if (request.Headers.Contains("X-Origin"))
-                        request.Headers.Remove("X-Origin");
-                    request.Headers.Add("X-Origin", origin);
+                    request.Headers.Remove("X-Origin");
+                    request.Headers.TryAddWithoutValidation("X-Origin", origin);
 
-                    if (request.Headers.Contains("X-Goog-AuthUser"))
-                        request.Headers.Remove("X-Goog-AuthUser");
+                    request.Headers.Remove("X-Goog-AuthUser");
 
                     var authUser = string.IsNullOrEmpty(authService.State.AuthUser) ? AuthState.DefaultAuthUser : authService.State.AuthUser;
-                    request.Headers.Add("X-Goog-AuthUser", authUser);
+                    request.Headers.TryAddWithoutValidation("X-Goog-AuthUser", authUser);
                 }
             }
         }
@@ -354,6 +351,8 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
         long? cookieGeneration = authService?.SessionGeneration;
         Exception? lastException = null;
         bool isPlayerReq = request.Options.TryGetValue(IsPlayerContext, out var p) && p;
+        bool isMobileClient = request.Options.TryGetValue(IsMobileClient, out var m) && m;
+        request.Options.TryGetValue(VisitorDataKey, out string? visitorData);
         int maxAttempts = isPlayerReq ? PlayerMaxAttempts : DefaultMaxAttempts;
         TimeSpan attemptTimeout = isPlayerReq ? PlayerAttemptTimeout : DefaultAttemptTimeout;
 
@@ -366,8 +365,9 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            // Must clone even on attempt 0: outer HttpClient already marked request as sent.
             using var requestClone = CloneRequest(request, body);
-            var processedRequest = HandleRequest(requestClone);
+            var processedRequest = HandleRequest(requestClone, isPlayerReq, isMobileClient, visitorData);
 
             using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             attemptCts.CancelAfter(attemptTimeout);
@@ -463,9 +463,6 @@ internal partial class YoutubeHttpHandler(HttpClient http, CookieAuthService? au
 
         foreach (var header in request.Headers)
             clone.Headers.TryAddWithoutValidation(header.Key, header.Value);
-
-        foreach (var option in request.Options)
-            clone.Options.Set(new HttpRequestOptionsKey<object>(option.Key)!, option.Value);
 
         if (body is not null && request.Content is not null)
         {

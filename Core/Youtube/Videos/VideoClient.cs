@@ -23,18 +23,20 @@ public sealed class VideoClient
     /// <param name="sigCipherDecryptor">Signature decryption provider.</param>
     /// <param name="isAuthenticatedCheck">Authentication check callback.</param>
     /// <param name="poTokenProvider">PoToken provider; <c>null</c> disables pot.</param>
+    /// <param name="isWebRemixDemotedCheck">Optional callback indicating WEB_REMIX should be temporarily demoted.</param>
     public VideoClient(
         HttpClient http,
         NTokenDecryptor nTokenDecryptor,
         SigCipherDecryptor sigCipherDecryptor,
         Func<bool>? isAuthenticatedCheck = null,
-        PoTokenProvider? poTokenProvider = null)
+        PoTokenProvider? poTokenProvider = null,
+        Func<bool>? isWebRemixDemotedCheck = null)
     {
         _controller = new VideoController(http, sigCipherDecryptor.PlayerManager);
         _isAuthenticatedCheck = isAuthenticatedCheck;
         Streams = new StreamClient(
             http, nTokenDecryptor, sigCipherDecryptor,
-            isAuthenticatedCheck, poTokenProvider);
+            isAuthenticatedCheck, poTokenProvider, isWebRemixDemotedCheck);
     }
 
     /// <summary>

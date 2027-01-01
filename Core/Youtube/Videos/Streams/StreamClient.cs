@@ -40,6 +40,7 @@ public sealed class StreamClient
     private readonly PlayerContextManager _playerContextManager;
     private readonly Func<bool>? _isAuthenticatedCheck;
     private readonly PoTokenProvider? _poTokenProvider;
+    private readonly Func<bool>? _isWebRemixDemotedCheck;
 
     /// <summary>
     /// Creates an instance of StreamClient.
@@ -49,7 +50,8 @@ public sealed class StreamClient
         NTokenDecryptor nTokenDecryptor,
         SigCipherDecryptor sigCipherDecryptor,
         Func<bool>? isAuthenticatedCheck = null,
-        PoTokenProvider? poTokenProvider = null)
+        PoTokenProvider? poTokenProvider = null,
+        Func<bool>? isWebRemixDemotedCheck = null)
     {
         _nTokenDecryptor = nTokenDecryptor;
         _sigCipherDecryptor = sigCipherDecryptor;
@@ -57,6 +59,7 @@ public sealed class StreamClient
         _playerContextManager = sigCipherDecryptor.PlayerManager;
         _controller = new VideoController(http, _playerContextManager);
         _poTokenProvider = poTokenProvider;
+        _isWebRemixDemotedCheck = isWebRemixDemotedCheck;
     }
 
     /// <summary>
@@ -90,9 +93,10 @@ public sealed class StreamClient
             }
         }
 
-        bool skipPoToken = clientName is YoutubeClientNames.TvSamsung
-            or YoutubeClientNames.VisionOs
-            or YoutubeClientNames.AndroidVr;
+        var clientCaps = clientName is not null
+            ? YoutubeClientUtils.GetClientCapabilities(clientName)
+            : default;
+        bool skipPoToken = clientCaps.SkipPoToken;
 
         // Trigger speculative CDN host pre-warming ONLY if a cold BotGuard initialization (~800 ms)
         // or cold QuickJS compilation (~5-1000 ms) is ahead. When both contexts are already warm (fast-mint = 2 ms),
@@ -109,10 +113,7 @@ public sealed class StreamClient
         }
 
         // Declarative n-token decryption rule by client — avoids blind HEAD probe with wrong User-Agent.
-        bool requiresNTokenDecryption = clientName is YoutubeClientNames.Web
-            or YoutubeClientNames.WebRemix
-            or YoutubeClientNames.TvSamsung
-            or YoutubeClientNames.Tv;
+        bool requiresNTokenDecryption = clientCaps.RequiresNTokenDecryption;
 
         string? pot = null;
 
@@ -276,12 +277,7 @@ public sealed class StreamClient
             var contentLength = streamData.ContentLength ?? 0;
             if (contentLength == 0)
             {
-                var clenStr = UrlEx.TryGetQueryParameterValue(url, "clen");
-                if (clenStr != null && long.TryParse(clenStr, out var clenVal))
-                {
-                    contentLength = clenVal;
-                }
-                else if (streamData.Bitrate.HasValue)
+                if (streamData.Bitrate.HasValue)
                 {
                     double durationSec = 0;
                     var durStr = UrlEx.TryGetQueryParameterValue(url, "dur");
@@ -350,6 +346,7 @@ public sealed class StreamClient
     {
         bool isAuth = _isAuthenticatedCheck?.Invoke() ?? false;
         bool preferWebRemix = !forceRefresh
+            && !(_isWebRemixDemotedCheck?.Invoke() ?? false)
             && (isAuth || (YoutubeClientUtils.IsVpnActive && _poTokenProvider?.HasActiveContext == true));
 
         List<string>? activeExcluded = excludedClients is not null ? [.. excludedClients] : null;
@@ -385,7 +382,7 @@ public sealed class StreamClient
                     $"Video {videoId} is not playable: {playerResponse.PlayabilityError}");
             }
 
-            var streams = new List<IStreamInfo>(playerResponse.Streams.Count);
+            var streams = new List<IStreamInfo>(Math.Min(playerResponse.Streams.Count, 8));
             await foreach (var stream in GetAudioStreamInfosAsync(videoId, playerResponse.Streams, clientName, cancellationToken).ConfigureAwait(false))
             {
                 streams.Add(stream);

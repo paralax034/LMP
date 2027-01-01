@@ -14,8 +14,9 @@ public sealed partial class PlaybackEngine
 
     private readonly record struct ContinuationKey(string TrackId, int Session, StreamSelectionHint? Variant, long ContentLength);
 
-    private volatile string? _lastSoftRefreshTrackId;
-    private long _lastSoftRefreshTick;
+    private sealed record TrackTimestamp(string TrackId, long Tick);
+
+    private volatile TrackTimestamp? _lastSoftRefresh;
     private PrimedContinuationEntry? _lastPrimedContinuation;
     private int _automaticQualityRecoverySession = -1;
 
@@ -90,6 +91,8 @@ public sealed partial class PlaybackEngine
     }
 
     private readonly CdnForbiddenClientTracker _cdnForbiddenClients = new();
+    private volatile TrackTimestamp? _lastGuestVisitorRotation;
+    private const long GuestVisitorRotationCooldownMs = 10 * 60_000;
 
     #region Stream Resolution
 
@@ -238,8 +241,11 @@ public sealed partial class PlaybackEngine
 
         if (memDescriptor != null)
         {
-            if (memDescriptor.Value.ExpireUtc == default ||
-                DateTime.UtcNow.AddMinutes(5) < memDescriptor.Value.ExpireUtc)
+            bool isExpired = memDescriptor.Value.ExpireUtc != default
+                && DateTime.UtcNow.AddMinutes(5) >= memDescriptor.Value.ExpireUtc;
+            bool isForeignEgress = !Youtube.Utils.StreamUrlEgressGuard.Shared.IsBoundToCurrentEgress(memDescriptor.Value.Url);
+
+            if (!isExpired && !isForeignEgress)
             {
                 var cacheEntry = FindNormalizationCacheEntry(track.Id);
                 if (cacheEntry != null)
@@ -251,7 +257,7 @@ public sealed partial class PlaybackEngine
             }
             else
             {
-                Log.Debug($"[PlaybackEngine] Provider memory cache hit ignored due to ExpireUtc passed: {track.Id}");
+                Log.Debug($"[PlaybackEngine] Provider memory cache hit ignored (expired={isExpired}, foreignEgress={isForeignEgress}): {track.Id}");
             }
         }
 
@@ -578,19 +584,73 @@ public sealed partial class PlaybackEngine
             _youtube.InvalidateMemoryCache(trackId);
 
             long nowTick = Environment.TickCount64;
-            bool hadRecentSoftRefresh = string.Equals(_lastSoftRefreshTrackId, trackId, StringComparison.Ordinal)
-                && (nowTick - Volatile.Read(ref _lastSoftRefreshTick)) < 60_000;
+            var lastSoftRefresh = _lastSoftRefresh;
+            bool hadRecentSoftRefresh = lastSoftRefresh is not null
+                && string.Equals(lastSoftRefresh.TrackId, trackId, StringComparison.Ordinal)
+                && (nowTick - lastSoftRefresh.Tick) < 60_000;
 
-            // The first 403 for a track is usually an expired URL: soft refresh using the same client.
-            // A repeated 403 means the CDN rejects URLs from this client — exclude it.
             string[] excludedClients = GetCdnForbiddenClients(trackId);
-            if (blameClient && (hadRecentSoftRefresh || excludedClients.Length > 0))
-                excludedClients = RegisterCdnForbiddenClient(trackId, failedClient);
 
-            if (!hadRecentSoftRefresh || isEgressMismatch)
+            // A 403 on a fresh URL (>15m left) indicates active CDN rejection rather than ordinary TTL expiry.
+            bool isUrlFresh = blameClient
+                && !string.IsNullOrEmpty(failedClient)
+                && !UrlEx.IsUrlExpiredOrExpiringSoon(request.CurrentUrl, TimeSpan.FromMinutes(15));
+
+            if (isUrlFresh && string.Equals(failedClient, Youtube.Utils.YoutubeClientNames.WebRemix, StringComparison.OrdinalIgnoreCase))
             {
-                _lastSoftRefreshTrackId = trackId;
-                Volatile.Write(ref _lastSoftRefreshTick, nowTick);
+                _youtube.ReportWebRemixCdnForbidden(trackId);
+            }
+
+            // One-shot GuestVisitorData rotation on fresh VISIONOS 403 before excluding VISIONOS:
+            // an anonymous visitorData can occasionally land in YouTube's SABR/fexp cutoff bucket (52227522).
+            var lastGuestRotation = _lastGuestVisitorRotation;
+            bool rotatedForThisTrack = lastGuestRotation is not null
+                && string.Equals(lastGuestRotation.TrackId, trackId, StringComparison.Ordinal)
+                && (nowTick - lastGuestRotation.Tick) < GuestVisitorRotationCooldownMs;
+            bool attemptedGuestVisitorRotation = false;
+            if (isUrlFresh
+                && !rotatedForThisTrack
+                && string.Equals(failedClient, Youtube.Utils.YoutubeClientNames.VisionOs, StringComparison.OrdinalIgnoreCase))
+            {
+                attemptedGuestVisitorRotation = true;
+                _lastGuestVisitorRotation = new TrackTimestamp(trackId, nowTick);
+
+                await Youtube.Utils.YoutubeClientUtils
+                    .EnsureGuestVisitorDataAsync(forceRefresh: true, ct: linked.Token)
+                    .ConfigureAwait(false);
+
+                Log.Info($"[PlaybackEngine] 403 on VISIONOS for {trackId}: rotated GuestVisitorData before excluding client");
+
+                var rotatedDescriptor = await _youtube
+                    .RefreshStreamAsync(track, false, linked.Token, variant, excludedClients.Length > 0 ? excludedClients : null,
+                        request.ContentLength, itag)
+                    .ConfigureAwait(false);
+
+                if (_session.IsStaleOrCancelled(session, linked.Token))
+                    return null;
+
+                string? rotatedUrl = AcceptRefreshedUrl(request, rotatedDescriptor, trackId, "GuestVisitorRotation");
+                if (rotatedUrl != null)
+                {
+                    Log.Info($"[PlaybackEngine] GuestVisitorData rotation returned new URL for {trackId}");
+                    return rotatedUrl;
+                }
+            }
+
+            // The first 403 for a near-expiry URL is usually TTL expiry: soft refresh using the same client.
+            // A 403 on a fresh URL (>15m left), repeated 403, or failed VISIONOS rotation skips same-client retry.
+            bool skipSameClientSoftRefresh = attemptedGuestVisitorRotation || isUrlFresh;
+
+            bool clientRegisteredForbidden = false;
+            if (blameClient && (hadRecentSoftRefresh || excludedClients.Length > 0 || skipSameClientSoftRefresh))
+            {
+                excludedClients = RegisterCdnForbiddenClient(trackId, failedClient);
+                clientRegisteredForbidden = true;
+            }
+
+            if ((!hadRecentSoftRefresh && !skipSameClientSoftRefresh) || isEgressMismatch)
+            {
+                _lastSoftRefresh = new TrackTimestamp(trackId, nowTick);
 
                 Log.Info($"[PlaybackEngine] {(isForbiddenDriven ? "403" : "TTL")} refresh: per-track caches invalidated for {trackId}");
 
@@ -614,13 +674,13 @@ public sealed partial class PlaybackEngine
                     return null;
             }
 
-            if (blameClient)
+            if (blameClient && !clientRegisteredForbidden)
                 excludedClients = RegisterCdnForbiddenClient(trackId, failedClient);
 
             Log.Warn($"[PlaybackEngine] Escalating 403 refresh to force refresh (PoToken + client rotation) for {trackId}, " +
                      $"failed client: {failedClient ?? "-"}, " +
                      $"excluded clients: {(excludedClients.Length == 0 ? "-" : string.Join(",", excludedClients))}");
-            _lastSoftRefreshTrackId = null;
+            _lastSoftRefresh = null;
 
             // After a CDN 403, force refresh always follows CDN-403 ordering (WEB first), even if the client
             // is unrecognized: ANDROID_VR as first choice almost guaranteed hits bot detection and gets quarantined for 2 hours.
@@ -978,9 +1038,8 @@ public sealed partial class PlaybackEngine
             }
         }
 
-        var rawId = track.GetRawIdSpan().ToString();
         var descriptor = _youtube.TryGetCachedStreamDescriptor(
-            rawId,
+            track.Id,
             expectedEntry.Format,
             expectedEntry.Bitrate);
 

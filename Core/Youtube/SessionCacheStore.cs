@@ -290,7 +290,8 @@ internal static class SessionCacheStore
     public static void RecordManifest(
          string trackId,
          IReadOnlyList<AudioOnlyStreamInfo> streams,
-         float perceptualLufs = float.NaN)
+         float perceptualLufs = float.NaN,
+         bool observeFreshUrl = true)
     {
         if (string.IsNullOrEmpty(trackId) || streams.Count == 0)
             return;
@@ -298,7 +299,8 @@ internal static class SessionCacheStore
         string firstUrl = streams[0].Url;
 
         // Fresh player API response: the ip parameter of its URL is the public address YouTube sees the client from.
-        StreamUrlEgressGuard.Shared.ObserveFreshUrl(firstUrl);
+        if (observeFreshUrl)
+            StreamUrlEgressGuard.Shared.ObserveFreshUrl(firstUrl);
 
         if (!TryExtractCdnHost(firstUrl, out var cdnHost))
             cdnHost = "";

@@ -67,9 +67,31 @@ public static class StreamPipelineTests
             buffer[4] == 'f' && buffer[5] == 't' && buffer[6] == 'y' && buffer[7] == 'p';
 
         TestAssert.True(isWebM || isMp4, "Downloaded bytes do not match WebM or MP4 container signatures");
+
+        int midRangeBytes = 0;
+        if (best.Size.Bytes > 1_114_112)
+        {
+            long midStart = Math.Min(Math.Max(1_048_576L, best.Size.Bytes / 2), best.Size.Bytes - 32_768L);
+            long midEnd = midStart + 32_767L;
+            using var midReq = new HttpRequestMessage(HttpMethod.Get, best.Url);
+            midReq.Headers.Range = new RangeHeaderValue(midStart, midEnd);
+            SharedHttpClient.ApplyUserAgentFromUrl(midReq, best.Url);
+
+            using var midResp = await SharedHttpClient.Instance.SendAsync(
+                midReq, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+
+            TestAssert.Equal(HttpStatusCode.PartialContent, midResp.StatusCode,
+                $"Mid-stream range download ({midStart}-{midEnd}) must return HTTP 206 Partial Content");
+
+            var midBuf = await midResp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            TestAssert.Equal(32_768, midBuf.Length,
+                $"Mid-stream range ({midStart}-{midEnd}) must return exactly 32768 bytes");
+            midRangeBytes = midBuf.Length;
+        }
+
         Log.Info(
             $"[Pipeline] Resolved {videoId} in {sw.ElapsedMilliseconds}ms, itag={best.Itag}, " +
-            $"TTL={ttlRemaining.TotalHours:F2}h, {buffer.Length}B ({(isWebM ? "WebM/Opus" : "MP4/AAC")})");
+            $"TTL={ttlRemaining.TotalHours:F2}h, head={buffer.Length}B, mid={midRangeBytes}B ({(isWebM ? "WebM/Opus" : "MP4/AAC")})");
     }
 
     [TestMethod(TestCategory.Integration, "Parallel Multi-Video Manifest & Chunk Resolution",

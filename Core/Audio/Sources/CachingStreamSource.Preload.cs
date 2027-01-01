@@ -158,7 +158,9 @@ internal sealed partial class CachingStreamSource
                 var token = CurrentDownloadToken;
                 long currentOffset = Volatile.Read(ref _currentReadOffset);
 
-                int adaptiveMaxDownloads = GetAdaptiveMaxConcurrentDownloads();
+                ReadNetworkMetricsSnapshot(out double avgLatencyMs, out double estimatedBandwidth);
+                var degradation = GetNetworkDegradationLevel(avgLatencyMs, estimatedBandwidth);
+                int adaptiveMaxDownloads = GetAdaptiveMaxConcurrentDownloads(degradation);
                 int pending = GetActiveDownloadCount();
 
                 if (pending >= adaptiveMaxDownloads)
@@ -168,10 +170,11 @@ internal sealed partial class CachingStreamSource
                     continue;
                 }
 
-                int adaptiveTargetBufferMs = GetAdaptiveTargetBufferMs();
+                int adaptiveTargetBufferMs = GetAdaptiveTargetBufferMs(avgLatencyMs, estimatedBandwidth);
                 int refillStopMs = adaptiveTargetBufferMs + TargetBufferHysteresisMs;
 
-                var degradation = GetNetworkDegradationLevel();
+                long lastPlannedAheadBytes = -1;
+                bool scheduledAny = false;
 
                 // Prefetch loop: schedule requests ahead from current position 
                 while (pending < adaptiveMaxDownloads)
@@ -180,6 +183,7 @@ internal sealed partial class CachingStreamSource
                         break;
 
                     long plannedAheadBytes = GetBufferedBytesAheadIncludingInflight(currentOffset);
+                    lastPlannedAheadBytes = plannedAheadBytes;
                     int plannedAheadMs = ConvertBufferedBytesToMs(plannedAheadBytes);
 
                     if (plannedAheadMs >= refillStopMs)
@@ -198,6 +202,7 @@ internal sealed partial class CachingStreamSource
                         || (pending == 0 && plannedAheadMs < CriticalRefillBufferMs);
 
                     _ = SafeEnsureRangeAsync(nextPosition, requestBytes, token, critical);
+                    scheduledAny = true;
                     pending++;
 
                     if (degradation != NetworkDegradationLevel.Normal)
@@ -210,7 +215,9 @@ internal sealed partial class CachingStreamSource
                 // Opportunistic completion fill: run ONLY when the entire tail from current position
                 // to end of file is fully downloaded and there are no active downloads (pending == 0),
                 // to avoid creating competing HTTP requests behind the cursor during seeks.
-                long bufferedToTail = GetBufferedBytesAheadIncludingInflight(currentOffset);
+                long bufferedToTail = !scheduledAny && lastPlannedAheadBytes >= 0
+                    ? lastPlannedAheadBytes
+                    : GetBufferedBytesAheadIncludingInflight(currentOffset);
                 bool isTailFullyBuffered = currentOffset + bufferedToTail >= _contentLength;
 
                 if (pending == 0 && isTailFullyBuffered && !_cacheEntry.IsComplete)

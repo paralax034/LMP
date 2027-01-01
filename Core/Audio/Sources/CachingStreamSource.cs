@@ -38,9 +38,6 @@ internal sealed partial class CachingStreamSource : IAudioSource
     /// <summary>Critical timeout for suspend-mode backfetching (ms).</summary>
     private const int PlaybackGateCriticalTimeoutMs = 512;
 
-    /// <summary>Number of read retries on epoch change.</summary>
-    private const int ReadAtMaxEpochRetries = 3;
-
     /// <summary>Delay between read retries on epoch change (ms).</summary>
     private const int ReadAtEpochRetryDelayMs = 30;
 
@@ -130,6 +127,7 @@ internal sealed partial class CachingStreamSource : IAudioSource
     private readonly long _contentLength;
     private readonly AudioFormat _format;
     private readonly int _bitrate;
+    private readonly double _bitrateBytesPerSec;
 
     /// <summary>
     /// Flag indicating that a critical network operation for Seek is currently in progress.
@@ -292,14 +290,18 @@ internal sealed partial class CachingStreamSource : IAudioSource
     private TaskCompletionSource<string?>? _continuationUrlTcs;
     private readonly Lock _continuationLock = new();
 
+    private sealed record UrlSnapshot(string Url, int Generation);
+
     //  Position tracking
     private long _currentReadOffset;
     private long _positionMs;
-    private volatile string _currentUrl;
+    private UrlSnapshot _urlState;
+
+    private string _currentUrl => Volatile.Read(ref _urlState).Url;
 
     //  Refresh / retry state 
     private readonly SemaphoreSlim _refreshLock = new(1, 1);
-    private DateTime _lastRefreshTime = DateTime.MinValue;
+    private long _lastRefreshTick;
     private int _consecutive403Count;
     private int _requestSequenceNumber;
     /// <summary>
@@ -309,14 +311,14 @@ internal sealed partial class CachingStreamSource : IAudioSource
     private int _forbiddenRefreshBudgetSpent;
 
     /// <summary>Outcome of the last attempt that consumed budget; used exclusively for fatal diagnostics.</summary>
-    private RefreshOutcome _lastBudgetRefreshOutcome;
+    private int _lastBudgetRefreshOutcome;
 
     /// <summary>Outcome of the last completed initiator refresh, read under <see cref="_refreshLock"/>.</summary>
     private RefreshOutcome _lastCompletedRefreshOutcome = RefreshOutcome.NoUrl;
 
     /// <summary>Flag (0/1): free refresh after external IP change has already been consumed in the current budget window.</summary>
     private int _egressRefreshUsed;
-    private Exception? _lastDownloadException;
+    private volatile Exception? _lastDownloadException;
     private ChunkDownloadFatalException? _permanentFatalException;
     private Exception? _permanentTerminalException;
 
@@ -577,10 +579,11 @@ internal sealed partial class CachingStreamSource : IAudioSource
         _config = config;
         _cacheKey = cacheKey;
         _trackId = trackId;
-        _currentUrl = url;
+        _urlState = new UrlSnapshot(url, 0);
         _contentLength = contentLength;
         _format = format;
         _bitrate = bitrate;
+        _bitrateBytesPerSec = Math.Max(1, bitrate) * 1000.0 / 8.0;
         _cacheManager = cacheManager;
         _urlProvider = urlProvider;
         _httpClientOverride = httpClient;
@@ -638,17 +641,23 @@ internal sealed partial class CachingStreamSource : IAudioSource
     /// Signals are checked in decreasing order of strictness: the first triggered signal
     /// dictates the resulting level.
     /// </summary>
-    private NetworkDegradationLevel GetNetworkDegradationLevel()
+    private void ReadNetworkMetricsSnapshot(out double avgLatencyMs, out double estimatedBandwidth)
     {
-        double avgLatencyMs;
-        double bw;
-
         lock (_latencyLock)
         {
             avgLatencyMs = GetAverageLatencyInternal();
-            bw = _estimatedBandwidthBytesPerSec;
+            estimatedBandwidth = _estimatedBandwidthBytesPerSec;
         }
+    }
 
+    private NetworkDegradationLevel GetNetworkDegradationLevel()
+    {
+        ReadNetworkMetricsSnapshot(out double avgLatencyMs, out double bw);
+        return GetNetworkDegradationLevel(avgLatencyMs, bw);
+    }
+
+    private NetworkDegradationLevel GetNetworkDegradationLevel(double avgLatencyMs, double bw)
+    {
         if (bw > 0)
         {
             if (bw < _config.AbsoluteCriticalBandwidthBytesPerSec)
@@ -658,12 +667,10 @@ internal sealed partial class CachingStreamSource : IAudioSource
                 return NetworkDegradationLevel.Degraded;
         }
 
-        double bitrateBps = Math.Max(1, _bitrate) * 1000.0 / 8.0;
-
-        if (bw > 0 && bw < bitrateBps * _config.MinViableBandwidthMultiplier)
+        if (bw > 0 && bw < _bitrateBytesPerSec * _config.MinViableBandwidthMultiplier)
             return NetworkDegradationLevel.Critical;
 
-        double widthRatio = bw > 0 ? bw / bitrateBps : double.PositiveInfinity;
+        double widthRatio = bw > 0 ? bw / _bitrateBytesPerSec : double.PositiveInfinity;
 
         if (avgLatencyMs > 2500 || widthRatio < 3.0)
             return NetworkDegradationLevel.Critical;
@@ -678,7 +685,7 @@ internal sealed partial class CachingStreamSource : IAudioSource
     /// Returns the maximum allowed number of concurrent HTTP downloads
     /// based on current network condition.
     /// </summary>
-    private int GetAdaptiveMaxConcurrentDownloads() => GetNetworkDegradationLevel() switch
+    private int GetAdaptiveMaxConcurrentDownloads(NetworkDegradationLevel degradation) => degradation switch
     {
         NetworkDegradationLevel.Critical => 1,
         NetworkDegradationLevel.Degraded => Math.Min(2, _config.MaxConcurrentDownloads),
@@ -710,25 +717,15 @@ internal sealed partial class CachingStreamSource : IAudioSource
     private int ConvertBufferedBytesToMs(long bytes)
     {
         if (bytes <= 0) return 0;
-        double bitrateBps = Math.Max(1, _bitrate) * 1000.0 / 8.0;
-        return (int)(bytes / bitrateBps * 1000.0);
+        return (int)(bytes / _bitrateBytesPerSec * 1000.0);
     }
 
     /// <summary>
     /// Calculates adaptive target buffer size based on RTT and available bandwidth.
     /// High RTT increases the target, while low bandwidth caps unnecessary buffer bloat.
     /// </summary>
-    private int GetAdaptiveTargetBufferMs()
+    private int GetAdaptiveTargetBufferMs(double avgLatencyMs, double bw)
     {
-        double avgLatencyMs;
-        double bw;
-
-        lock (_latencyLock)
-        {
-            avgLatencyMs = GetAverageLatencyInternal();
-            bw = _estimatedBandwidthBytesPerSec;
-        }
-
         int target = _config.TargetBufferMs;
 
         if (avgLatencyMs > 3000) target = Math.Min(target * 4, 45_000);
@@ -738,8 +735,7 @@ internal sealed partial class CachingStreamSource : IAudioSource
 
         if (bw > 0)
         {
-            double bitrateBps = Math.Max(1, _bitrate) * 1000.0 / 8.0;
-            double widthRatio = bw / bitrateBps;
+            double widthRatio = bw / _bitrateBytesPerSec;
 
             if (widthRatio < 2.0) target = Math.Min(target, 8_000);
             else if (widthRatio < 3.0) target = Math.Min(target, 12_000);
@@ -782,8 +778,7 @@ internal sealed partial class CachingStreamSource : IAudioSource
             _ => 128 * 1024
         };
 
-        double bitrateBps = Math.Max(1, _bitrate) * 1000.0 / 8.0;
-        int byTime = (int)Math.Ceiling(bitrateBps * desiredMs / 1000.0);
+        int byTime = (int)Math.Ceiling(_bitrateBytesPerSec * desiredMs / 1000.0);
         int required = Math.Max(_requestAlignmentBytes * 2, AlignUp(byTime, _requestAlignmentBytes));
         required = Math.Clamp(required, minClamp, maxClamp);
 
@@ -826,17 +821,9 @@ internal sealed partial class CachingStreamSource : IAudioSource
     /// </remarks>
     private int ComputeAdaptiveSeekCriticalTimeoutMs(int expectedBytes)
     {
-        double avgLatencyMs;
-        double bw;
+        ReadNetworkMetricsSnapshot(out double avgLatencyMs, out double bw);
 
-        lock (_latencyLock)
-        {
-            avgLatencyMs = GetAverageLatencyInternal();
-            bw = _estimatedBandwidthBytesPerSec;
-        }
-
-        double bitrateBps = Math.Max(1, _bitrate) * 1000.0 / 8.0;
-        double fallbackBps = Math.Max(16 * 1024, bitrateBps * 2.0);
+        double fallbackBps = Math.Max(16 * 1024, _bitrateBytesPerSec * 2.0);
         double effectiveBps = bw > 0 ? Math.Max(bw * 0.35, fallbackBps) : fallbackBps;
 
         double transferMs = expectedBytes / effectiveBps * 1000.0;
@@ -1052,7 +1039,7 @@ internal sealed partial class CachingStreamSource : IAudioSource
 
         lock (_continuationLock)
         {
-            if (!string.IsNullOrWhiteSpace(_currentUrl))
+            if (_disposed || !string.IsNullOrWhiteSpace(_urlState.Url))
                 return false;
 
             if (!IsUrlVariantCompatible(url, out string? rejectReason))
@@ -1061,7 +1048,14 @@ internal sealed partial class CachingStreamSource : IAudioSource
                 return false;
             }
 
-            _currentUrl = url;
+            lock (_epochLock)
+            {
+                if (_disposed || !string.IsNullOrWhiteSpace(_urlState.Url))
+                    return false;
+
+                _urlState = new UrlSnapshot(url, _urlState.Generation + 1);
+            }
+
             pendingTcs = _continuationUrlTcs;
             _continuationUrlTcs = null;
         }
@@ -1093,7 +1087,12 @@ internal sealed partial class CachingStreamSource : IAudioSource
             return false;
         }
 
-        _currentUrl = newUrl;
+        lock (_epochLock)
+        {
+            if (_disposed) return false;
+            if (!string.Equals(_urlState.Url, newUrl, StringComparison.Ordinal))
+                _urlState = new UrlSnapshot(newUrl, _urlState.Generation + 1);
+        }
         Volatile.Write(ref _consecutive403Count, 0);
 
         _cacheEntry?.OriginalUrl = newUrl;

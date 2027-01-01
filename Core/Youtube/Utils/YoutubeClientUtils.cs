@@ -37,14 +37,59 @@ internal static class YoutubeClientUtils
 
 	private static string _visitorData = DefaultVisitorData;
 	private static long _lastFailedFetchTick;
+	private static long _visitorDataGeneration;
 	private static Task<string>? _fetchTask;
+	private static string _guestVisitorData = DefaultVisitorData;
+	private static long _lastGuestFailedFetchTick;
+	private static long _guestVisitorDataGeneration;
+	private static Task<string>? _guestFetchTask;
 	private static CookieAuthService? _authService;
 	private static Func<HttpClient>? _httpClientProvider;
 	private static Func<bool>? _vpnActiveCheck;
 	private static readonly Lock _visitorDataLock = new();
+	private static readonly Lock _guestVisitorDataLock = new();
 
 	private const string InvariantHlJson = "\"en\"";
 	private const string InvariantGlJson = "\"US\"";
+
+	/// <summary>
+	/// Declarative capability profile for an InnerTube player client.
+	/// Single source of truth replacing scattered client-name switches.
+	/// </summary>
+	internal readonly record struct ClientCapabilities(
+		bool IsGuest,
+		bool UsesPerClientCooldown,
+		bool SkipPoToken,
+		bool RequiresNTokenDecryption,
+		bool RequiresSts,
+		bool SetsVisitorDataOption);
+
+	private const string YoutubeReferer = YoutubeHttpHandler.YoutubeOrigin + "/";
+	private const string MusicReferer = YoutubeHttpHandler.MusicOrigin + "/";
+
+	/// <summary>
+	/// Returns the capability descriptor for an InnerTube player client.
+	/// </summary>
+	internal static ClientCapabilities GetClientCapabilities(string clientName) => clientName switch
+	{
+		YoutubeClientNames.WebRemix => new(IsGuest: false, UsesPerClientCooldown: false, SkipPoToken: false, RequiresNTokenDecryption: true, RequiresSts: true, SetsVisitorDataOption: true),
+		YoutubeClientNames.Web => new(IsGuest: false, UsesPerClientCooldown: false, SkipPoToken: false, RequiresNTokenDecryption: true, RequiresSts: true, SetsVisitorDataOption: true),
+		YoutubeClientNames.TvSamsung => new(IsGuest: true, UsesPerClientCooldown: true, SkipPoToken: true, RequiresNTokenDecryption: true, RequiresSts: true, SetsVisitorDataOption: true),
+		YoutubeClientNames.VisionOs => new(IsGuest: true, UsesPerClientCooldown: true, SkipPoToken: true, RequiresNTokenDecryption: false, RequiresSts: false, SetsVisitorDataOption: false),
+		YoutubeClientNames.AndroidVr => new(IsGuest: true, UsesPerClientCooldown: true, SkipPoToken: true, RequiresNTokenDecryption: false, RequiresSts: false, SetsVisitorDataOption: false),
+		YoutubeClientNames.Tv => new(IsGuest: true, UsesPerClientCooldown: false, SkipPoToken: false, RequiresNTokenDecryption: true, RequiresSts: true, SetsVisitorDataOption: false),
+		YoutubeClientNames.Ios or YoutubeClientNames.AndroidMusic or YoutubeClientNames.AndroidTestSuite =>
+			new(IsGuest: true, UsesPerClientCooldown: false, SkipPoToken: false, RequiresNTokenDecryption: false, RequiresSts: false, SetsVisitorDataOption: false),
+		_ => default
+	};
+
+	/// <summary>
+	/// Returns <c>true</c> for guest/unauthenticated player clients that must never receive
+	/// authenticated cookies or account-bound <see cref="VisitorData"/>.
+	/// </summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static bool IsGuestStreamClient(string clientName) =>
+		GetClientCapabilities(clientName).IsGuest;
 
 	/// <summary>
 	/// Indicates whether a VPN/TUN route is active according to the network manager.
@@ -64,8 +109,19 @@ internal static class YoutubeClientUtils
 		_vpnActiveCheck = vpnActiveCheck;
 	}
 
+	internal static (CookieAuthService? Auth, Func<HttpClient>? HttpProvider, Func<bool>? VpnCheck) CaptureProvidersForTest() =>
+		(_authService, _httpClientProvider, _vpnActiveCheck);
+
+	internal static void RestoreProvidersForTest(
+		(CookieAuthService? Auth, Func<HttpClient>? HttpProvider, Func<bool>? VpnCheck) snapshot)
+	{
+		_authService = snapshot.Auth;
+		_httpClientProvider = snapshot.HttpProvider;
+		_vpnActiveCheck = snapshot.VpnCheck;
+	}
+
 	/// <summary>
-	/// Unified, globally synchronized VisitorData token for all YouTube clients.
+	/// Unified, globally synchronized VisitorData token for authenticated web YouTube clients.
 	/// Prevents duplicate network requests to sw.js_data on hot playback paths.
 	/// </summary>
 	public static string VisitorData
@@ -79,6 +135,48 @@ internal static class YoutubeClientUtils
 				_visitorData = value;
 				_lastFailedFetchTick = 0;
 			}
+		}
+	}
+
+	/// <summary>
+	/// Isolated anonymous VisitorData token for guest stream clients (VISIONOS, TVHTML5, ANDROID_VR, etc.).
+	/// Never populated from authenticated cookies so account A/B experiments (e.g. SABR/fexp 60s cutoff)
+	/// cannot leak into guest playback URLs.
+	/// </summary>
+	public static string GuestVisitorData
+	{
+		get { lock (_guestVisitorDataLock) return _guestVisitorData; }
+		set
+		{
+			if (string.IsNullOrWhiteSpace(value)) return;
+			lock (_guestVisitorDataLock)
+			{
+				_guestVisitorData = value;
+				_lastGuestFailedFetchTick = 0;
+			}
+		}
+	}
+
+	/// <summary>
+	/// Resets both authenticated and guest VisitorData caches and clears any in-flight fetches.
+	/// Call on account transition, network rebuild, or route change.
+	/// </summary>
+	public static void InvalidateVisitorData()
+	{
+		lock (_visitorDataLock)
+		{
+			_visitorDataGeneration++;
+			_visitorData = DefaultVisitorData;
+			_lastFailedFetchTick = 0;
+			_fetchTask = null;
+		}
+
+		lock (_guestVisitorDataLock)
+		{
+			_guestVisitorDataGeneration++;
+			_guestVisitorData = DefaultVisitorData;
+			_lastGuestFailedFetchTick = 0;
+			_guestFetchTask = null;
 		}
 	}
 
@@ -112,8 +210,38 @@ internal static class YoutubeClientUtils
 				return ct.CanBeCanceled ? activeTask.WaitAsync(ct) : activeTask;
 
 			// Replace completed task (including faulted/cancelled) with a new one
-			_fetchTask = FetchVisitorDataInternalAsync(CancellationToken.None);
+			long expectedGen = _visitorDataGeneration;
+			_fetchTask = FetchVisitorDataInternalAsync(expectedGen, CancellationToken.None);
 			return ct.CanBeCanceled ? _fetchTask.WaitAsync(ct) : _fetchTask;
+		}
+	}
+
+	/// <summary>
+	/// Ensures the presence of a fresh anonymous VisitorData token fetched without cookies.
+	/// </summary>
+	/// <remarks>
+	/// Concurrent callers (including concurrent <paramref name="forceRefresh"/> requests) share the single in-flight fetch.
+	/// </remarks>
+	/// <param name="forceRefresh">Forces a refresh even if a cached anonymous token exists.</param>
+	/// <param name="ct">Cancellation token for waiting.</param>
+	public static Task<string> EnsureGuestVisitorDataAsync(bool forceRefresh = false, CancellationToken ct = default)
+	{
+		lock (_guestVisitorDataLock)
+		{
+			if (!forceRefresh && !string.Equals(_guestVisitorData, DefaultVisitorData, StringComparison.Ordinal))
+				return Task.FromResult(_guestVisitorData);
+
+			long now = Environment.TickCount64;
+			if (!forceRefresh && _lastGuestFailedFetchTick != 0 && (now - _lastGuestFailedFetchTick) < VisitorDataFailureCooldownMs)
+				return Task.FromResult(_guestVisitorData);
+
+			// Share any active in-flight fetch even for concurrent forceRefresh callers.
+			if (_guestFetchTask is { IsCompleted: false } activeTask)
+				return ct.CanBeCanceled ? activeTask.WaitAsync(ct) : activeTask;
+
+			long expectedGen = _guestVisitorDataGeneration;
+			_guestFetchTask = FetchGuestVisitorDataInternalAsync(expectedGen, CancellationToken.None);
+			return ct.CanBeCanceled ? _guestFetchTask.WaitAsync(ct) : _guestFetchTask;
 		}
 	}
 
@@ -130,12 +258,12 @@ internal static class YoutubeClientUtils
 			{
 				Version = System.Net.HttpVersion.Version11 // Exclude slow HTTP/3 UDP handshakes at startup
 			};
-			request.Headers.UserAgent.ParseAdd(UaWeb);
-			request.Headers.Add("Referer", YoutubeHttpHandler.YoutubeOrigin + "/");
+			request.Headers.TryAddWithoutValidation("User-Agent", UaWeb);
+			request.Headers.TryAddWithoutValidation("Referer", YoutubeReferer);
 
 			if (!string.IsNullOrEmpty(cookiesHeader))
 			{
-				request.Headers.Add("Cookie", cookiesHeader);
+				request.Headers.TryAddWithoutValidation("Cookie", cookiesHeader);
 			}
 
 			using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -175,32 +303,81 @@ internal static class YoutubeClientUtils
 		}
 	}
 
-	private static async Task<string> FetchVisitorDataInternalAsync(CancellationToken ct)
+	private static async Task<string> FetchVisitorDataInternalAsync(long expectedGeneration, CancellationToken ct)
 	{
 		var auth = _authService;
 		long? generation = auth?.SessionGeneration;
+		long expectedGuestGen;
+		lock (_guestVisitorDataLock)
+			expectedGuestGen = _guestVisitorDataGeneration;
+
 		var cookies = auth?.GetCookieHeader();
 		var (visitorData, setCookies, isSuccess) = await FetchSwDataAsync(cookies, ct).ConfigureAwait(false);
 
 		if (isSuccess && !string.IsNullOrWhiteSpace(visitorData))
 		{
+			lock (_visitorDataLock)
+			{
+				if (_visitorDataGeneration != expectedGeneration)
+					return _visitorData;
+
+				_visitorData = visitorData;
+				_lastFailedFetchTick = 0;
+			}
+
 			if (setCookies != null && auth != null)
 			{
 				auth.UpdateCookies(setCookies, generation, out _);
 			}
 
-			lock (_visitorDataLock)
+			// Avoid a duplicate anonymous /sw.js_data fetch when the session itself is unauthenticated.
+			if (string.IsNullOrEmpty(cookies))
 			{
-				_visitorData = visitorData;
-				_lastFailedFetchTick = 0;
+				lock (_guestVisitorDataLock)
+				{
+					if (_guestVisitorDataGeneration == expectedGuestGen
+						&& string.Equals(_guestVisitorData, DefaultVisitorData, StringComparison.Ordinal))
+					{
+						_guestVisitorData = visitorData;
+						_lastGuestFailedFetchTick = 0;
+					}
+				}
 			}
+
 			return visitorData;
 		}
 
 		lock (_visitorDataLock)
 		{
-			_lastFailedFetchTick = Environment.TickCount64;
+			if (_visitorDataGeneration == expectedGeneration)
+				_lastFailedFetchTick = Environment.TickCount64;
 			return _visitorData;
+		}
+	}
+
+	private static async Task<string> FetchGuestVisitorDataInternalAsync(long expectedGeneration, CancellationToken ct)
+	{
+		// Strictly anonymous: never send cookies or persist Set-Cookie headers.
+		var (visitorData, _, isSuccess) = await FetchSwDataAsync(cookiesHeader: null, ct).ConfigureAwait(false);
+
+		if (isSuccess && !string.IsNullOrWhiteSpace(visitorData))
+		{
+			lock (_guestVisitorDataLock)
+			{
+				if (_guestVisitorDataGeneration != expectedGeneration)
+					return _guestVisitorData;
+
+				_guestVisitorData = visitorData;
+				_lastGuestFailedFetchTick = 0;
+			}
+			return visitorData;
+		}
+
+		lock (_guestVisitorDataLock)
+		{
+			if (_guestVisitorDataGeneration == expectedGeneration)
+				_lastGuestFailedFetchTick = Environment.TickCount64;
+			return _guestVisitorData;
 		}
 	}
 
@@ -328,23 +505,23 @@ internal static class YoutubeClientUtils
 	/// </summary>
 	public static void ConfigurePlayerRequest(HttpRequestMessage request, string clientName, string? visitorData = null)
 	{
-		request.Headers.Add("User-Agent", GetUserAgentForClient(clientName));
+		request.Headers.TryAddWithoutValidation("User-Agent", GetUserAgentForClient(clientName));
 
-		(string origin, string name, string version)? webProfile = clientName switch
+		(string origin, string referer, string name, string version)? webProfile = clientName switch
 		{
-			YoutubeClientNames.Web => (YoutubeHttpHandler.YoutubeOrigin, YoutubeHttpHandler.WebClientName, YoutubeHttpHandler.WebClientVersion),
-			YoutubeClientNames.WebRemix => (YoutubeHttpHandler.MusicOrigin, YoutubeHttpHandler.MusicClientName, YoutubeHttpHandler.MusicClientVersion),
-			YoutubeClientNames.TvSamsung => (YoutubeHttpHandler.YoutubeOrigin, YoutubeHttpHandler.TvClientName, YoutubeHttpHandler.TvClientVersion),
+			YoutubeClientNames.Web => (YoutubeHttpHandler.YoutubeOrigin, YoutubeReferer, YoutubeHttpHandler.WebClientName, YoutubeHttpHandler.WebClientVersion),
+			YoutubeClientNames.WebRemix => (YoutubeHttpHandler.MusicOrigin, MusicReferer, YoutubeHttpHandler.MusicClientName, YoutubeHttpHandler.MusicClientVersion),
+			YoutubeClientNames.TvSamsung => (YoutubeHttpHandler.YoutubeOrigin, YoutubeReferer, YoutubeHttpHandler.TvClientName, YoutubeHttpHandler.TvClientVersion),
 			_ => null
 		};
 
-		if (webProfile is var (origin, name, version))
+		if (webProfile is var (origin, referer, name, version))
 		{
 			request.Headers.TryAddWithoutValidation("Origin", origin);
-			request.Headers.Add("Referer", origin + "/");
-			request.Headers.Add("X-YouTube-Client-Name", name);
-			request.Headers.Add("X-YouTube-Client-Version", version);
-			request.Headers.Add("X-Goog-Api-Format-Version", YoutubeHttpHandler.ApiFormatVersion);
+			request.Headers.TryAddWithoutValidation("Referer", referer);
+			request.Headers.TryAddWithoutValidation("X-YouTube-Client-Name", name);
+			request.Headers.TryAddWithoutValidation("X-YouTube-Client-Version", version);
+			request.Headers.TryAddWithoutValidation("X-Goog-Api-Format-Version", YoutubeHttpHandler.ApiFormatVersion);
 			if (!string.IsNullOrEmpty(visitorData))
 			{
 				request.Headers.Remove("X-Goog-Visitor-Id");
@@ -425,8 +602,8 @@ internal static class YoutubeClientUtils
 						"androidSdkVersion": "32",
 						"platform": "MOBILE",
 						"visitorData": {{vdJson}},
-						"hl": "en",
-						"gl": "US",
+						"hl": {{InvariantHlJson}},
+						"gl": {{InvariantGlJson}},
 						"utcOffsetMinutes": 0
 					}
 				}
@@ -564,9 +741,9 @@ internal static class YoutubeClientUtils
 	}
 
 	/// <summary>
-	/// Returns the User-Agent for a specific client.
+	/// Returns the User-Agent for a specific client without allocating on canonical or mixed-case names.
 	/// </summary>
-	public static string GetUserAgentForClient(string clientName) => clientName.ToUpperInvariant() switch
+	public static string GetUserAgentForClient(string clientName) => clientName switch
 	{
 		YoutubeClientNames.WebRemix => UaWebRemix,
 		YoutubeClientNames.TvSamsung => UaTvSamsung,
@@ -576,8 +753,21 @@ internal static class YoutubeClientUtils
 		YoutubeClientNames.Web => UaWeb,
 		YoutubeClientNames.Ios => UaIos,
 		YoutubeClientNames.Tv => UaTv,
-		_ => UaWebRemix
+		_ => ResolveUserAgentCaseInsensitive(clientName)
 	};
+
+	private static string ResolveUserAgentCaseInsensitive(string clientName)
+	{
+		if (clientName.Equals(YoutubeClientNames.WebRemix, StringComparison.OrdinalIgnoreCase)) return UaWebRemix;
+		if (clientName.Equals(YoutubeClientNames.TvSamsung, StringComparison.OrdinalIgnoreCase)) return UaTvSamsung;
+		if (clientName.Equals(YoutubeClientNames.VisionOs, StringComparison.OrdinalIgnoreCase)) return UaVisionOs;
+		if (clientName.Equals(YoutubeClientNames.AndroidVr, StringComparison.OrdinalIgnoreCase)) return UaVr;
+		if (clientName.Equals(YoutubeClientNames.AndroidMusic, StringComparison.OrdinalIgnoreCase)) return UaAndroidMusic;
+		if (clientName.Equals(YoutubeClientNames.Web, StringComparison.OrdinalIgnoreCase)) return UaWeb;
+		if (clientName.Equals(YoutubeClientNames.Ios, StringComparison.OrdinalIgnoreCase)) return UaIos;
+		if (clientName.Equals(YoutubeClientNames.Tv, StringComparison.OrdinalIgnoreCase)) return UaTv;
+		return UaWebRemix;
+	}
 
 	/// <summary>
 	/// High-performance duration parser for YouTube media files.

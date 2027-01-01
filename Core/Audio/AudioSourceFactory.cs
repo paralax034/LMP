@@ -95,7 +95,7 @@ public static class AudioSourceFactory
     /// <summary>
     /// Updates the streaming configuration.
     /// </summary>
-    private static bool _isConfigInitialized;
+    private static volatile bool _isConfigInitialized;
 
     internal static void SetStreamingConfig(StreamingConfig config)
     {

@@ -103,29 +103,41 @@ internal sealed partial class CachingStreamSource
     }
 
     /// <summary>
-    /// Registers a download candidate in the active registry or returns
-    /// an existing overlapping download (dedup).
+    /// Atomically checks for an overlapping active download and registers a new descriptor
+    /// only when none exists, avoiding wasted <see cref="Lazy{T}"/> and closure allocations on contention.
     /// </summary>
-    /// <param name="candidate">Candidate to register.</param>
-    /// <returns>
-    /// Returns <paramref name="candidate"/> if registration succeeded;
-    /// otherwise, an existing download overlapping the same range.
-    /// </returns>
-    private ActiveRangeDownload RegisterOrGetActiveDownload(ActiveRangeDownload candidate)
+    private ActiveRangeDownload GetOrRegisterActiveDownload(
+        DownloadPlan plan,
+        bool isCritical,
+        CancellationToken ct,
+        out bool isOwner)
     {
-        long candidateEnd = candidate.EndExclusive;
+        long candidateEnd = plan.Start + plan.Length;
         lock (_activeDownloadsLock)
         {
             foreach (var current in _activeDownloads.Values)
             {
-                if (candidate.Start < current.EndExclusive && candidateEnd > current.Start)
+                if (plan.Start < current.EndExclusive && candidateEnd > current.Start)
+                {
+                    isOwner = false;
                     return current;
+                }
             }
 
-            if (_activeDownloads.TryGetValue(candidate.Start, out var sameStart))
+            if (_activeDownloads.TryGetValue(plan.Start, out var sameStart))
+            {
+                isOwner = false;
                 return sameStart;
+            }
 
-            _activeDownloads.Add(candidate.Start, candidate);
+            ActiveRangeDownload? candidate = null;
+            var ownerLazy = new Lazy<Task<RangeDownloadResult>>(
+                () => DownloadRangeCoreAsync(plan, candidate!, ct),
+                LazyThreadSafetyMode.ExecutionAndPublication);
+
+            candidate = new ActiveRangeDownload(plan.Start, plan.Length, isCritical, ownerLazy);
+            _activeDownloads.Add(plan.Start, candidate);
+            isOwner = true;
             return candidate;
         }
     }

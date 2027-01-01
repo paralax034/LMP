@@ -18,23 +18,53 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
     private static readonly SemaphoreSlim _requestThrottle = new(1, 1);
     private static readonly Lock _stateLock = new();
 
+    private enum GuestCooldownReason
+    {
+        BotDetection,
+        ReloadRequired
+    }
+
     /// <summary>
-    /// Per-client BotDetection failures for guest/unauthenticated fallback clients
+    /// Per-client cooldown failures for guest/unauthenticated fallback clients
     /// (ANDROID_VR, TVHTML5, VISIONOS). Avoids wasting RTT and global throttle sleep
-    /// on clients consistently rejected on VPN exit nodes.
+    /// on clients consistently rejected on VPN exit nodes or returning reload errors.
     /// Reset on a successful response for that client or explicit call to <see cref="ResetBotDetectionState"/>.
     /// </summary>
-    private static readonly Dictionary<string, (int Count, DateTime LastUtc)> _guestClientBotDetections =
+    private static readonly Dictionary<string, (int Count, DateTime LastUtc, int CooldownSeconds, GuestCooldownReason Reason)> _guestClientBotDetections =
         new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Snapshot count of entries in <see cref="_guestClientBotDetections"/>, updated under <see cref="_stateLock"/>.</summary>
+    private static int _activeGuestCooldownCount;
 
     /// <summary>Quarantine duration for guest clients after BotDetection (2 hours, reset on network/account change).</summary>
     private const int GuestClientCooldownSeconds = 7_200;
 
+    /// <summary>Quarantine duration for guest clients returning "The page needs to be reloaded." (15 minutes).</summary>
+    private const int GuestClientReloadCooldownSeconds = 900;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsGuestBotCooldownClient(string clientName) =>
-        clientName is YoutubeClientNames.AndroidVr
-            or YoutubeClientNames.TvSamsung
-            or YoutubeClientNames.VisionOs;
+        YoutubeClientUtils.GetClientCapabilities(clientName).UsesPerClientCooldown;
+
+    private static void RecordGuestClientCooldown(string clientName, GuestCooldownReason reason)
+    {
+        int cooldownSeconds = reason == GuestCooldownReason.ReloadRequired
+            ? GuestClientReloadCooldownSeconds
+            : GuestClientCooldownSeconds;
+
+        int count;
+        lock (_stateLock)
+        {
+            count = _guestClientBotDetections.TryGetValue(clientName, out var prev)
+                ? prev.Count + 1
+                : 1;
+            _guestClientBotDetections[clientName] = (count, DateTime.UtcNow, cooldownSeconds, reason);
+            Volatile.Write(ref _activeGuestCooldownCount, _guestClientBotDetections.Count);
+        }
+
+        string label = reason == GuestCooldownReason.ReloadRequired ? "rejected with reload error" : "hit bot detection";
+        Log.Warn($"[VideoController] {clientName} {label} ({count}). Entering {cooldownSeconds}s cooldown.");
+    }
 
     /// <summary>Consecutive BotDetection error threshold to trigger a global cooldown.</summary>
     private const int BotDetectionCooldownThreshold = 3;
@@ -85,6 +115,7 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
         {
             _consecutiveFailures = 0;
             _guestClientBotDetections.Clear();
+            Volatile.Write(ref _activeGuestCooldownCount, 0);
             _lastBotDetection = DateTime.MinValue;
             Log.Info("[VideoController] Bot detection state reset");
         }
@@ -177,9 +208,13 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
 
         Log.Info($"GetPlayerResponse START ({clientName}): {videoId}");
 
-        var visitorData = await YoutubeClientUtils.EnsureVisitorDataAsync(ct: cancellationToken).ConfigureAwait(false);
+        var caps = YoutubeClientUtils.GetClientCapabilities(clientName);
+        bool isMobileClient = caps.IsGuest;
+        var visitorData = await (isMobileClient
+            ? YoutubeClientUtils.EnsureGuestVisitorDataAsync(ct: cancellationToken)
+            : YoutubeClientUtils.EnsureVisitorDataAsync(ct: cancellationToken)).ConfigureAwait(false);
 
-        if (signatureTimestamp == null && clientName is YoutubeClientNames.Web or YoutubeClientNames.WebRemix or YoutubeClientNames.Tv or YoutubeClientNames.TvSamsung)
+        if (signatureTimestamp == null && caps.RequiresSts)
         {
             signatureTimestamp = await ResolveSignatureTimestampAsync(cancellationToken);
         }
@@ -191,21 +226,12 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
 
         // The player strictly requires invariant English for deterministic parsing
         // of publish dates ("3 days ago") and textual block reasons (Bot Detection / Age Gate).
-        request.Headers.AcceptLanguage.Clear();
-        request.Headers.AcceptLanguage.ParseAdd(YoutubeHttpHandler.InvariantAcceptLanguage);
-
-        bool isMobileClient = clientName is YoutubeClientNames.AndroidVr or
-                              YoutubeClientNames.AndroidMusic or
-                              YoutubeClientNames.Ios or
-                              YoutubeClientNames.VisionOs or
-                              YoutubeClientNames.TvSamsung or
-                              YoutubeClientNames.Tv or
-                              YoutubeClientNames.AndroidTestSuite;
+        request.Headers.Remove("Accept-Language");
+        request.Headers.TryAddWithoutValidation("Accept-Language", YoutubeHttpHandler.InvariantAcceptLanguage);
 
         request.Options.Set(YoutubeHttpHandler.IsPlayerContext, true);
         request.Options.Set(YoutubeHttpHandler.IsMobileClient, isMobileClient);
-        if (!string.IsNullOrEmpty(visitorData)
-            && clientName is YoutubeClientNames.Web or YoutubeClientNames.WebRemix or YoutubeClientNames.TvSamsung)
+        if (!string.IsNullOrEmpty(visitorData) && caps.SetsVisitorDataOption)
         {
             request.Options.Set(YoutubeHttpHandler.VisitorDataKey, visitorData);
         }
@@ -219,7 +245,6 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
                     request,
                     HttpCompletionOption.ResponseHeadersRead,
                     cancellationToken).ConfigureAwait(false);
-        var content = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -238,7 +263,9 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
             throw new YoutubeExplodeException($"HTTP {response.StatusCode} for client {clientName}");
         }
 
-        var playerResponse = PlayerResponse.Parse(content);
+        await using var responseStream = await response.Content
+            .ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        var playerResponse = await PlayerResponse.ParseAsync(responseStream, cancellationToken).ConfigureAwait(false);
 
         // Bot detection tracking BEFORE LoginRequired
         // Ensures _consecutiveFailures is incremented for LOGIN_REQUIRED + "bot"
@@ -354,6 +381,14 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
     #region Bot Detection Tracking
 
     /// <summary>
+    /// Checks whether a player error indicates the client itself needs reloading (e.g. TVHTML5 "The page needs to be reloaded.").
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool IsClientReloadRejection(string? error) =>
+        !string.IsNullOrEmpty(error)
+        && error.AsSpan().Contains("page needs to be reloaded".AsSpan(), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Checks whether a player error message indicates Bot Detection.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -370,9 +405,9 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
 
     private static void TrackBotDetection(PlayerResponse response, string clientName)
     {
-        // Guest/unauthenticated clients (ANDROID_VR, TVHTML5, VISIONOS) have their own per-client
-        // cooldowns. Never inflate global throttling because of them, otherwise WEB_REMIX sleeps 300-900 ms.
-        if (IsGuestBotCooldownClient(clientName))
+        // Guest/unauthenticated clients must never inflate global throttling,
+        // otherwise WEB_REMIX sleeps 300-900 ms because of an unauthenticated fallback.
+        if (YoutubeClientUtils.GetClientCapabilities(clientName).IsGuest)
             return;
 
         if (IsBotDetectionResponse(response))
@@ -408,6 +443,9 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsBotDetectionResponse(PlayerResponse response)
     {
+        if (response.IsLoginRequired)
+            return response.LoginRequiredReason == LoginRequiredReason.BotDetection;
+
         return IsBotDetectionError(response.PlayabilityError);
     }
 
@@ -459,7 +497,7 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
 
         if (hasExcludedClients)
             Log.Info($"[VideoController] [{videoId}] CDN-403 fallback order: {string.Join(" -> ", clients)}");
-        var errors = new List<string>();
+        List<string>? errors = null;
         var allBotDetection = true;
         bool hasLoginRequired = false;
         LoginRequiredException? loginException = null;
@@ -469,26 +507,34 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
 
         foreach (var clientName in clients)
         {
-            // Skip guest clients already in BotDetection cooldown for this session.
+            // Skip guest clients already in BotDetection or reload cooldown for this session.
+            bool isCooldownClient = IsGuestBotCooldownClient(clientName);
             int remainingSec = 0;
-            if (IsGuestBotCooldownClient(clientName))
+            bool isReloadCooldown = false;
+            if (isCooldownClient && Volatile.Read(ref _activeGuestCooldownCount) > 0)
             {
                 lock (_stateLock)
                 {
                     if (_guestClientBotDetections.TryGetValue(clientName, out var entry))
                     {
                         double elapsedSec = (DateTime.UtcNow - entry.LastUtc).TotalSeconds;
-                        if (elapsedSec < GuestClientCooldownSeconds)
-                            remainingSec = GuestClientCooldownSeconds - (int)elapsedSec;
+                        if (elapsedSec < entry.CooldownSeconds)
+                        {
+                            remainingSec = entry.CooldownSeconds - (int)elapsedSec;
+                            isReloadCooldown = entry.Reason == GuestCooldownReason.ReloadRequired;
+                        }
                     }
                 }
             }
 
             if (remainingSec > 0)
             {
-                Log.Debug($"[VideoController] [{videoId}] {clientName} skipped (BotDetection active, {remainingSec}s cooldown remaining)");
-                errors.Add($"{clientName}: SKIPPED_BOT_DETECTION_COOLDOWN");
+                Log.Debug($"[VideoController] [{videoId}] {clientName} skipped ({(isReloadCooldown ? "ReloadCooldown" : "BotDetection")} active, {remainingSec}s cooldown remaining)");
+                (errors ??= []).Add(isReloadCooldown
+                    ? $"{clientName}: SKIPPED_RELOAD_COOLDOWN"
+                    : $"{clientName}: SKIPPED_BOT_DETECTION_COOLDOWN");
                 hasNonNetworkFailure = true;
+                if (isReloadCooldown) allBotDetection = false;
                 continue;
             }
 
@@ -499,12 +545,14 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
                 if (response.IsPlayable && HasPlayableAudioStream(response))
                 {
                     // Successful guest response — clear its per-client cooldown.
-                    if (IsGuestBotCooldownClient(clientName))
+                    if (isCooldownClient && Volatile.Read(ref _activeGuestCooldownCount) > 0)
                     {
                         bool cleared;
                         lock (_stateLock)
                         {
                             cleared = _guestClientBotDetections.Remove(clientName);
+                            if (cleared)
+                                Volatile.Write(ref _activeGuestCooldownCount, _guestClientBotDetections.Count);
                         }
                         if (cleared)
                             Log.Debug($"[VideoController] {clientName} bot detection counter reset on success");
@@ -516,7 +564,13 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
 
                 var error = response.PlayabilityError ?? (response.IsPlayable ? "No playable audio streams (SABR-only)" : "Not playable");
                 Log.Warn($"[VideoController] [{videoId}] {clientName}: {error}");
-                errors.Add($"{clientName}: {error}");
+                (errors ??= []).Add($"{clientName}: {error}");
+
+                if (isCooldownClient && IsClientReloadRejection(error))
+                {
+                    RecordGuestClientCooldown(clientName, GuestCooldownReason.ReloadRequired);
+                    allBotDetection = false;
+                }
 
                 var reason = PlayabilityErrorClassifier.Classify(error, out _);
                 if (reason is StreamUnavailableReason.CopyrightBlocked or
@@ -538,20 +592,12 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
                 if (ex.Reason == LoginRequiredReason.BotDetection)
                 {
                     // Per-client BotDetection cooldown for guest fallback clients.
-                    if (IsGuestBotCooldownClient(clientName))
+                    if (isCooldownClient)
                     {
-                        int count;
-                        lock (_stateLock)
-                        {
-                            count = _guestClientBotDetections.TryGetValue(clientName, out var prev)
-                                ? prev.Count + 1
-                                : 1;
-                            _guestClientBotDetections[clientName] = (count, DateTime.UtcNow);
-                        }
-                        Log.Warn($"[VideoController] {clientName} hit bot detection ({count}). Entering {GuestClientCooldownSeconds}s cooldown.");
+                        RecordGuestClientCooldown(clientName, GuestCooldownReason.BotDetection);
                     }
 
-                    errors.Add($"{clientName}: BOT_DETECTION (LOGIN_REQUIRED)");
+                    (errors ??= []).Add($"{clientName}: BOT_DETECTION (LOGIN_REQUIRED)");
                 }
                 else
                 {
@@ -560,7 +606,7 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
                         hasLoginRequired = true;
                         loginException = ex;
                     }
-                    errors.Add($"{clientName}: LOGIN_REQUIRED ({ex.Reason})");
+                    (errors ??= []).Add($"{clientName}: LOGIN_REQUIRED ({ex.Reason})");
                     allBotDetection = false;
                 }
                 hasNonNetworkFailure = true;
@@ -568,7 +614,7 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
             catch (YoutubeNetworkException netEx)
             {
                 Log.Warn($"[VideoController] [{videoId}] {clientName} network error: {netEx.ErrorType} — {netEx.Message}");
-                errors.Add($"{clientName}: NETWORK_{netEx.ErrorType}");
+                (errors ??= []).Add($"{clientName}: NETWORK_{netEx.ErrorType}");
                 firstNetworkException ??= netEx;
                 allBotDetection = false;
             }
@@ -583,13 +629,13 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
                 if (classified is not null)
                 {
                     Log.Warn($"[VideoController] [{videoId}] {clientName} classified as network: {classified.ErrorType} — {ex.Message}");
-                    errors.Add($"{clientName}: NETWORK_{classified.ErrorType}");
+                    (errors ??= []).Add($"{clientName}: NETWORK_{classified.ErrorType}");
                     firstNetworkException ??= classified;
                 }
                 else
                 {
                     Log.Warn($"[VideoController] [{videoId}] {clientName} exception: {ex.Message}");
-                    errors.Add($"{clientName}: {ex.Message}");
+                    (errors ??= []).Add($"{clientName}: {ex.Message}");
                     hasNonNetworkFailure = true;
                 }
                 allBotDetection = false;
@@ -612,7 +658,7 @@ internal partial class VideoController(HttpClient http, PlayerContextManager pla
             throw loginException;
         }
 
-        var allErrors = string.Join("; ", errors);
+        var allErrors = errors is { Count: > 0 } ? string.Join("; ", errors) : "unknown";
 
         // 3. All clients are blocked by bot detection
         if (allBotDetection)

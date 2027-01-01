@@ -151,8 +151,9 @@ internal sealed partial class CachingStreamSource
         lock (_epochLock)
         {
             if (_disposed) return RefreshOutcome.NoUrl;
-            urlBefore = _currentUrl;
-            _currentUrl = newUrl;
+            urlBefore = _urlState.Url;
+            if (!string.Equals(urlBefore, newUrl, StringComparison.Ordinal))
+                _urlState = new UrlSnapshot(newUrl, _urlState.Generation + 1);
         }
 
         if (string.Equals(urlBefore, newUrl, StringComparison.Ordinal))
@@ -193,7 +194,7 @@ internal sealed partial class CachingStreamSource
     /// <returns>Remaining budget after consumption.</returns>
     private int SpendForbiddenRefreshBudget(RefreshOutcome outcome)
     {
-        _lastBudgetRefreshOutcome = outcome;
+        Volatile.Write(ref _lastBudgetRefreshOutcome, (int)outcome);
         return Interlocked.Increment(ref _forbiddenRefreshBudgetSpent);
     }
 
@@ -317,13 +318,17 @@ internal sealed partial class CachingStreamSource
     private async Task<RefreshOutcome> ExecuteRefreshAsync(CancellationToken ct)
     {
         // Cooldown: protection against refresh storms during concurrent 403s.
-        var elapsed = DateTime.UtcNow - _lastRefreshTime;
-        if (elapsed.TotalMilliseconds < _config.RefreshCooldownMs)
+        long lastRefreshTick = Volatile.Read(ref _lastRefreshTick);
+        if (lastRefreshTick != 0)
         {
-            int waitMs = _config.RefreshCooldownMs - (int)elapsed.TotalMilliseconds;
-            Log.Debug($"[CachingSource] [{_trackId}] Refresh cooldown: waiting {waitMs}ms");
-            if (!await ct.DelayNoThrowAsync(waitMs, continueOnCapturedContext: false).ConfigureAwait(false))
-                return RefreshOutcome.NoUrl;
+            long elapsedMs = Environment.TickCount64 - lastRefreshTick;
+            if (elapsedMs < _config.RefreshCooldownMs)
+            {
+                int waitMs = _config.RefreshCooldownMs - (int)elapsedMs;
+                Log.Debug($"[CachingSource] [{_trackId}] Refresh cooldown: waiting {waitMs}ms");
+                if (!await ct.DelayNoThrowAsync(waitMs, continueOnCapturedContext: false).ConfigureAwait(false))
+                    return RefreshOutcome.NoUrl;
+            }
         }
 
         // Cause is recorded before the request: a new URL resets the 403 counter.
@@ -332,7 +337,7 @@ internal sealed partial class CachingStreamSource
         Log.Info($"[CachingSource] [{_trackId}] Executing URL refresh ({(forbiddenDriven ? "HTTP 403" : "TTL")}).");
 
         RefreshOutcome outcome = await RefreshUrlAsync(ct).ConfigureAwait(false);
-        _lastRefreshTime = DateTime.UtcNow;
+        Volatile.Write(ref _lastRefreshTick, Environment.TickCount64);
 
         if (Volatile.Read(ref _permanentTerminalException) is { } terminal)
             throw terminal;
@@ -483,15 +488,29 @@ internal sealed partial class CachingStreamSource
             _continuationUrlTcs = null;
 
             if (_disposed) resolvedUrl = null;
-            if (!string.IsNullOrEmpty(resolvedUrl) && string.IsNullOrWhiteSpace(_currentUrl))
+            if (!string.IsNullOrEmpty(resolvedUrl) && string.IsNullOrWhiteSpace(_urlState.Url))
             {
                 if (IsUrlVariantCompatible(resolvedUrl, out string? rejectReason))
                 {
-                    _currentUrl = resolvedUrl;
+                    bool attached = false;
+                    lock (_epochLock)
+                    {
+                        if (_disposed)
+                        {
+                            resolvedUrl = null;
+                        }
+                        else if (string.IsNullOrWhiteSpace(_urlState.Url))
+                        {
+                            _urlState = new UrlSnapshot(resolvedUrl, _urlState.Generation + 1);
+                            attached = true;
+                        }
+                    }
 
-                    _cacheEntry?.OriginalUrl = resolvedUrl;
-
-                    Log.Info($"[CachingSource] [{_trackId}] Continuation URL resolved via single-flight");
+                    if (attached)
+                    {
+                        _cacheEntry?.OriginalUrl = resolvedUrl!;
+                        Log.Info($"[CachingSource] [{_trackId}] Continuation URL resolved via single-flight");
+                    }
                 }
                 else
                 {
@@ -590,7 +609,7 @@ internal sealed partial class CachingStreamSource
     private ChunkDownloadFatalException CreateForbiddenBudgetExhaustedException()
     {
         int spent = Volatile.Read(ref _forbiddenRefreshBudgetSpent);
-        RefreshOutcome last = _lastBudgetRefreshOutcome;
+        RefreshOutcome last = (RefreshOutcome)Volatile.Read(ref _lastBudgetRefreshOutcome);
         string cause = last switch
         {
             RefreshOutcome.NewUrl => "CDN rejected freshly issued stream URLs",
@@ -650,10 +669,37 @@ internal sealed partial class CachingStreamSource
 
     /// <summary>
     /// Appends YouTube-specific <c>rn</c> and <c>rbuf</c> parameters to the URL.
+    /// Uses a single-allocation fast path when neither parameter is already present.
     /// </summary>
-    private static string BuildYouTubeRangeUrl(string baseUrl, int rn)
+    internal static string BuildYouTubeRangeUrl(string baseUrl, int rn)
     {
-        string url = UrlEx.SetQueryParameter(baseUrl, "rn", rn.ToString());
+        var span = baseUrl.AsSpan();
+        if (span.Contains('?')
+            && !span.Contains("rn=".AsSpan(), StringComparison.Ordinal)
+            && !span.Contains("rbuf=".AsSpan(), StringComparison.Ordinal))
+        {
+            Span<char> rnBuf = stackalloc char[12];
+            if (rn.TryFormat(rnBuf, out int rnLen, provider: CultureInfo.InvariantCulture))
+            {
+                const string suffixPrefix = "&rn=";
+                const string suffixTail = "&rbuf=0";
+                int totalLen = baseUrl.Length + suffixPrefix.Length + rnLen + suffixTail.Length;
+                return string.Create(totalLen, (baseUrl, rn), static (dest, state) =>
+                {
+                    var (src, rnVal) = state;
+                    int pos = 0;
+                    src.AsSpan().CopyTo(dest);
+                    pos += src.Length;
+                    "&rn=".AsSpan().CopyTo(dest[pos..]);
+                    pos += 4;
+                    rnVal.TryFormat(dest[pos..], out int written, provider: CultureInfo.InvariantCulture);
+                    pos += written;
+                    "&rbuf=0".AsSpan().CopyTo(dest[pos..]);
+                });
+            }
+        }
+
+        string url = UrlEx.SetQueryParameter(baseUrl, "rn", rn.ToString(CultureInfo.InvariantCulture));
         url = UrlEx.SetQueryParameter(url, "rbuf", "0");
         return url;
     }

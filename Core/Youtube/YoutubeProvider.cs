@@ -52,6 +52,12 @@ public partial class YoutubeProvider : IDisposable
     private const long GlobalResetWindowMs = 60_000;
     private const int GlobalResetDistinctTrackThreshold = 3;
 
+    private readonly Dictionary<string, long> _webRemixForbiddenTracks = new(StringComparer.Ordinal);
+    private long _webRemixDemotedUntilTick;
+    private const long WebRemixDemotionWindowMs = 10 * 60_000;
+    private const long WebRemixDemotionDurationMs = 15 * 60_000;
+    private const int WebRemixDemotionTrackThreshold = 2;
+
     private Task? _initTask;
     private readonly Lock _initLock = new();
 
@@ -124,6 +130,8 @@ public partial class YoutubeProvider : IDisposable
 
         // VisitorData and BotDetection cooldown are tied to the network route/session; reset them during rebuild.
         _poTokenProvider?.Invalidate();
+        YoutubeClientUtils.InvalidateVisitorData();
+        ResetWebRemixCdnDemotion();
         VideoController.ResetBotDetectionState();
 
         var baseHttpClient = _networkManager.ApiClient;
@@ -140,7 +148,8 @@ public partial class YoutubeProvider : IDisposable
             _sigCipherDecryptor,
             isAuthenticatedCheck: () => AuthService?.IsAuthenticated ?? false,
             ownsHttpClient: true,
-            poTokenProvider: _poTokenProvider);
+            poTokenProvider: _poTokenProvider,
+            isWebRemixDemotedCheck: () => IsWebRemixDemoted);
 
         var oldClient = Interlocked.Exchange(ref _youtube, newClient);
         if (oldClient != null)
@@ -194,8 +203,19 @@ public partial class YoutubeProvider : IDisposable
             // Pre-warm DNS + TCP + TLS + HTTP/2 connection to music.youtube.com in parallel with VisitorData.
             _ = WarmMusicOriginAsync();
 
-            // Retrieve VisitorData taking cookies into account and protecting with a timeout
-            var visitorData = await YoutubeClientUtils.EnsureVisitorDataAsync().ConfigureAwait(false);
+            // Retrieve authenticated VisitorData and isolated anonymous GuestVisitorData (when signed in) in parallel.
+            string visitorData;
+            if (AuthService?.IsAuthenticated == true)
+            {
+                var authVdTask = YoutubeClientUtils.EnsureVisitorDataAsync();
+                var guestVdTask = YoutubeClientUtils.EnsureGuestVisitorDataAsync();
+                await Task.WhenAll(authVdTask, guestVdTask).ConfigureAwait(false);
+                visitorData = authVdTask.Result;
+            }
+            else
+            {
+                visitorData = await YoutubeClientUtils.EnsureVisitorDataAsync().ConfigureAwait(false);
+            }
 
             // Launch non-blocking background warmup for BotGuard (IntegrityToken with 12-hour TTL) and player STS,
             // so the user's first clicked track uses fast-mint (2 ms instead of ~900 ms).
@@ -716,9 +736,13 @@ public partial class YoutubeProvider : IDisposable
             // Prefer identical bytes for continuation. If absent, return a playable descriptor so
             // the engine can reopen the source rather than splicing it into the old container.
             var descriptor = SelectFromManifest(manifest, track.Id, requested, StreamSource.YouTubeApi,
-                requireExactFormat, expectedContentLength, expectedItag)
-                ?? SelectFromManifest(manifest, track.Id,
-                    StreamSelectionHint.FromTrack(track, _libraryService?.Settings.RememberTrackFormat == true), StreamSource.YouTubeApi);
+                requireExactFormat, expectedContentLength, expectedItag);
+            if (descriptor is null && (requireExactFormat || expectedContentLength > 0 || expectedItag > 0))
+            {
+                descriptor = SelectFromManifest(manifest, track.Id,
+                    StreamSelectionHint.FromTrack(track, _libraryService?.Settings.RememberTrackFormat == true),
+                    StreamSource.YouTubeApi);
+            }
             Log.Info($"[YouTube] RefreshStreamAsync YOUTUBE API ({audioStreams.Count} variants) -> {descriptor}");
             return descriptor;
         }
@@ -1755,7 +1779,7 @@ public partial class YoutubeProvider : IDisposable
         }
 
         _manifestRamCache[trackId] = manifest;
-        SessionCacheStore.RecordManifest(trackId, audioStreams, manifest.IntegratedLufs);
+        SessionCacheStore.RecordManifest(trackId, audioStreams, manifest.IntegratedLufs, observeFreshUrl: false);
     }
 
     internal ResolvedStreamDescriptor? SelectFromSessionManifest(TrackManifestEntry entry, StreamSelectionHint requested)
@@ -1917,6 +1941,67 @@ public partial class YoutubeProvider : IDisposable
     private static bool IsStaleStreamUrl(string url) =>
         UrlEx.IsUrlExpiredOrExpiringSoon(url) || !StreamUrlEgressGuard.Shared.IsBoundToCurrentEgress(url);
 
+    internal bool IsWebRemixDemoted => Environment.TickCount64 < Volatile.Read(ref _webRemixDemotedUntilTick);
+
+    private static void PruneExpiredEntries(Dictionary<string, long> map, long now, long windowMs)
+    {
+        if (map.Count == 0) return;
+
+        List<string>? expired = null;
+        foreach (var kv in map)
+        {
+            if (now - kv.Value > windowMs)
+            {
+                expired ??= [];
+                expired.Add(kv.Key);
+            }
+        }
+        if (expired is not null)
+        {
+            for (int i = 0; i < expired.Count; i++)
+                map.Remove(expired[i]);
+        }
+    }
+
+    internal void ReportWebRemixCdnForbidden(string trackId)
+    {
+        if (string.IsNullOrEmpty(trackId)) return;
+
+        long now = Environment.TickCount64;
+        bool demotedNow = false;
+        int distinctCount;
+
+        lock (_forceRefreshLock)
+        {
+            PruneExpiredEntries(_webRemixForbiddenTracks, now, WebRemixDemotionWindowMs);
+
+            _webRemixForbiddenTracks[trackId] = now;
+            distinctCount = _webRemixForbiddenTracks.Count;
+
+            if (distinctCount >= WebRemixDemotionTrackThreshold)
+            {
+                _webRemixForbiddenTracks.Clear();
+                Volatile.Write(ref _webRemixDemotedUntilTick, now + WebRemixDemotionDurationMs);
+                demotedNow = true;
+            }
+        }
+
+        if (demotedNow)
+        {
+            Log.Warn($"[YouTube] WEB_REMIX hit CDN 403 on {distinctCount} distinct tracks within " +
+                     $"{WebRemixDemotionWindowMs / 60_000}m — soft-demoting WEB_REMIX for {WebRemixDemotionDurationMs / 60_000}m.");
+        }
+    }
+
+    internal void ResetWebRemixCdnDemotion()
+    {
+        lock (_forceRefreshLock)
+        {
+            _webRemixForbiddenTracks.Clear();
+            Volatile.Write(ref _webRemixDemotedUntilTick, 0);
+        }
+    }
+
     private void PerformForceRefreshReset(string rawVideoId, string trackId)
     {
         try
@@ -1929,23 +2014,7 @@ public partial class YoutubeProvider : IDisposable
             long now = Environment.TickCount64;
             lock (_forceRefreshLock)
             {
-                if (_recentForceRefreshTracks.Count > 0)
-                {
-                    List<string>? expired = null;
-                    foreach (var kv in _recentForceRefreshTracks)
-                    {
-                        if (now - kv.Value > GlobalResetWindowMs)
-                        {
-                            expired ??= [];
-                            expired.Add(kv.Key);
-                        }
-                    }
-                    if (expired is not null)
-                    {
-                        for (int i = 0; i < expired.Count; i++)
-                            _recentForceRefreshTracks.Remove(expired[i]);
-                    }
-                }
+                PruneExpiredEntries(_recentForceRefreshTracks, now, GlobalResetWindowMs);
 
                 _recentForceRefreshTracks[trackId] = now;
                 recentCount = _recentForceRefreshTracks.Count;

@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Net.Sockets;
 using LMP.Core.Exceptions;
 
@@ -139,10 +140,10 @@ internal sealed partial class CachingStreamSource
         int consecutive403 = Volatile.Read(ref _consecutive403Count);
 
         Exception inner = _lastDownloadException
-            ?? new IOException($"Failed to load range at {position} after {ReadAtMaxEpochRetries} retries");
+            ?? new IOException($"Failed to load range at {position} after {EpochCancellationAttemptLimit} retries");
 
         return new ChunkDownloadFatalException(
-            message: $"Failed to load range at {position} after {ReadAtMaxEpochRetries} retries",
+            message: $"Failed to load range at {position} after {EpochCancellationAttemptLimit} retries",
             chunkIndex: logicalIndex,
             consecutiveFailures: consecutive403,
             reason: ChunkDownloadFailureReason.MaxRetriesExceeded,
@@ -242,6 +243,9 @@ internal sealed partial class CachingStreamSource
                             ct.ThrowIfCancellationRequested();
                         }
                         continue;
+
+                    case RangeDownloadResult.Fatal:
+                        throw CreateReadAtFatalException(position);
 
                     default:
                         consecutiveNetworkFailures++;
@@ -421,8 +425,10 @@ internal sealed partial class CachingStreamSource
 
         // Proactive check: refresh URL BEFORE sending request only if URL exists but is expiring.
         // If URL is empty (partial cache bootstrap), fetch proceeds normally via EnsureUrlAvailableAsync.
+        bool checkLocalBeforeAttempt = false;
         if (!string.IsNullOrWhiteSpace(_currentUrl) && UrlEx.IsUrlExpiredOrExpiringSoon(_currentUrl, TimeSpan.FromMinutes(5)))
         {
+            checkLocalBeforeAttempt = true;
             Log.Info($"[CachingSource] [{_trackId}] URL expired/expiring soon. Proactive refresh before request...");
             var proactiveOutcome = await CoordinatedRefreshAsync(ct).ConfigureAwait(false);
             if (proactiveOutcome is RefreshOutcome.NewUrl or RefreshOutcome.EgressChanged)
@@ -448,7 +454,7 @@ internal sealed partial class CachingStreamSource
         {
             ct.ThrowIfCancellationRequested();
 
-            if (IsRangeLocallyAvailable(position, minimumLength))
+            if ((attempt > 0 || checkLocalBeforeAttempt) && IsRangeLocallyAvailable(position, minimumLength))
                 return RangeDownloadResult.Success;
 
             if (TryGetOverlappingActiveDownload(position, minimumLength, out var overlapping))
@@ -458,15 +464,11 @@ internal sealed partial class CachingStreamSource
             }
 
             var plan = BuildDownloadPlan(position, minimumLength, isCritical);
-            ActiveRangeDownload? candidate = null;
-            var ownerLazy = new Lazy<Task<RangeDownloadResult>>(
-                () => DownloadRangeCoreAsync(plan, candidate!, ct),
-                LazyThreadSafetyMode.ExecutionAndPublication);
+            if (plan.Length <= 0)
+                return RangeDownloadResult.OutOfRange;
 
-            candidate = new ActiveRangeDownload(plan.Start, plan.Length, isCritical, ownerLazy);
-            var actual = RegisterOrGetActiveDownload(candidate);
-
-            if (!ReferenceEquals(actual, candidate))
+            var actual = GetOrRegisterActiveDownload(plan, isCritical, ct, out bool isOwner);
+            if (!isOwner)
             {
                 await JoinActiveDownloadAsync(actual, isCritical, ct).ConfigureAwait(false);
                 continue;
@@ -752,11 +754,12 @@ internal sealed partial class CachingStreamSource
                     default:
                         return RangeDownloadResult.Cancelled;
                 }
+
+                if (_disposed || ct.IsCancellationRequested) return RangeDownloadResult.Cancelled;
+                if (IsRangeLocallyAvailable(plan.Start, plan.Length)) return RangeDownloadResult.Success;
             }
 
-            if (_disposed) return RangeDownloadResult.Cancelled;
             if (ct.IsCancellationRequested) return RangeDownloadResult.Cancelled;
-            if (IsRangeLocallyAvailable(plan.Start, plan.Length)) return RangeDownloadResult.Success;
 
             if (string.IsNullOrWhiteSpace(_currentUrl))
             {
@@ -849,22 +852,26 @@ internal sealed partial class CachingStreamSource
 
         Log.Debug($"[CachingSource] Range {plan.Start}-{end}: GET rn={rn}");
 
-        // Base request URL: 403 on an already replaced URL must not consume refresh budget.
-        string requestBaseUrl = _currentUrl;
+        // Atomic snapshot of URL + generation: 403 on an already replaced URL must not consume refresh budget.
+        var requestUrlState = Volatile.Read(ref _urlState);
+        int requestUrlGen = requestUrlState.Generation;
+        string requestBaseUrl = requestUrlState.Url;
         using var request = CreateRangeRequest(requestBaseUrl, plan.Start, end, rn);
         HttpResponseMessage response;
-        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long sendStartTs = Stopwatch.GetTimestamp();
 
-        using var sendTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        sendTimeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+        using var requestCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        requestCts.CancelAfter(TimeSpan.FromSeconds(10));
 
         try
         {
             response = await CurrentHttpClient
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, sendTimeoutCts.Token)
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestCts.Token)
                 .ConfigureAwait(false);
-            sw.Stop();
-            if (response.IsSuccessStatusCode) SaveLatency(sw.Elapsed.TotalMilliseconds);
+            // Disarm header timeout before reading the body so requestCts can be reused for idle tracking.
+            requestCts.CancelAfter(Timeout.InfiniteTimeSpan);
+            double sendElapsedMs = Stopwatch.GetElapsedTime(sendStartTs).TotalMilliseconds;
+            if (response.IsSuccessStatusCode) SaveLatency(sendElapsedMs);
         }
         catch (TaskCanceledException) when (ct.IsCancellationRequested || _disposed)
         { return RangeDownloadResult.Cancelled; }
@@ -876,21 +883,21 @@ internal sealed partial class CachingStreamSource
         {
             _lastDownloadException = ex;
             Log.Warn($"[CachingSource] [{_trackId}] SEND timeout range {plan.Start}-{end}: " +
-                     $"{NetworkErrorHelper.DescribeTransportFailure(ex)} ({sw.ElapsedMilliseconds}ms)");
+                     $"{NetworkErrorHelper.DescribeTransportFailure(ex)} ({(long)Stopwatch.GetElapsedTime(sendStartTs).TotalMilliseconds}ms)");
             return RangeDownloadResult.NetworkError;
         }
         catch (HttpRequestException ex)
         {
             _lastDownloadException = ex;
             Log.Warn($"[CachingSource] [{_trackId}] SEND failed range {plan.Start}-{end}: " +
-                     $"{NetworkErrorHelper.DescribeTransportFailure(ex)} ({sw.ElapsedMilliseconds}ms)");
+                     $"{NetworkErrorHelper.DescribeTransportFailure(ex)} ({(long)Stopwatch.GetElapsedTime(sendStartTs).TotalMilliseconds}ms)");
             return RangeDownloadResult.NetworkError;
         }
         catch (IOException ex)
         {
             _lastDownloadException = ex;
             Log.Warn($"[CachingSource] [{_trackId}] SEND io range {plan.Start}-{end}: " +
-                     $"{NetworkErrorHelper.DescribeTransportFailure(ex)} ({sw.ElapsedMilliseconds}ms)");
+                     $"{NetworkErrorHelper.DescribeTransportFailure(ex)} ({(long)Stopwatch.GetElapsedTime(sendStartTs).TotalMilliseconds}ms)");
             return RangeDownloadResult.NetworkError;
         }
 
@@ -900,7 +907,7 @@ internal sealed partial class CachingStreamSource
 
             if (response.StatusCode == System.Net.HttpStatusCode.Forbidden)
             {
-                if (!ReferenceEquals(requestBaseUrl, _currentUrl))
+                if (requestUrlGen != Volatile.Read(ref _urlState).Generation)
                 {
                     // URL already replaced by concurrent refresh: this 403 belongs to old URL.
                     Log.Debug($"[CachingSource] [{_trackId}] Stale 403 for replaced URL on range {plan.Start}-{end}, retrying with current URL");
@@ -951,74 +958,81 @@ internal sealed partial class CachingStreamSource
 
                 byte[] rentedBuffer = ArrayPool<byte>.Shared.Rent(plan.Length);
                 int actualLength;
-                var bodySw = System.Diagnostics.Stopwatch.StartNew();
+                long bodyStartTs = Stopwatch.GetTimestamp();
+                double bodyElapsedMs;
 
-                // SendAsync timeout covers headers only: the body gets its own idle deadline,
-                // which resets after each chunk of data.
-                using var bodyIdleCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                // SendAsync timeout covers headers only: reuse requestCts for the body idle deadline,
+                // allocating a fallback CTS only if the 10s send timer fired right as headers returned.
+                CancellationTokenSource? fallbackIdleCts = null;
+                var bodyIdleCts = requestCts.IsCancellationRequested && !ct.IsCancellationRequested
+                    ? (fallbackIdleCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    : requestCts;
 
-                try
+                using (fallbackIdleCts)
                 {
-                    actualLength = await ReadStreamFullyAsync(
-                        contentStream, rentedBuffer.AsMemory(0, plan.Length), bodyIdleCts, BodyIdleTimeoutMs)
-                        .ConfigureAwait(false);
-                }
-                catch (ObjectDisposedException)
-                {
-                    ArrayPool<byte>.Shared.Return(rentedBuffer);
-                    return RangeDownloadResult.Cancelled;
-                }
-                catch (OperationCanceledException)
-                {
-                    ArrayPool<byte>.Shared.Return(rentedBuffer);
-                    return RangeDownloadResult.Cancelled;
-                }
-                catch (Exception ex) when (
-                                    ct.IsCancellationRequested || _disposed || (_lifetimeCts?.IsCancellationRequested == true)
-                                    || ex is IOException
-                                    || ex is SocketException)
-                {
-                    _lastDownloadException = ex;
-                    ArrayPool<byte>.Shared.Return(rentedBuffer);
-
-                    // If cancellation was requested externally (track switch) — instant exit without retries
-                    if (ct.IsCancellationRequested || _disposed || (_lifetimeCts?.IsCancellationRequested == true))
+                    try
+                    {
+                        actualLength = await ReadStreamFullyAsync(
+                            contentStream, rentedBuffer.AsMemory(0, plan.Length), bodyIdleCts, BodyIdleTimeoutMs)
+                            .ConfigureAwait(false);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        ArrayPool<byte>.Shared.Return(rentedBuffer);
                         return RangeDownloadResult.Cancelled;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        ArrayPool<byte>.Shared.Return(rentedBuffer);
+                        return RangeDownloadResult.Cancelled;
+                    }
+                    catch (Exception ex) when (
+                                        ct.IsCancellationRequested || _disposed || (_lifetimeCts?.IsCancellationRequested == true)
+                                        || ex is IOException
+                                        || ex is SocketException)
+                    {
+                        _lastDownloadException = ex;
+                        ArrayPool<byte>.Shared.Return(rentedBuffer);
 
-                    Log.Warn($"[CachingSource] Range {plan.Start}-{end} read I/O error: {ex.Message}");
-                    return RangeDownloadResult.NetworkError;
-                }
-                catch (Exception ex)
-                {
-                    _lastDownloadException = ex;
-                    ArrayPool<byte>.Shared.Return(rentedBuffer);
-                    Log.Warn($"[CachingSource] Range {plan.Start}-{end} read error: {ex.Message}");
-                    return RangeDownloadResult.NetworkError;
-                }
-                finally
-                {
-                    bodySw.Stop();
-                }
+                        // If cancellation was requested externally (track switch) — instant exit without retries
+                        if (ct.IsCancellationRequested || _disposed || (_lifetimeCts?.IsCancellationRequested == true))
+                            return RangeDownloadResult.Cancelled;
 
-                // Idle deadline triggered while external token is active: this is a hung connection, not a cancellation.
-                if (actualLength < plan.Length
-                    && bodyIdleCts.IsCancellationRequested
-                    && !ct.IsCancellationRequested
-                    && !_disposed
-                    && _lifetimeCts?.IsCancellationRequested != true)
-                {
-                    ArrayPool<byte>.Shared.Return(rentedBuffer);
-                    _lastDownloadException = new TimeoutException(
-                        $"Range {plan.Start}-{end} body idle for more than {BodyIdleTimeoutMs}ms");
-                    Log.Warn($"[CachingSource] [{_trackId}] Range {plan.Start}-{end} body stalled: " +
-                             $"{actualLength}/{plan.Length} bytes, idle>{BodyIdleTimeoutMs}ms");
-                    return RangeDownloadResult.NetworkError;
+                        Log.Warn($"[CachingSource] Range {plan.Start}-{end} read I/O error: {ex.Message}");
+                        return RangeDownloadResult.NetworkError;
+                    }
+                    catch (Exception ex)
+                    {
+                        _lastDownloadException = ex;
+                        ArrayPool<byte>.Shared.Return(rentedBuffer);
+                        Log.Warn($"[CachingSource] Range {plan.Start}-{end} read error: {ex.Message}");
+                        return RangeDownloadResult.NetworkError;
+                    }
+                    finally
+                    {
+                        bodyElapsedMs = Stopwatch.GetElapsedTime(bodyStartTs).TotalMilliseconds;
+                    }
+
+                    // Idle deadline triggered while external token is active: this is a hung connection, not a cancellation.
+                    if (actualLength < plan.Length
+                        && bodyIdleCts.IsCancellationRequested
+                        && !ct.IsCancellationRequested
+                        && !_disposed
+                        && _lifetimeCts?.IsCancellationRequested != true)
+                    {
+                        ArrayPool<byte>.Shared.Return(rentedBuffer);
+                        _lastDownloadException = new TimeoutException(
+                            $"Range {plan.Start}-{end} body idle for more than {BodyIdleTimeoutMs}ms");
+                        Log.Warn($"[CachingSource] [{_trackId}] Range {plan.Start}-{end} body stalled: " +
+                                 $"{actualLength}/{plan.Length} bytes, idle>{BodyIdleTimeoutMs}ms");
+                        return RangeDownloadResult.NetworkError;
+                    }
                 }
 
                 // Ignore micro-measurements (< 16KB or < 20ms) — false spikes of TCP slow-start.
-                if (actualLength >= 16384 && bodySw.Elapsed.TotalMilliseconds >= 20)
+                if (actualLength >= 16384 && bodyElapsedMs >= 20)
                 {
-                    double speedBytesPerSec = actualLength / (bodySw.Elapsed.TotalMilliseconds / 1000.0);
+                    double speedBytesPerSec = actualLength / (bodyElapsedMs / 1000.0);
                     SaveBandwidth(speedBytesPerSec, actualLength);
                 }
 
@@ -1116,12 +1130,16 @@ internal sealed partial class CachingStreamSource
     {
         CancellationToken ct = idleCts.Token;
         int totalRead = 0;
+        // Re-arm the timer queue only after a meaningful interval instead of every ReadAsync packet.
+        int rearmIntervalMs = Math.Min(1_000, Math.Max(1, idleTimeoutMs / 4));
+        long lastArmTick = Environment.TickCount64;
+        idleCts.CancelAfter(idleTimeoutMs);
+
         while (totalRead < buffer.Length)
         {
             int read;
             try
             {
-                idleCts.CancelAfter(idleTimeoutMs);
                 read = await stream.ReadAsync(buffer[totalRead..], ct).ConfigureAwait(false);
             }
             catch (ObjectDisposedException)
@@ -1142,6 +1160,13 @@ internal sealed partial class CachingStreamSource
 
             if (read == 0) break;
             totalRead += read;
+
+            long nowTick = Environment.TickCount64;
+            if (totalRead < buffer.Length && nowTick - lastArmTick >= rearmIntervalMs)
+            {
+                idleCts.CancelAfter(idleTimeoutMs);
+                lastArmTick = nowTick;
+            }
         }
 
         // Cancel the deadline: triggering after exiting the loop should not look like a hang.

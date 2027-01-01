@@ -191,9 +191,7 @@ internal sealed partial class CachingStreamSource
     private double GetThrottleTargetBytesPerSec()
     {
         double multiplier = _config.ThrottleMultiplier;
-        if (multiplier <= 0) return 0;
-        double bitrateBytesPerSec = Math.Max(1, _bitrate) * 1000.0 / 8.0;
-        return bitrateBytesPerSec * multiplier;
+        return multiplier <= 0 ? 0 : _bitrateBytesPerSec * multiplier;
     }
 
     // --- MAPO Planner ---
@@ -243,22 +241,15 @@ internal sealed partial class CachingStreamSource
             currentPosition = requestedPosition;
 
         long bufferedAheadBytes = GetBufferedBytesAheadIncludingInflight(currentPosition);
-        double bitrateBytesPerSec = Math.Max(1, _bitrate) * 1000.0 / 8.0;
-        double currentBufferSec = bufferedAheadBytes / bitrateBytesPerSec;
+        double currentBufferSec = bufferedAheadBytes / _bitrateBytesPerSec;
 
-        int adaptiveTargetBufferMs = GetAdaptiveTargetBufferMs();
+        ReadNetworkMetricsSnapshot(out double avgLatencyMs, out double estimatedBandwidth);
+
+        int adaptiveTargetBufferMs = GetAdaptiveTargetBufferMs(avgLatencyMs, estimatedBandwidth);
         double targetBufferSec = adaptiveTargetBufferMs / 1000.0;
-        double demandBytes = bitrateBytesPerSec * Math.Max(0, targetBufferSec - currentBufferSec);
+        double demandBytes = _bitrateBytesPerSec * Math.Max(0, targetBufferSec - currentBufferSec);
 
-        double avgLatencyMs;
-        double estimatedBandwidth;
-        lock (_latencyLock)
-        {
-            avgLatencyMs = GetAverageLatencyInternal();
-            estimatedBandwidth = _estimatedBandwidthBytesPerSec;
-        }
-
-        var degradation = GetNetworkDegradationLevel();
+        var degradation = GetNetworkDegradationLevel(avgLatencyMs, estimatedBandwidth);
         int effectiveMaxLength = _config.MaxRequestSizeBytes;
 
         if (!isCritical)

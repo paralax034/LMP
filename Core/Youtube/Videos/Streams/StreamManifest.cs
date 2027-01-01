@@ -6,7 +6,6 @@ namespace LMP.Core.Youtube.Videos.Streams;
 public sealed class StreamManifest
 {
     private readonly List<AudioOnlyStreamInfo> _audioOnlyStreams;
-    private readonly List<IAudioStreamInfo> _audioStreams;
 
     /// <summary>
     /// Available streams.
@@ -24,21 +23,12 @@ public sealed class StreamManifest
         Streams = streams;
         IntegratedLufs = integratedLufs;
 
-        _audioOnlyStreams = new List<AudioOnlyStreamInfo>(streams.Count);
-        _audioStreams = new List<IAudioStreamInfo>(streams.Count);
+        _audioOnlyStreams = new List<AudioOnlyStreamInfo>(Math.Min(streams.Count, 8));
 
         for (int i = 0; i < streams.Count; i++)
         {
-            var s = streams[i];
-            if (s is AudioOnlyStreamInfo audioOnly)
-            {
+            if (streams[i] is AudioOnlyStreamInfo audioOnly)
                 _audioOnlyStreams.Add(audioOnly);
-                _audioStreams.Add(audioOnly);
-            }
-            else if (s is IAudioStreamInfo audio)
-            {
-                _audioStreams.Add(audio);
-            }
         }
 
         // Ensure strict descending order by bitrate (Best Available comes first).
